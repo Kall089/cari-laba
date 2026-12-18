@@ -1,0 +1,107 @@
+# ==========================================
+# Environment & Secrets (Crucial)
+# ==========================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+*credentials*.json
+service-account*.json
+secrets/
+
+# ==========================================
+# AI Coding Assistants & Agent Artifacts
+# ==========================================
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.gemini/
+GEMINI.md
+.agent/
+.agents/
+AGENTS.md
+.antigravity/
+.codex/
+.windsurf/
+.windsurfrules
+.cline/
+.clinerules
+.roo/
+.roorules
+.aider*
+.ai/
+.github/copilot-instructions.md
+
+# ==========================================
+# Dependencies & Package Managers
+# ==========================================
+node_modules/
+.pnpm-store/
+.pnp
+.pnp.js
+
+# ==========================================
+# Build Outputs & Monorepo Cache
+# ==========================================
+.next/
+out/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+next-env.d.ts
+
+# ==========================================
+# Cloud & Deployment CLIs
+# ==========================================
+.vercel/
+.railway/
+
+# ==========================================
+# Local Database & Docker Data
+# ==========================================
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+pgdata/
+redisdata/
+infra/docker/data/
+
+# ==========================================
+# Testing, Coverage & Playwright
+# ==========================================
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+.vitest/
+
+# ==========================================
+# Logs
+# ==========================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ==========================================
+# OS & Editor Files
+# ==========================================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo

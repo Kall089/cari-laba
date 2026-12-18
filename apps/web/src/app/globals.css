@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+:root {
+  --surface-canvas: #efeeea;
+  --surface-card: #ffffff;
+  --text-primary: #111315;
+  --text-secondary: #5f6267;
+  --border-control: #7d7f84;
+  --action-bg: #fe7743;
+  --on-action: #111315;
+  --danger: #a62b1b;
+  --status-ok: #1c6e45;
+  --focus-ring: #111315;
+}
+
+.dark {
+  --surface-canvas: #111315;
+  --surface-card: #1a1c1f;
+  --text-primary: #efeeea;
+  --text-secondary: #a3a6ab;
+  --border-control: #6e7176;
+  --action-bg: #fe7743;
+  --on-action: #111315;
+  --danger: #c0392b;
+  --status-ok: #6bd39a;
+  --focus-ring: #efeeea;
+}
+
+@theme inline {
+  --color-surface-canvas: var(--surface-canvas);
+  --color-surface-card: var(--surface-card);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-border-control: var(--border-control);
+  --color-action-bg: var(--action-bg);
+  --color-on-action: var(--on-action);
+  --color-danger: var(--danger);
+  --color-status-ok: var(--status-ok);
+
+  --font-sans: var(--font-plus-jakarta-sans), ui-sans-serif, system-ui, sans-serif;
+
+  --radius-chip: 8px;
+  --radius-input: 12px;
+  --radius-card: 18px;
+}
+
+body {
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}

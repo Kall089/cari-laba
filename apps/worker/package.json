@@ -1,0 +1,10 @@
+{
+  "name": "@carilaba/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Worker belum diimplementasikan (P0 — fondasi)'",
+    "typecheck": "echo 'Worker typecheck ready'"
+  }
+}
