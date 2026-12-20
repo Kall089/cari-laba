@@ -362,6 +362,14 @@ export {
   type RiskSensitivityScenario,
 } from "./recommendations/recommendation-contracts";
 
+export {
+  evaluateBatchPriceRecommendations,
+  evaluateListingPriceRecommendation,
+  evaluateRecommendationStaleness,
+  type EvaluateListingRecommendationInput,
+  type ListingRiskCalculator,
+} from "./recommendations/pricing-guardrails";
+
 export type {
   AgentEventRecord,
   AgentRunRecord,
