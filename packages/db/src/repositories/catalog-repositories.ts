@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
+  AppError,
   parseNullableDecimalRate,
   providerCapabilitySchema,
   simulatorFailModeSchema,
@@ -57,8 +58,22 @@ function parseSimulatorFailMode(value: string | null): SimulatorFailMode | null 
   return parsed.success ? parsed.data : null;
 }
 
-function toCurrencyCode(raw: string): CurrencyCode {
-  return raw.trim() === "IDR" ? "IDR" : "IDR";
+/**
+ * Maps a PostgreSQL CHAR(3) currency_code column to the MVP Inti CurrencyCode ("IDR").
+ * Handles SQL CHAR(n) trailing-space padding and fails closed with a safe persistence AppError
+ * for any unsupported or malformed currency value (never coerces non-IDR into "IDR" and never
+ * echoes raw database input in public error messages).
+ */
+export function toCurrencyCode(raw: string): CurrencyCode {
+  if (typeof raw === "string" && raw.trimEnd() === "IDR") {
+    return "IDR";
+  }
+
+  throw new AppError({
+    code: "INTERNAL_ERROR",
+    category: "PERSISTENCE",
+    message: "Data mata uang pada penyimpanan tidak didukung.",
+  });
 }
 
 function mapConnectionRow(row: {

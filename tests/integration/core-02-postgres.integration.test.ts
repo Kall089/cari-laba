@@ -20,6 +20,7 @@ import {
 import {
   buildAttemptIdempotencyKey,
   formatDecimalRate,
+  isAppError,
   toProductCostDto,
   verificationEvidenceSchema,
 } from "@carilaba/domain";
@@ -659,5 +660,69 @@ describePg("CORE-02 Live PostgreSQL 16 Foundation Integration Tests (carilaba_te
     expect(await prisma.product.count()).toBe(3);
     expect(await prisma.productCost.count()).toBe(2);
     expect(await prisma.marketplaceListing.count()).toBe(3);
+  });
+
+  it("fails closed without leaking raw input when PostgreSQL stores non-IDR currency_code in product_costs or marketplace_listings", async () => {
+    await seedDemoAuthWorkspaces();
+    const catalog = await seedDemoCatalogFixtures(prisma);
+
+    // Insert a non-IDR cost version directly into PostgreSQL CHAR(3) column
+    await prisma.productCost.create({
+      data: {
+        workspaceId: catalog.workspaceAId,
+        productId: catalog.productA1Id,
+        version: 2,
+        cogs: 71_000n,
+        completeness: "COMPLETE",
+        currencyCode: "USD",
+      },
+    });
+
+    let costErr: unknown = null;
+    try {
+      await productRepo.findLatestCost(catalog.workspaceAId, catalog.productA1Id);
+    } catch (error) {
+      costErr = error;
+    }
+    expect(isAppError(costErr)).toBe(true);
+    if (isAppError(costErr)) {
+      expect(costErr.code).toBe("INTERNAL_ERROR");
+      expect(costErr.statusCode).toBe(500);
+      expect(costErr.category).toBe("PERSISTENCE");
+      expect(JSON.stringify(costErr.toPublicBody())).not.toContain("USD");
+      expect(JSON.stringify(costErr.toPublicBody())).not.toContain("product_costs");
+    }
+
+    // Insert a non-IDR marketplace listing directly into PostgreSQL CHAR(3) column
+    const nonIdrListing = await prisma.marketplaceListing.create({
+      data: {
+        workspaceId: catalog.workspaceAId,
+        connectionId: catalog.connectionA1Id,
+        productId: catalog.productA1Id,
+        externalListingId: "EXT-SIM-A-NON-IDR-01",
+        externalVariantId: null,
+        price: 100_000n,
+        currencyCode: "SGD",
+      },
+    });
+
+    let listingErr: unknown = null;
+    try {
+      await listingRepo.findById(catalog.workspaceAId, nonIdrListing.id);
+    } catch (error) {
+      listingErr = error;
+    }
+    expect(isAppError(listingErr)).toBe(true);
+    if (isAppError(listingErr)) {
+      expect(listingErr.code).toBe("INTERNAL_ERROR");
+      expect(listingErr.statusCode).toBe(500);
+      expect(listingErr.category).toBe("PERSISTENCE");
+      expect(JSON.stringify(listingErr.toPublicBody())).not.toContain("SGD");
+      expect(JSON.stringify(listingErr.toPublicBody())).not.toContain("marketplace_listings");
+    }
+
+    // Existing valid IDR listing remains completely unaffected
+    const validListing = await listingRepo.findById(catalog.workspaceAId, catalog.listingA1Id);
+    expect(validListing?.currencyCode).toBe("IDR");
   });
 });
