@@ -7,10 +7,12 @@ import {
 } from "@carilaba/db";
 import {
   AppError,
+  assertProposalItemsSnapshotsCurrent,
   evaluateListingProfitability,
   parseDecimalRate,
   parsePercentStringToRate,
   patchProductCostResponseDtoSchema,
+  resolveAuthoritativeConnectionFeeRate,
   type ActorContext,
 } from "@carilaba/domain";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -558,6 +560,496 @@ describePg(
         where: { workspaceId: catalog.workspaceAId, productId: catalog.productA1Id },
       });
       expect(afterCount).toBe(beforeCount);
+    });
+
+    it("enforces DG-CORE-05-FEE Option A: updates connection fee_rate, atomically invalidates only that connection's READY recommendations, preserves immutable snapshots, and isolates Workspace B", async () => {
+      await seedDemoAuthWorkspaces();
+      const catalog = await seedDemoCatalogFixtures(prisma);
+
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.connectionA1Id },
+        },
+        data: { feeRate: "0.190000" },
+      });
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.connectionA2Id },
+        },
+        data: { feeRate: "0.120000" },
+      });
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceBId, id: catalog.connectionB1Id },
+        },
+        data: { feeRate: "0.190000" },
+      });
+
+      const listingB = await prisma.marketplaceListing.findFirstOrThrow({
+        where: { workspaceId: catalog.workspaceBId, connectionId: catalog.connectionB1Id },
+      });
+      const existingCostB = await prisma.productCost.findFirst({
+        where: { workspaceId: catalog.workspaceBId, productId: listingB.productId },
+        orderBy: { version: "desc" },
+      });
+      const costB =
+        existingCostB ??
+        (await prisma.productCost.create({
+          data: {
+            workspaceId: catalog.workspaceBId,
+            productId: listingB.productId,
+            version: 1,
+            cogs: 71_000n,
+            completeness: "COMPLETE",
+            source: { cogs: "OWNER_INPUT" },
+            assumptions: {},
+            currencyCode: "IDR",
+            createdBy: catalog.ownerBId,
+          },
+        }));
+
+      const expiresAt = new Date(Date.now() + 15 * 60_000);
+      const recA1 = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          productId: catalog.productA1Id,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          feeRate: "0.190000",
+          unitCost: 71_000n,
+          currentContribution: 10_000n,
+          targetContribution: 16_480n,
+          currentMargin: "0.100000",
+          targetMargin: "0.152593",
+          costVersion: 1,
+          snapshotVersion: 1,
+          costCompleteness: "COMPLETE",
+          status: "READY",
+          expiresAt,
+        },
+      });
+      const recA2 = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA2Id,
+          productId: catalog.productA1Id,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          feeRate: "0.120000",
+          unitCost: 71_000n,
+          currentContribution: 17_000n,
+          targetContribution: 24_040n,
+          currentMargin: "0.170000",
+          targetMargin: "0.222593",
+          costVersion: 1,
+          snapshotVersion: 1,
+          costCompleteness: "COMPLETE",
+          status: "READY",
+          expiresAt,
+        },
+      });
+      const recB1 = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceBId,
+          listingId: listingB.id,
+          productId: listingB.productId,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          feeRate: "0.190000",
+          unitCost: 71_000n,
+          currentContribution: 10_000n,
+          targetContribution: 16_480n,
+          currentMargin: "0.100000",
+          targetMargin: "0.152593",
+          costVersion: costB.version,
+          snapshotVersion: listingB.version,
+          costCompleteness: "COMPLETE",
+          status: "READY",
+          expiresAt,
+        },
+      });
+
+      const proposalA = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: "71000000-0000-4000-8000-000000000001",
+          version: 1,
+          status: "PENDING",
+          source: "FIXED_FLOW",
+          createdBy: catalog.ownerAId,
+          expiresAt,
+          resetEpoch: 0n,
+        },
+      });
+      const proposalItemA1 = await prisma.proposalItem.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: proposalA.id,
+          listingId: catalog.listingA1Id,
+          recommendationId: recA1.id,
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          costVersion: 1,
+          snapshotVersion: 1,
+          effectiveFeeRate: "0.190000",
+        },
+      });
+
+      // Cross-workspace fee update rejected with 404 NOT_FOUND
+      let crossErr: unknown;
+      try {
+        await uow.runInTransaction((tx) =>
+          productCostRepo.updateConnectionFeeRateAndInvalidateRecommendations(
+            {
+              workspaceId: catalog.workspaceBId,
+              connectionId: catalog.connectionA1Id,
+              feeRate: parseDecimalRate("0.22"),
+              updatedAt: new Date(),
+            },
+            tx,
+          ),
+        );
+      } catch (error) {
+        crossErr = error;
+      }
+      expect(crossErr).toBeInstanceOf(AppError);
+      expect((crossErr as AppError).code).toBe("NOT_FOUND");
+
+      // Workspace A connection A1 fee update: 0.19 -> 0.21
+      const feeUpdate = await uow.runInTransaction((tx) =>
+        productCostRepo.updateConnectionFeeRateAndInvalidateRecommendations(
+          {
+            workspaceId: catalog.workspaceAId,
+            connectionId: catalog.connectionA1Id,
+            feeRate: parseDecimalRate("0.21"),
+            updatedAt: new Date(),
+          },
+          tx,
+        ),
+      );
+      expect(feeUpdate.invalidatedRecommendationCount).toBe(1);
+      expect(feeUpdate.previousFeeRate?.scaled).toBe(190_000n);
+      expect(feeUpdate.currentFeeRate.scaled).toBe(210_000n);
+
+      const [afterA1, afterA2, afterB1, afterItemA1] = await Promise.all([
+        prisma.priceRecommendation.findUniqueOrThrow({ where: { id: recA1.id } }),
+        prisma.priceRecommendation.findUniqueOrThrow({ where: { id: recA2.id } }),
+        prisma.priceRecommendation.findUniqueOrThrow({ where: { id: recB1.id } }),
+        prisma.proposalItem.findUniqueOrThrow({ where: { id: proposalItemA1.id } }),
+      ]);
+
+      expect(afterA1.status).toBe("STALE");
+      expect(afterA1.feeRate.toFixed(6)).toBe("0.190000");
+      expect(afterItemA1.effectiveFeeRate.toFixed(6)).toBe("0.190000");
+      expect(afterA2.status).toBe("READY");
+      expect(afterB1.status).toBe("READY");
+
+      const connA1 = await prisma.marketplaceConnection.findUniqueOrThrow({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.connectionA1Id },
+        },
+      });
+      const resolvedRate = resolveAuthoritativeConnectionFeeRate(
+        {
+          id: connA1.id,
+          workspaceId: connA1.workspaceId,
+          feeRate: connA1.feeRate ? parseDecimalRate(connA1.feeRate.toFixed(6)) : null,
+        },
+        catalog.workspaceAId,
+      );
+      expect(resolvedRate.scaled).toBe(210_000n);
+    });
+
+    it("enforces ADR-007 transactional proposal approval-time snapshot revalidation against live PG (V1 -> V2 cost change, fee change, TOCTOU lock serialization, zero side effects)", async () => {
+      await seedDemoAuthWorkspaces();
+      const catalog = await seedDemoCatalogFixtures(prisma);
+      const actorA = makeActor(catalog.workspaceAId, catalog.ownerAId);
+
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.connectionA1Id },
+        },
+        data: { feeRate: "0.190000", status: "CONNECTED" },
+      });
+      const listingA1 = await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.listingA1Id } },
+        data: { price: 100_000n, version: 1, status: "ACTIVE", freshness: "FRESH" },
+      });
+
+      const expiresAt = new Date(Date.now() + 15 * 60_000);
+      const recV1 = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: listingA1.id,
+          productId: catalog.productA1Id,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          feeRate: "0.190000",
+          unitCost: 71_000n,
+          currentContribution: 10_000n,
+          targetContribution: 16_480n,
+          currentMargin: "0.100000",
+          targetMargin: "0.152593",
+          costVersion: 1,
+          snapshotVersion: 1,
+          costCompleteness: "COMPLETE",
+          status: "READY",
+          expiresAt,
+        },
+      });
+      const proposalV1 = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: "72000000-0000-4000-8000-000000000001",
+          version: 1,
+          status: "PENDING",
+          source: "FIXED_FLOW",
+          createdBy: catalog.ownerAId,
+          expiresAt,
+          resetEpoch: 0n,
+        },
+      });
+      await prisma.proposalItem.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: proposalV1.id,
+          listingId: listingA1.id,
+          recommendationId: recV1.id,
+          expectedPrice: 100_000n,
+          targetPrice: 108_000n,
+          costVersion: 1,
+          snapshotVersion: 1,
+          effectiveFeeRate: "0.190000",
+        },
+      });
+
+      // 1. Fresh snapshot PASSES transactional guard and blocks concurrent cost update until TX commits (anti-TOCTOU)
+      let costUpdateCompletedDuringHold = false;
+      let concurrentCostPromise!: Promise<unknown>;
+
+      const freshValidation = await uow.runInTransaction(async (tx) => {
+        const ctx = await productCostRepo.loadLockedProposalSnapshotContextForApproval(
+          catalog.workspaceAId,
+          proposalV1.id,
+          [listingA1.id],
+          tx,
+        );
+        expect(ctx).not.toBeNull();
+
+        concurrentCostPromise = costService
+          .updateProductCost(
+            actorA,
+            catalog.productA1Id,
+            {
+              expectedVersion: 1,
+              cost: {
+                cogs: "76000",
+                packaging: "5000",
+                sellerDiscount: "0",
+                adsPerUnit: null,
+                returnsPerUnit: null,
+                otherFixedPerUnit: null,
+                currencyCode: "IDR",
+              },
+              source: {
+                cogs: "OWNER_INPUT",
+                packaging: "OWNER_INPUT",
+                sellerDiscount: "OWNER_INPUT",
+              },
+              assumptions: {},
+            },
+            { correlationId: "90000000-0000-4000-8000-000000000401" },
+          )
+          .then((res) => {
+            costUpdateCompletedDuringHold = true;
+            return res;
+          });
+
+        await new Promise((r) => setTimeout(r, 120));
+        expect(costUpdateCompletedDuringHold).toBe(false);
+
+        return assertProposalItemsSnapshotsCurrent({
+          workspaceId: catalog.workspaceAId,
+          proposal: ctx!.proposal,
+          expectedProposalVersion: 1,
+          currentWorkspaceResetEpoch: 0n,
+          selectedItems: ctx!.selectedItems,
+          now: new Date(),
+        });
+      });
+
+      expect(freshValidation.validatedListingIds).toEqual([listingA1.id]);
+
+      await concurrentCostPromise;
+      expect(costUpdateCompletedDuringHold).toBe(true);
+
+      // 2. Approval attempt on the V1 proposal AFTER cost changed to V2 MUST be rejected (422 STALE_DATA)
+      let staleApprovalErr: unknown;
+      try {
+        await uow.runInTransaction(async (tx) => {
+          const ctx = await productCostRepo.loadLockedProposalSnapshotContextForApproval(
+            catalog.workspaceAId,
+            proposalV1.id,
+            [listingA1.id],
+            tx,
+          );
+          expect(ctx).not.toBeNull();
+          assertProposalItemsSnapshotsCurrent({
+            workspaceId: catalog.workspaceAId,
+            proposal: ctx!.proposal,
+            expectedProposalVersion: 1,
+            currentWorkspaceResetEpoch: 0n,
+            selectedItems: ctx!.selectedItems,
+            now: new Date(),
+          });
+        });
+      } catch (error) {
+        staleApprovalErr = error;
+      }
+
+      expect(staleApprovalErr).toBeInstanceOf(AppError);
+      expect((staleApprovalErr as AppError).code).toBe("STALE_DATA");
+      expect((staleApprovalErr as AppError).statusCode).toBe(422);
+
+      // 3. Verify zero approval/execution/outbox/reservation side effects & immutable proposal snapshot
+      const [
+        proposalRow,
+        itemRow,
+        approvalsCount,
+        approvalItemsCount,
+        execCount,
+        outboxCount,
+        resCount,
+      ] = await Promise.all([
+        prisma.proposal.findUniqueOrThrow({ where: { id: proposalV1.id } }),
+        prisma.proposalItem.findFirstOrThrow({ where: { proposalId: proposalV1.id } }),
+        prisma.approval.count(),
+        prisma.approvalItem.count(),
+        prisma.execution.count(),
+        prisma.outboxEvent.count(),
+        prisma.listingReservation.count(),
+      ]);
+
+      expect(proposalRow.status).toBe("PENDING");
+      expect(itemRow.costVersion).toBe(1);
+      expect(itemRow.effectiveFeeRate.toFixed(6)).toBe("0.190000");
+      expect(approvalsCount).toBe(0);
+      expect(approvalItemsCount).toBe(0);
+      expect(execCount).toBe(0);
+      expect(outboxCount).toBe(0);
+      expect(resCount).toBe(0);
+
+      // 4. Fee-rate drift rejection in PostgreSQL even when cost_version is current (V2)
+      const recV2 = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: listingA1.id,
+          productId: catalog.productA1Id,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: 100_000n,
+          targetPrice: 123_000n,
+          feeRate: "0.190000",
+          unitCost: 81_000n,
+          currentContribution: 0n,
+          targetContribution: 18_630n,
+          currentMargin: "0.000000",
+          targetMargin: "0.151463",
+          costVersion: 2,
+          snapshotVersion: 1,
+          costCompleteness: "COMPLETE",
+          status: "READY",
+          expiresAt,
+        },
+      });
+      const proposalV2 = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: "72000000-0000-4000-8000-000000000002",
+          version: 1,
+          status: "PENDING",
+          source: "FIXED_FLOW",
+          createdBy: catalog.ownerAId,
+          expiresAt,
+          resetEpoch: 0n,
+        },
+      });
+      await prisma.proposalItem.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: proposalV2.id,
+          listingId: listingA1.id,
+          recommendationId: recV2.id,
+          expectedPrice: 100_000n,
+          targetPrice: 123_000n,
+          costVersion: 2,
+          snapshotVersion: 1,
+          effectiveFeeRate: "0.190000",
+        },
+      });
+
+      // Change connectionA1 fee_rate 0.19 -> 0.22 (atomically marks recV2 STALE; proposalV2 remains PENDING with 0.19)
+      await uow.runInTransaction((tx) =>
+        productCostRepo.updateConnectionFeeRateAndInvalidateRecommendations(
+          {
+            workspaceId: catalog.workspaceAId,
+            connectionId: catalog.connectionA1Id,
+            feeRate: parseDecimalRate("0.22"),
+            updatedAt: new Date(),
+          },
+          tx,
+        ),
+      );
+
+      let staleFeeApprovalErr: unknown;
+      try {
+        await uow.runInTransaction(async (tx) => {
+          const ctx = await productCostRepo.loadLockedProposalSnapshotContextForApproval(
+            catalog.workspaceAId,
+            proposalV2.id,
+            [listingA1.id],
+            tx,
+          );
+          expect(ctx).not.toBeNull();
+          assertProposalItemsSnapshotsCurrent({
+            workspaceId: catalog.workspaceAId,
+            proposal: ctx!.proposal,
+            expectedProposalVersion: 1,
+            currentWorkspaceResetEpoch: 0n,
+            selectedItems: ctx!.selectedItems,
+            now: new Date(),
+          });
+        });
+      } catch (error) {
+        staleFeeApprovalErr = error;
+      }
+
+      expect(staleFeeApprovalErr).toBeInstanceOf(AppError);
+      expect((staleFeeApprovalErr as AppError).code).toBe("STALE_DATA");
+      const itemV2After = await prisma.proposalItem.findFirstOrThrow({
+        where: { proposalId: proposalV2.id },
+      });
+      expect(itemV2After.effectiveFeeRate.toFixed(6)).toBe("0.190000");
+
+      // 5. Cross-workspace loader isolation: Workspace B cannot load Workspace A's proposal
+      const crossLoaded = await uow.runInTransaction((tx) =>
+        productCostRepo.loadLockedProposalSnapshotContextForApproval(
+          catalog.workspaceBId,
+          proposalV1.id,
+          [listingA1.id],
+          tx,
+        ),
+      );
+      expect(crossLoaded).toBeNull();
     });
   },
 );

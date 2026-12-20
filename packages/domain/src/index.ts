@@ -226,12 +226,35 @@ export {
   type UnitContributionResult,
 } from "./finance/profitability";
 
+export {
+  resolveAuthoritativeConnectionFeeRate,
+  validateConnectionFeeRateValue,
+  type AuthoritativeConnectionFeeSource,
+} from "./finance/fee-ownership";
+
+export {
+  assertProposalItemsSnapshotsCurrent,
+  type ProposalApprovalConnectionSnapshot,
+  type ProposalApprovalCostSnapshot,
+  type ProposalApprovalItemSnapshotContext,
+  type ProposalApprovalListingSnapshot,
+  type ProposalApprovalRecommendationSnapshot,
+  type ProposalApprovalSnapshotHeader,
+  type ValidatedProposalApprovalSnapshot,
+  type ValidateProposalApprovalSnapshotsInput,
+} from "./finance/proposal-snapshot-guard";
+
 export type {
+  ConnectionFeePersistencePort,
   CreateProductCostVersionInput,
   LockedProductForCostUpdate,
+  LockedProposalApprovalSnapshotContext,
   ProductCostPersistencePort,
+  ProposalSnapshotLoaderPort,
   SaveProductCostIdempotencyInput,
   StoredProductCostIdempotencyHit,
+  UpdateConnectionFeeRateInput,
+  UpdateConnectionFeeRateResult,
 } from "./finance/cost-ports";
 
 export {

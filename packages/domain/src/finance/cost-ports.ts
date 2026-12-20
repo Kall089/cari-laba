@@ -1,9 +1,14 @@
 import type { ProductCostRecord } from "../catalog/cost-dto";
 import type { CostCompleteness, ProductStatus } from "../enums/domain-enums";
+import type { DecimalRate } from "../money/decimal-rate";
 import type { CurrencyCode, IdrAmount } from "../money/money-idr";
 import type { TransactionScope } from "../ports/repositories";
 
 import type { PatchProductCostResponseDto } from "./cost-config";
+import type {
+  ProposalApprovalItemSnapshotContext,
+  ProposalApprovalSnapshotHeader,
+} from "./proposal-snapshot-guard";
 
 export interface LockedProductForCostUpdate {
   readonly id: string;
@@ -92,4 +97,49 @@ export interface ProductCostPersistencePort {
     input: SaveProductCostIdempotencyInput,
     tx: TransactionScope,
   ): Promise<void>;
+}
+
+export interface UpdateConnectionFeeRateInput {
+  readonly workspaceId: string;
+  readonly connectionId: string;
+  readonly feeRate: DecimalRate;
+  readonly updatedAt: Date;
+}
+
+export interface UpdateConnectionFeeRateResult {
+  readonly connectionId: string;
+  readonly previousFeeRate: DecimalRate | null;
+  readonly currentFeeRate: DecimalRate;
+  readonly invalidatedRecommendationCount: number;
+}
+
+/**
+ * Persistence port for `DG-CORE-05-FEE` atomic connection fee-rate update and
+ * `READY -> STALE` recommendation invalidation (without mutating historical snapshots).
+ */
+export interface ConnectionFeePersistencePort {
+  updateConnectionFeeRateAndInvalidateRecommendations(
+    input: UpdateConnectionFeeRateInput,
+    tx: TransactionScope,
+  ): Promise<UpdateConnectionFeeRateResult>;
+}
+
+export interface LockedProposalApprovalSnapshotContext {
+  readonly proposal: ProposalApprovalSnapshotHeader;
+  readonly selectedItems: readonly ProposalApprovalItemSnapshotContext[];
+}
+
+/**
+ * Transactional loader for CORE-10 approval-time snapshot revalidation (`ADR-007`).
+ * Implementations MUST acquire deterministic `FOR UPDATE` row locks on the proposal,
+ * referenced products, connections, and listings inside `tx` so concurrent cost or
+ * fee updates cannot race between validation and approval commit (anti-TOCTOU).
+ */
+export interface ProposalSnapshotLoaderPort {
+  loadLockedProposalSnapshotContextForApproval(
+    workspaceId: string,
+    proposalId: string,
+    selectedListingIds: readonly string[],
+    tx: TransactionScope,
+  ): Promise<LockedProposalApprovalSnapshotContext | null>;
 }
