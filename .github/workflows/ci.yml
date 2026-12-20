@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - development
+  pull_request:
+    branches:
+      - development
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Engineering Guardrails & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Internal documentation guardrail
+        run: |
+          node -e '
+            const { execSync } = require("node:child_process");
+            const files = execSync("git ls-files", { encoding: "utf8" })
+              .split(/\r?\n/)
+              .filter(Boolean);
+            const forbidden = files.filter((f) => {
+              if (f === "README.md") return false;
+              if (f.startsWith("docs/")) return true;
+              if (
+                f === "AGENTS.md" ||
+                f === "PROGRESS.md" ||
+                f === "CHANGELOG.md" ||
+                f === "skills-lock.json"
+              ) {
+                return true;
+              }
+              if (/\.md$/i.test(f)) return true;
+              return false;
+            });
+            if (forbidden.length > 0) {
+              console.error("Forbidden local-only files tracked in Git:", forbidden);
+              process.exit(1);
+            }
+            console.log("Internal documentation guardrail passed.");
+          '
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Run typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Build web application
+        run: npm run build:web

@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "echo 'Simulator belum diimplementasikan (P0 — fondasi)'",
-    "typecheck": "echo 'Simulator typecheck ready'"
+    "dev": "echo 'Simulator belum diimplementasikan (P0 — fondasi)'"
   }
 }

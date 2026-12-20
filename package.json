@@ -11,10 +11,24 @@
     "dev:worker": "npm run dev --workspace=@carilaba/worker",
     "dev:simulator": "npm run dev --workspace=@carilaba/simulator",
     "build:web": "npm run build --workspace=@carilaba/web",
+    "lint": "npm run lint --workspaces --if-present",
     "lint:web": "npm run lint --workspace=@carilaba/web",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "format": "prettier --write \"**/*.{ts,tsx,js,mjs,json,css,yml,yaml}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,json,css,yml,yaml}\"",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:unit": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test"
   },
   "engines": {
     "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "eslint-config-prettier": "^10.2.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
   }
 }
