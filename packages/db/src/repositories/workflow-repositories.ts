@@ -41,7 +41,7 @@ function mapRecommendationRow(row: {
   costVersion: number;
   snapshotVersion: number;
   costCompleteness: PriceRecommendationRecord["costCompleteness"];
-  expiresAt: Date;
+  expiresAt: Date | null;
   createdAt: Date;
 }): PriceRecommendationRecord {
   return {

@@ -150,7 +150,7 @@ export interface PriceRecommendationRecord {
   readonly costVersion: number;
   readonly snapshotVersion: number;
   readonly costCompleteness: CostCompleteness;
-  readonly expiresAt: Date;
+  readonly expiresAt: Date | null;
   readonly createdAt: Date;
 }
 

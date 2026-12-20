@@ -287,7 +287,7 @@ export function assertProposalItemsSnapshotsCurrent(
     }
 
     // 5. Recommendation freshness & snapshot consistency check
-    if (recommendation.expiresAt.getTime() <= now.getTime()) {
+    if (recommendation.expiresAt !== null && recommendation.expiresAt.getTime() <= now.getTime()) {
       throw new AppError({
         code: "EXPIRED",
         message:
