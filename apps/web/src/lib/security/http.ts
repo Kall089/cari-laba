@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { AppError, toAppError, type ValidationErrorDetail } from "@carilaba/domain";
+import { AppError, fromZodError, toAppError, type ValidationErrorDetail } from "@carilaba/domain";
 import type { z } from "zod";
 
 import { logSecurityEvent } from "./logger";
@@ -120,6 +120,92 @@ export async function parseStrictJsonBody<T>(
   }
 
   return result.data;
+}
+
+/**
+ * Strictly validates URL query parameters against a Zod `.strict()` schema (API_CONTRACTS.md §4.4).
+ * Rejects unrecognized keys (including client-supplied `workspaceId`/`role`) and duplicate keys
+ * with sanitized `400 VALIDATION_ERROR` without echoing raw query values.
+ */
+export function parseStrictQueryParams<T>(request: Request, schema: z.ZodType<T>): T {
+  let url: URL;
+  try {
+    url = new URL(request.url);
+  } catch {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "URL permintaan tidak valid.",
+      details: [{ field: "url", issue: "invalid_url" }],
+    });
+  }
+
+  const rawParams: Record<string, string> = {};
+  for (const [key, value] of url.searchParams.entries()) {
+    if (Object.prototype.hasOwnProperty.call(rawParams, key)) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "Parameter query duplikat tidak diizinkan.",
+        details: [{ field: key, issue: "duplicate_query_param" }],
+      });
+    }
+    rawParams[key] = value;
+  }
+
+  const result = schema.safeParse(rawParams);
+  if (!result.success) {
+    throw fromZodError(result.error, "Parameter query tidak valid.");
+  }
+
+  return result.data;
+}
+
+/**
+ * Enforces an empty request body (or empty `{}` JSON object) for command endpoints
+ * whose baseline contract accepts no body parameters (API_CONTRACTS.md §7.5).
+ */
+export async function assertEmptyCommandBody(
+  request: Request,
+  maxBytes = MAX_DEFAULT_JSON_BYTES,
+): Promise<void> {
+  const rawText = await readRequestTextWithByteLimit(request, maxBytes);
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return;
+  }
+
+  const contentType = request.headers.get("content-type") ?? "";
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/json") {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Body permintaan tidak diizinkan untuk endpoint ini.",
+      details: [{ field: "body", issue: "unexpected_body" }],
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Format JSON tidak valid.",
+      details: [{ field: "body", issue: "invalid_json" }],
+    });
+  }
+
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    Object.keys(parsed as Record<string, unknown>).length > 0
+  ) {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Body permintaan harus kosong pada kontrak baseline.",
+      details: [{ field: "body", issue: "unrecognized_keys" }],
+    });
+  }
 }
 
 export function jsonSuccess<T>(
