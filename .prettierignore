@@ -1,0 +1,23 @@
+# Dependencies & lockfiles
+node_modules/
+package-lock.json
+
+# Build & generated outputs
+.next/
+out/
+dist/
+build/
+coverage/
+test-results/
+playwright-report/
+blob-report/
+*.tsbuildinfo
+
+# Local-only documentation & AI assistant artifacts
+docs/
+*.md
+skills-lock.json
+.agents/
+.claude/
+.cursor/
+.gemini/

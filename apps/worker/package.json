@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "echo 'Worker belum diimplementasikan (P0 — fondasi)'",
-    "typecheck": "echo 'Worker typecheck ready'"
+    "dev": "echo 'Worker belum diimplementasikan (P0 — fondasi)'"
   }
 }
