@@ -116,8 +116,16 @@ describe("CORE-02 Local Infrastructure Contract (Static Verification)", () => {
     );
     expect(envContent).toContain('REDIS_URL="redis://127.0.0.1:6379"');
     expect(envContent).toContain('MODEL_ID="gemini-3.1-flash-lite"');
-    expect(envContent).toContain('SIMULATOR_A_BASE_URL="http://localhost:4001"');
-    expect(envContent).toContain('SIMULATOR_B_BASE_URL="http://localhost:4002"');
+    expect(envContent).toContain('SIMULATOR_HOST="127.0.0.1"');
+    expect(envContent).toContain('SIMULATOR_PORT="4010"');
+    expect(envContent).toContain('SIMULATOR_A_BASE_URL="http://127.0.0.1:4010/internal/sim/sim-a"');
+    expect(envContent).toContain('SIMULATOR_B_BASE_URL="http://127.0.0.1:4010/internal/sim/sim-b"');
+    expect(envContent).toContain(
+      'SIMULATOR_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/carilaba_simulator?schema=public"',
+    );
+    expect(envContent).toContain(
+      'SIMULATOR_TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/carilaba_simulator_test?schema=public"',
+    );
     expect(envContent).toContain('REAL_WRITE_ENABLED="false"');
     expect(envContent).not.toContain("OPEN-DEPLOYMENT");
   });
