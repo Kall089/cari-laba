@@ -33,6 +33,12 @@ import {
 
 import { logSecurityEvent } from "@/lib/security/logger";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function toNullableAuditUuid(value: string): string | null {
+  return UUID_PATTERN.test(value) ? value : null;
+}
+
 export interface CatalogServiceDependencies {
   readonly catalogRepo: CatalogPersistencePort;
   readonly simulatorFaultPersistence?: SimulatorFaultPersistencePort | null;
@@ -384,7 +390,7 @@ export class CatalogService {
             syncedCount: upsertResult.syncedCount,
             isSimulator: connection.isSimulator,
           },
-          correlationId,
+          correlationId: toNullableAuditUuid(correlationId),
           resetEpoch: actor.resetEpoch,
         },
         tx,
@@ -534,7 +540,7 @@ export class CatalogService {
               providerRequestId: simAck.providerRequestId,
               isSimulator: connection.isSimulator,
             },
-            correlationId: options.correlationId,
+            correlationId: toNullableAuditUuid(options.correlationId),
             resetEpoch: actor.resetEpoch,
           },
           tx,
