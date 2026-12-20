@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserAccountStatus {
+  ACTIVE
+  DISABLED
+
+  @@map("user_account_status")
+}
+
+enum WorkspaceResetState {
+  ACTIVE
+  RESETTING
+  RESET_FAILED
+
+  @@map("workspace_reset_state")
+}
+
+enum WorkspaceMemberRole {
+  OWNER
+
+  @@map("workspace_member_role")
+}
+
+model User {
+  id               String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email            String            @db.VarChar(320)
+  emailNormalized  String            @unique @map("email_normalized") @db.VarChar(320)
+  passwordHash     String?           @map("password_hash") @db.Text
+  identityProvider String?           @map("identity_provider") @db.VarChar(80)
+  identitySubject  String?           @map("identity_subject") @db.VarChar(255)
+  status           UserAccountStatus @default(ACTIVE)
+  emailVerifiedAt  DateTime?         @map("email_verified_at") @db.Timestamptz(6)
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships WorkspaceMember[]
+
+  @@map("users")
+}
+
+model Workspace {
+  id               String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String              @db.VarChar(160)
+  isDemo           Boolean             @default(false) @map("is_demo")
+  demoSessionId    String?             @map("demo_session_id") @db.Uuid
+  resetEpoch       BigInt              @default(0) @map("reset_epoch")
+  resetState       WorkspaceResetState @default(ACTIVE) @map("reset_state")
+  resetId          String?             @map("reset_id") @db.Uuid
+  resetStartedAt   DateTime?           @map("reset_started_at") @db.Timestamptz(6)
+  resetCompletedAt DateTime?           @map("reset_completed_at") @db.Timestamptz(6)
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  members WorkspaceMember[]
+
+  @@index([isDemo, resetState], map: "idx_workspaces_demo_reset_state")
+  @@index([demoSessionId], map: "idx_workspaces_demo_session_id")
+  @@map("workspaces")
+}
+
+model WorkspaceMember {
+  workspaceId                String              @map("workspace_id") @db.Uuid
+  userId                     String              @map("user_id") @db.Uuid
+  role                       WorkspaceMemberRole @default(OWNER)
+  geminiConsentAt            DateTime?           @map("gemini_consent_at") @db.Timestamptz(6)
+  geminiConsentRevokedAt     DateTime?           @map("gemini_consent_revoked_at") @db.Timestamptz(6)
+  geminiConsentPolicyVersion String?             @map("gemini_consent_policy_version") @db.VarChar(40)
+  createdAt                  DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                  DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sessions  Session[]
+
+  @@id([workspaceId, userId])
+  @@index([userId], map: "idx_workspace_members_user_id")
+  @@map("workspace_members")
+}
+
+model Session {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(128)
+  csrfTokenHash String    @map("csrf_token_hash") @db.VarChar(128)
+  idleExpiresAt DateTime  @map("idle_expires_at") @db.Timestamptz(6)
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(6)
+  lastSeenAt    DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  membership WorkspaceMember @relation(fields: [workspaceId, userId], references: [workspaceId, userId], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_sessions_workspace_id_id")
+  @@index([workspaceId, userId], map: "idx_sessions_workspace_user")
+  @@index([expiresAt], map: "idx_sessions_expires_at")
+  @@map("sessions")
+}
+
+model LoginRateLimit {
+  rateKey         String    @id @map("rate_key") @db.VarChar(128)
+  failedCount     Int       @default(0) @map("failed_count")
+  windowStartedAt DateTime  @map("window_started_at") @db.Timestamptz(6)
+  lockedUntil     DateTime? @map("locked_until") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([lockedUntil], map: "idx_login_rate_limits_locked_until")
+  @@map("login_rate_limits")
+}
