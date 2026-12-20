@@ -106,15 +106,15 @@ describe("CORE-02 Local Infrastructure Contract (Static Verification)", () => {
     const envContent = readFileSync(envExamplePath, "utf8");
 
     expect(envContent).toContain(
-      'DATABASE_URL="postgresql://postgres:postgres@localhost:5432/carilaba?schema=public"',
+      'DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/carilaba?schema=public"',
     );
     expect(envContent).toContain(
-      'DIRECT_URL="postgresql://postgres:postgres@localhost:5432/carilaba?schema=public"',
+      'DIRECT_URL="postgresql://postgres:postgres@127.0.0.1:5432/carilaba?schema=public"',
     );
     expect(envContent).toContain(
-      'TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/carilaba_test?schema=public"',
+      'TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/carilaba_test?schema=public"',
     );
-    expect(envContent).toContain('REDIS_URL="redis://localhost:6379"');
+    expect(envContent).toContain('REDIS_URL="redis://127.0.0.1:6379"');
     expect(envContent).toContain('MODEL_ID="gemini-3.1-flash-lite"');
     expect(envContent).toContain('SIMULATOR_A_BASE_URL="http://localhost:4001"');
     expect(envContent).toContain('SIMULATOR_B_BASE_URL="http://localhost:4002"');
