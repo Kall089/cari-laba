@@ -6,7 +6,7 @@ import type { PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 
 import { seedDemoAuthWorkspaces } from "../seeds/demo-auth";
-import { PrismaAuthRepository } from "./auth-repository";
+import { LOGIN_RATE_LIMIT_TX_OPTIONS, PrismaAuthRepository } from "./auth-repository";
 
 const packageRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 
@@ -120,6 +120,47 @@ describe("CORE-01 Prisma migration & PrismaAuthRepository contracts", () => {
       },
       data: { revokedAt },
     });
+  });
+
+  it("passes explicit burst-resilient maxWait/timeout options to prisma.$transaction on consumeLoginRateLimitBuckets", async () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const txStub = {
+      $queryRaw: vi.fn().mockResolvedValue([
+        {
+          rate_key: "email_ip:test",
+          failed_count: 0,
+          window_started_at: now,
+          locked_until: null,
+        },
+      ]),
+      $executeRaw: vi.fn().mockResolvedValue(1),
+    };
+    const transaction = vi.fn(
+      async (fn: (tx: typeof txStub) => Promise<unknown>, _options?: unknown) => fn(txStub),
+    );
+    const mockPrisma = {
+      $transaction: transaction,
+    } as unknown as PrismaClient;
+
+    const repo = new PrismaAuthRepository(mockPrisma);
+    const result = await repo.consumeLoginRateLimitBuckets(
+      [
+        {
+          bucketType: "email_ip",
+          rateKey: "email_ip:test",
+          maxAttempts: 5,
+          windowMs: 900_000,
+          lockoutMs: 900_000,
+        },
+      ],
+      now,
+    );
+
+    expect(result.allowed).toBe(true);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(transaction.mock.calls[0]?.[1]).toEqual(LOGIN_RATE_LIMIT_TX_OPTIONS);
+    expect(LOGIN_RATE_LIMIT_TX_OPTIONS.maxWait).toBeGreaterThanOrEqual(10_000);
+    expect(LOGIN_RATE_LIMIT_TX_OPTIONS.timeout).toBeGreaterThanOrEqual(10_000);
   });
 
   it("refuses to execute demo auth seed outside development/test (production, staging, unset NODE_ENV)", async () => {
