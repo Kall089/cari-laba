@@ -1,0 +1,169 @@
+import { randomUUID } from "node:crypto";
+
+import { AppError, toAppError, type ValidationErrorDetail } from "@carilaba/domain";
+import type { z } from "zod";
+
+import { logSecurityEvent } from "./logger";
+
+const MAX_DEFAULT_JSON_BYTES = 16 * 1024;
+const REQUEST_ID_PATTERN = /^[a-zA-Z0-9._-]{8,64}$/;
+
+export function getOrCreateRequestId(request: Request): string {
+  const incoming = request.headers.get("x-request-id")?.trim();
+  if (incoming && REQUEST_ID_PATTERN.test(incoming)) {
+    return incoming;
+  }
+  return randomUUID();
+}
+
+async function readRequestTextWithByteLimit(request: Request, maxBytes: number): Promise<string> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader.trim());
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "Ukuran payload melebihi batas maksimum.",
+        details: [{ field: "body", issue: "Payload exceeds maximum allowed size" }],
+      });
+    }
+  }
+
+  if (!request.body) {
+    return "";
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel("Payload exceeds maximum allowed size").catch(() => undefined);
+        throw new AppError({
+          code: "VALIDATION_ERROR",
+          message: "Ukuran payload melebihi batas maksimum.",
+          details: [{ field: "body", issue: "Payload exceeds maximum allowed size" }],
+        });
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder("utf-8", { fatal: false }).decode(combined);
+}
+
+/**
+ * Parses and strictly validates a JSON request body (API_CONTRACTS.md §4.4, ADR-006).
+ * Enforces exact `application/json` media type, streaming byte-size limit, and sanitized Zod validation details.
+ */
+export async function parseStrictJsonBody<T>(
+  request: Request,
+  schema: z.ZodType<T>,
+  maxBytes = MAX_DEFAULT_JSON_BYTES,
+): Promise<T> {
+  const contentType = request.headers.get("content-type") ?? "";
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/json") {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Content-Type harus application/json.",
+      details: [{ field: "content-type", issue: "Expected application/json" }],
+    });
+  }
+
+  const rawText = await readRequestTextWithByteLimit(request, maxBytes);
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Format JSON tidak valid.",
+      details: [{ field: "body", issue: "Invalid JSON syntax" }],
+    });
+  }
+
+  const result = schema.safeParse(parsedJson);
+  if (!result.success) {
+    const details: ValidationErrorDetail[] = result.error.issues.slice(0, 10).map((issue) => ({
+      field: issue.path.length > 0 ? issue.path.join(".") : "body",
+      issue: issue.code === "unrecognized_keys" ? "Field tidak diizinkan." : issue.message,
+    }));
+
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: "Data permintaan tidak valid.",
+      details,
+    });
+  }
+
+  return result.data;
+}
+
+export function jsonSuccess<T>(
+  body: T,
+  options: {
+    readonly status?: number;
+    readonly requestId: string;
+    readonly headers?: HeadersInit;
+  },
+): Response {
+  const headers = new Headers(options.headers);
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  headers.set("X-Request-Id", options.requestId);
+  headers.set("Cache-Control", "no-store");
+
+  return new Response(JSON.stringify(body), {
+    status: options.status ?? 200,
+    headers,
+  });
+}
+
+export function jsonError(error: unknown, requestId: string): Response {
+  const appError = toAppError(error);
+
+  if (appError.statusCode >= 500) {
+    logSecurityEvent({
+      event: "http_internal_error",
+      level: "error",
+      requestId,
+      errorCode: appError.code,
+    });
+  }
+
+  const headers = new Headers();
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  headers.set("X-Request-Id", requestId);
+  headers.set("Cache-Control", "no-store");
+
+  if (typeof appError.retryAfter === "number" && appError.retryAfter > 0) {
+    headers.set("Retry-After", String(Math.ceil(appError.retryAfter)));
+  }
+
+  return new Response(JSON.stringify(appError.toPublicBody()), {
+    status: appError.statusCode,
+    headers,
+  });
+}
