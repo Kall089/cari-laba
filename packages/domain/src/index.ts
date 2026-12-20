@@ -370,6 +370,15 @@ export {
   type ListingRiskCalculator,
 } from "./recommendations/pricing-guardrails";
 
+export {
+  aggregateCompatibleMonthlyImpact,
+  analyzeListingRiskSensitivity,
+  RISK_SENSITIVITY_DISCLAIMER,
+  STANDARD_VOLUME_DROP_SCENARIOS,
+  type AggregatedMonthlyImpact,
+  type AnalyzeListingRiskInput,
+} from "./recommendations/risk-analysis";
+
 export type {
   AgentEventRecord,
   AgentRunRecord,

@@ -36,34 +36,13 @@ import {
   type RecommendationProvenanceInput,
   type RecommendationStalenessAssessment,
 } from "./recommendation-contracts";
+import { analyzeListingRiskSensitivity } from "./risk-analysis";
 
 export type ListingRiskCalculator = (input: {
   readonly context: RecommendationListingContext;
   readonly currentContribution: IdrAmount;
   readonly targetContribution: IdrAmount;
 }) => ListingRiskAnalysisResult;
-
-const DEFAULT_UNAVAILABLE_RISK: ListingRiskAnalysisResult = Object.freeze({
-  available: false,
-  unavailableReason: "Data statistik volume bulanan yang valid tidak tersedia.",
-  isSensitivitySimulation: true,
-  disclaimer:
-    "Simulasi sensitivitas berdasarkan asumsi volume — bukan prediksi permintaan atau realisasi laba bersih.",
-  periodType: null,
-  periodStart: null,
-  periodEnd: null,
-  volumeSource: null,
-  volumeObservedAt: null,
-  isEstimatedVolume: false,
-  baselineMonthlyUnitsScaled: null,
-  baselineMonthlyUnits: null,
-  currentMonthlyContribution: null,
-  targetMonthlyContribution: null,
-  monthlyDelta: null,
-  breakEvenDropRate: null,
-  scenarios: Object.freeze([]),
-  currencyCode: "IDR",
-});
 
 function computeRelativeTargetPrice(
   expectedPrice: IdrAmount,
@@ -403,14 +382,21 @@ export function evaluateListingPriceRecommendation(
     assertProviderPriceConstraints(targetPrice, listing.currencyCode, providerConstraints);
   }
 
-  // 12. Deterministic risk sensitivity analysis (injected from CP-03 risk module or default unavailable)
+  // 12. Deterministic risk sensitivity analysis (CP-03)
   const risk = input.riskCalculator
     ? input.riskCalculator({
         context,
         currentContribution: current.contribution,
         targetContribution: targetCalc.contribution,
       })
-    : DEFAULT_UNAVAILABLE_RISK;
+    : analyzeListingRiskSensitivity({
+        workspaceId,
+        listingId: listing.id,
+        currencyCode: listing.currencyCode,
+        currentContributionPerUnit: current.contribution,
+        targetContributionPerUnit: targetCalc.contribution,
+        salesStat: context.latestMonthlySalesStat,
+      });
 
   // 13. Build auditable assumptions, risk scenarios payload, and input provenance
   const assumptions: Record<string, unknown> = {
