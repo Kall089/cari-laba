@@ -6,12 +6,14 @@ import {
   dataFreshnessSchema,
   listingStatusSchema,
   productStatusSchema,
+  simulatorFailModeSchema,
   type ConnectionStatus,
   type CostCompleteness,
   type DataFreshness,
   type ListingStatus,
   type ProductStatus,
   type ProviderCapability,
+  type SimulatorFailMode,
 } from "../enums/domain-enums";
 import { AppError } from "../errors/app-error";
 import {
@@ -268,6 +270,45 @@ export const syncConnectionResponseDtoSchema = z
   .strict();
 
 export type SyncConnectionResponseDto = z.infer<typeof syncConnectionResponseDtoSchema>;
+
+const EXTERNAL_LISTING_ID_PATTERN = /^[A-Za-z0-9._:-]{1,255}$/;
+
+export const updateConnectionFaultModeRequestSchema = z
+  .object({
+    failMode: simulatorFailModeSchema,
+    failListingId: z.string().regex(EXTERNAL_LISTING_ID_PATTERN).nullable().optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (
+      data.failMode === "NORMAL" &&
+      data.failListingId !== undefined &&
+      data.failListingId !== null
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["failListingId"],
+        message: "failListingId harus kosong atau null saat failMode adalah NORMAL.",
+      });
+    }
+  });
+
+export type UpdateConnectionFaultModeRequest = z.infer<
+  typeof updateConnectionFaultModeRequestSchema
+>;
+
+export const updateConnectionFaultModeResponseDtoSchema = z
+  .object({
+    connectionId: z.string().uuid(),
+    failMode: simulatorFailModeSchema,
+    failListingId: z.string().min(1).max(255).nullable(),
+    updatedAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export type UpdateConnectionFaultModeResponseDto = z.infer<
+  typeof updateConnectionFaultModeResponseDtoSchema
+>;
 
 // ============================================================================
 // Pure Domain Validation & Anti-Ambiguity Mapping Rules (DOMAIN_MODEL.md §5, ADR-003)
@@ -534,6 +575,7 @@ export interface CatalogSyncConnectionContext {
   readonly provider: ProviderCode;
   readonly externalShopId: string | null;
   readonly correlationId: string;
+  readonly resetEpoch?: number;
 }
 
 export interface CatalogSyncSnapshotResult {
@@ -555,6 +597,67 @@ export interface MarketplaceCatalogSyncPort {
   ): Promise<CatalogSyncSnapshotResult>;
 }
 
+export interface SimulatorFaultControlContext {
+  readonly workspaceId: string;
+  readonly provider: ProviderCode;
+  readonly failMode: SimulatorFailMode;
+  readonly failListingId: string | null;
+  readonly resetEpoch: number;
+  readonly idempotencyKey?: string;
+  readonly correlationId: string;
+}
+
+export interface SimulatorFaultControlResult {
+  readonly failMode: SimulatorFailMode;
+  readonly failListingId: string | null;
+  readonly resetEpoch: number;
+  readonly providerRequestId: string;
+  readonly updatedAt: string;
+}
+
+/**
+ * Narrow domain port for backend-mediated Simulator fault configuration (ADR-005, DG-4.4).
+ * Implemented in `packages/integrations` over authenticated internal HTTP.
+ */
+export interface SimulatorFaultControlPort {
+  setFaultMode(context: SimulatorFaultControlContext): Promise<SimulatorFaultControlResult>;
+}
+
+export interface StoredFaultIdempotencyHit {
+  readonly requestHash: string;
+  readonly status: string;
+  readonly responseSnapshot: UpdateConnectionFaultModeResponseDto | null;
+}
+
+export interface SimulatorFaultPersistencePort {
+  updateConnectionSimulatorFaultConfig(
+    workspaceId: string,
+    connectionId: string,
+    failMode: SimulatorFailMode,
+    failListingId: string | null,
+    updatedAt: Date,
+    tx: TransactionScope,
+  ): Promise<void>;
+
+  findFaultControlIdempotency(
+    workspaceId: string,
+    idempotencyKey: string,
+  ): Promise<StoredFaultIdempotencyHit | null>;
+
+  saveFaultControlIdempotency(
+    input: {
+      readonly workspaceId: string;
+      readonly actorId: string;
+      readonly connectionId: string;
+      readonly idempotencyKey: string;
+      readonly requestHash: string;
+      readonly responseSnapshot: UpdateConnectionFaultModeResponseDto;
+      readonly completedAt: Date;
+    },
+    tx: TransactionScope,
+  ): Promise<void>;
+}
+
 // ============================================================================
 // CORE-03 Catalog Persistence Ports (Tenant-Scoped, Bounded, Anti-N+1)
 // ============================================================================
@@ -568,6 +671,8 @@ export interface CatalogConnectionRecord {
   readonly isSimulator: boolean;
   readonly status: ConnectionStatus;
   readonly capabilities: readonly ProviderCapability[];
+  readonly simulatorFailMode?: SimulatorFailMode | null;
+  readonly simulatorFailListingId?: string | null;
   readonly lastSyncedAt: Date | null;
   readonly lastSyncErrorCode: string | null;
   readonly createdAt: Date;
