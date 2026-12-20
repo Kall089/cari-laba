@@ -1,2 +1,29 @@
 export { createPrismaClient, getPrismaClient, type PrismaClient } from "./client";
-export { PrismaAuthRepository } from "./repositories/auth-repository";
+export { mapPrismaErrorToAppError } from "./errors/prisma-error-mapper";
+export {
+  DEFAULT_TX_OPTIONS,
+  PrismaUnitOfWork,
+  resolvePrismaClient,
+  type PrismaClientOrTransaction,
+} from "./unit-of-work";
+export { LOGIN_RATE_LIMIT_TX_OPTIONS, PrismaAuthRepository } from "./repositories/auth-repository";
+export {
+  PrismaMarketplaceConnectionRepository,
+  PrismaMarketplaceListingRepository,
+  PrismaProductRepository,
+} from "./repositories/catalog-repositories";
+export {
+  PrismaApprovalRepository,
+  PrismaExecutionRepository,
+  PrismaListingReservationRepository,
+  PrismaOutboxRepository,
+  PrismaProposalRepository,
+  PrismaRecommendationRepository,
+} from "./repositories/workflow-repositories";
+export {
+  PrismaAgentRunRepository,
+  PrismaAuditLogRepository,
+  PrismaBudgetLedgerRepository,
+  PrismaIdempotencyRepository,
+  PrismaRateLimitRepository,
+} from "./repositories/governance-repositories";
