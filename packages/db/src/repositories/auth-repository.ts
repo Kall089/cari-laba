@@ -18,6 +18,16 @@ interface LockedRateLimitRow {
   readonly locked_until: Date | null;
 }
 
+/**
+ * Interactive transaction wait/timeout envelope for atomic login rate limiting.
+ * Prevents spurious Prisma P2028 errors under concurrent login bursts or cold pool checkout
+ * when Prisma's default 2000ms maxWait is exceeded.
+ */
+export const LOGIN_RATE_LIMIT_TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 10_000,
+} as const;
+
 export class PrismaAuthRepository implements AuthRepository {
   private readonly prisma: PrismaClient;
 
@@ -411,7 +421,7 @@ export class PrismaAuthRepository implements AuthRepository {
         newlyLockedBuckets,
         retryAfterSec: newlyLockedRetrySec,
       };
-    });
+    }, LOGIN_RATE_LIMIT_TX_OPTIONS);
   }
 
   public async refundLoginRateLimitBucket(
