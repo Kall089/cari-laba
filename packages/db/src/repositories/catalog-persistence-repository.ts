@@ -6,6 +6,8 @@ import {
   MAX_NESTED_LISTINGS_PER_PRODUCT,
   parseCanonicalProvider,
   providerCapabilitySchema,
+  simulatorFailModeSchema,
+  updateConnectionFaultModeResponseDtoSchema,
   type BoundedProductListingsSlice,
   type CatalogConnectionListFilter,
   type CatalogConnectionRecord,
@@ -24,8 +26,12 @@ import {
   type ProductMatchCandidate,
   type ProductStatus,
   type ProviderCapability,
+  type SimulatorFailMode,
+  type SimulatorFaultPersistencePort,
+  type StoredFaultIdempotencyHit,
   type SyncListingUpsertPlanItem,
   type TransactionScope,
+  type UpdateConnectionFaultModeResponseDto,
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
@@ -132,6 +138,14 @@ interface RawBoundedListingRow {
   requires_reconciliation: boolean;
 }
 
+function parseSimulatorFailMode(value: string | null | undefined): SimulatorFailMode | null {
+  if (!value) {
+    return null;
+  }
+  const parsed = simulatorFailModeSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 function mapConnectionRow(row: {
   id: string;
   workspaceId: string;
@@ -141,6 +155,8 @@ function mapConnectionRow(row: {
   isSimulator: boolean;
   status: ConnectionStatus;
   capabilities: Prisma.JsonValue;
+  simulatorFailMode?: string | null;
+  simulatorFailListingId?: string | null;
   lastSyncedAt: Date | null;
   lastSyncErrorCode: string | null;
   createdAt: Date;
@@ -155,12 +171,17 @@ function mapConnectionRow(row: {
     isSimulator: row.isSimulator,
     status: row.status,
     capabilities: parseCapabilities(row.capabilities),
+    simulatorFailMode: parseSimulatorFailMode(row.simulatorFailMode),
+    simulatorFailListingId: row.simulatorFailListingId ?? null,
     lastSyncedAt: row.lastSyncedAt,
     lastSyncErrorCode: row.lastSyncErrorCode,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
+
+const FAULT_CONTROL_IDEMPOTENCY_OPERATION = "PATCH_CONNECTION_FAULT_MODE";
+const FAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Tenant-scoped PostgreSQL/Prisma persistence adapter for CORE-03 catalog queries and sync upserts.
@@ -173,7 +194,9 @@ function mapConnectionRow(row: {
  * - Idempotent listing upsert respecting ADR-003 nullable `external_variant_id` uniqueness.
  * - Fail-closed currency (`IDR`) and canonical provider (`simulator-a` | `simulator-b`) mapping.
  */
-export class PrismaCatalogRepository implements CatalogPersistencePort {
+export class PrismaCatalogRepository
+  implements CatalogPersistencePort, SimulatorFaultPersistencePort
+{
   private readonly prisma: PrismaClient;
 
   constructor(prisma: PrismaClient) {
@@ -513,6 +536,8 @@ export class PrismaCatalogRepository implements CatalogPersistencePort {
           isSimulator: true,
           status: true,
           capabilities: true,
+          simulatorFailMode: true,
+          simulatorFailListingId: true,
           lastSyncedAt: true,
           lastSyncErrorCode: true,
           createdAt: true,
@@ -567,6 +592,8 @@ export class PrismaCatalogRepository implements CatalogPersistencePort {
           isSimulator: true,
           status: true,
           capabilities: true,
+          simulatorFailMode: true,
+          simulatorFailListingId: true,
           lastSyncedAt: true,
           lastSyncErrorCode: true,
           createdAt: true,
@@ -837,6 +864,115 @@ export class PrismaCatalogRepository implements CatalogPersistencePort {
         data: {
           lastSyncErrorCode: errorCode.slice(0, 80),
           lastSyncErrorAt: failedAt,
+        },
+      });
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async updateConnectionSimulatorFaultConfig(
+    workspaceId: string,
+    connectionId: string,
+    failMode: SimulatorFailMode,
+    failListingId: string | null,
+    updatedAt: Date,
+    tx: TransactionScope,
+  ): Promise<void> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      await client.marketplaceConnection.update({
+        where: {
+          workspaceId_id: {
+            workspaceId,
+            id: connectionId,
+          },
+        },
+        data: {
+          simulatorFailMode: failMode,
+          simulatorFailListingId: failMode === "NORMAL" ? null : failListingId,
+          updatedAt,
+        },
+      });
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async findFaultControlIdempotency(
+    workspaceId: string,
+    idempotencyKey: string,
+  ): Promise<StoredFaultIdempotencyHit | null> {
+    try {
+      const row = await this.prisma.idempotencyRecord.findUnique({
+        where: {
+          workspaceId_operation_idempotencyKey: {
+            workspaceId,
+            operation: FAULT_CONTROL_IDEMPOTENCY_OPERATION,
+            idempotencyKey,
+          },
+        },
+        select: {
+          requestHash: true,
+          status: true,
+          responseSnapshot: true,
+        },
+      });
+
+      if (!row) {
+        return null;
+      }
+
+      const parsed = updateConnectionFaultModeResponseDtoSchema.safeParse(row.responseSnapshot);
+      return {
+        requestHash: row.requestHash,
+        status: row.status,
+        responseSnapshot: parsed.success ? parsed.data : null,
+      };
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async saveFaultControlIdempotency(
+    input: {
+      readonly workspaceId: string;
+      readonly actorId: string;
+      readonly connectionId: string;
+      readonly idempotencyKey: string;
+      readonly requestHash: string;
+      readonly responseSnapshot: UpdateConnectionFaultModeResponseDto;
+      readonly completedAt: Date;
+    },
+    tx: TransactionScope,
+  ): Promise<void> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      await client.idempotencyRecord.upsert({
+        where: {
+          workspaceId_operation_idempotencyKey: {
+            workspaceId: input.workspaceId,
+            operation: FAULT_CONTROL_IDEMPOTENCY_OPERATION,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+        update: {
+          status: "COMPLETED",
+          responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          completedAt: input.completedAt,
+        },
+        create: {
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          operation: FAULT_CONTROL_IDEMPOTENCY_OPERATION,
+          idempotencyKey: input.idempotencyKey,
+          requestHash: input.requestHash,
+          status: "COMPLETED",
+          resourceType: "MarketplaceConnection",
+          resourceId: input.connectionId,
+          responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          expiresAt: new Date(input.completedAt.getTime() + FAULT_IDEMPOTENCY_TTL_MS),
+          completedAt: input.completedAt,
         },
       });
     } catch (error) {

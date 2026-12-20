@@ -10,7 +10,8 @@ import {
   type SimulatorListingRecord,
 } from "../../apps/simulator/src/index.ts";
 
-const RUN_PG_SIM_TESTS = process.env.RUN_PG_INTEGRATION_TESTS === "1";
+const RUN_PG_SIM_TESTS =
+  process.env.RUN_PG_INTEGRATION_TESTS === "true" || process.env.RUN_PG_INTEGRATION_TESTS === "1";
 const SIMULATOR_TEST_DB_URL =
   process.env.SIMULATOR_TEST_DATABASE_URL ??
   "postgresql://postgres:postgres@127.0.0.1:5432/carilaba_simulator_test?schema=public";
