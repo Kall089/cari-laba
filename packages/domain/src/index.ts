@@ -189,6 +189,75 @@ export {
 } from "./catalog/cost-dto";
 
 export {
+  CANONICAL_COST_COMPONENT_KEYS,
+  computeFixedUnitCost,
+  COST_SOURCE_VALUES,
+  costInvalidationSummarySchema,
+  costSourceSchema,
+  evaluateProductCostInput,
+  isMateriallyEqualProductCost,
+  OPTIONAL_COST_COMPONENT_KEYS,
+  patchProductCostAssumptionsSchema,
+  patchProductCostComponentsSchema,
+  patchProductCostRequestSchema,
+  patchProductCostResponseDtoSchema,
+  patchProductCostSourceSchema,
+  productIdParamSchema,
+  type CostComponentKey,
+  type CostInvalidationSummary,
+  type CostSource,
+  type EvaluatedProductCost,
+  type PatchProductCostRequest,
+  type PatchProductCostResponseDto,
+} from "./finance/cost-config";
+
+export {
+  computeBreakEvenPrice,
+  computeTargetMarginPrice,
+  computeUnitContribution,
+  evaluateListingProfitability,
+  type BreakEvenPriceResult,
+  type ComputeBreakEvenPriceInput,
+  type ComputeTargetMarginPriceInput,
+  type ComputeUnitContributionInput,
+  type EvaluateListingProfitabilityInput,
+  type ListingProfitabilityEvaluation,
+  type TargetMarginPriceResult,
+  type UnitContributionResult,
+} from "./finance/profitability";
+
+export {
+  resolveAuthoritativeConnectionFeeRate,
+  validateConnectionFeeRateValue,
+  type AuthoritativeConnectionFeeSource,
+} from "./finance/fee-ownership";
+
+export {
+  assertProposalItemsSnapshotsCurrent,
+  type ProposalApprovalConnectionSnapshot,
+  type ProposalApprovalCostSnapshot,
+  type ProposalApprovalItemSnapshotContext,
+  type ProposalApprovalListingSnapshot,
+  type ProposalApprovalRecommendationSnapshot,
+  type ProposalApprovalSnapshotHeader,
+  type ValidatedProposalApprovalSnapshot,
+  type ValidateProposalApprovalSnapshotsInput,
+} from "./finance/proposal-snapshot-guard";
+
+export type {
+  ConnectionFeePersistencePort,
+  CreateProductCostVersionInput,
+  LockedProductForCostUpdate,
+  LockedProposalApprovalSnapshotContext,
+  ProductCostPersistencePort,
+  ProposalSnapshotLoaderPort,
+  SaveProductCostIdempotencyInput,
+  StoredProductCostIdempotencyHit,
+  UpdateConnectionFeeRateInput,
+  UpdateConnectionFeeRateResult,
+} from "./finance/cost-ports";
+
+export {
   assertNoDuplicateExternalListings,
   buildExternalListingCompositeKey,
   CANONICAL_PROVIDERS,

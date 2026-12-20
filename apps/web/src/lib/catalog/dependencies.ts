@@ -2,6 +2,7 @@ import {
   getPrismaClient,
   PrismaAuditLogRepository,
   PrismaCatalogRepository,
+  PrismaProductCostRepository,
   PrismaUnitOfWork,
 } from "@carilaba/db";
 import {
@@ -18,16 +19,25 @@ import {
 } from "@/lib/auth/actor-resolver";
 
 import { CatalogService } from "./catalog-service";
+import { ProductCostService } from "./product-cost-service";
 
 export interface CatalogRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly catalogService: CatalogService;
 }
 
-let cachedDefaultCatalogDeps: CatalogRouteDependencies | null = null;
+export interface ProductCostRouteDependencies {
+  readonly auth: AuthRequestDependencies;
+  readonly productCostService: ProductCostService;
+}
+
+export interface FullCatalogRouteDependencies
+  extends CatalogRouteDependencies, ProductCostRouteDependencies {}
+
+let cachedDefaultCatalogDeps: FullCatalogRouteDependencies | null = null;
 
 /**
- * Runtime composition root for CORE-03/CORE-04 catalog & connection endpoints.
+ * Runtime composition root for CORE-03/CORE-04/CORE-05 catalog, connection & cost endpoints.
  *
  * - When Simulator environment variables (`SIMULATOR_A_BASE_URL`, `SIMULATOR_B_BASE_URL`,
  *   `SIMULATOR_SERVICE_TOKEN`) are configured cleanly, wires the concrete HTTP
@@ -38,7 +48,7 @@ let cachedDefaultCatalogDeps: CatalogRouteDependencies | null = null;
  */
 export function createCatalogDependenciesFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
-): CatalogRouteDependencies {
+): FullCatalogRouteDependencies {
   const prisma = getPrismaClient();
   const catalogRepo = new PrismaCatalogRepository(prisma);
   const simConfig = loadSimulatorClientConfig(env);
@@ -53,22 +63,33 @@ export function createCatalogDependenciesFromEnv(
     simulatorFaultControlPort = new SimulatorFaultControlAdapter(marketplaceAdapter);
   }
 
+  const auditLogRepo = new PrismaAuditLogRepository(prisma);
+  const unitOfWork = new PrismaUnitOfWork(prisma);
+  const productCostRepo = new PrismaProductCostRepository(prisma);
+
   const catalogService = new CatalogService({
     catalogRepo,
     simulatorFaultPersistence: catalogRepo,
-    auditLogRepo: new PrismaAuditLogRepository(prisma),
-    unitOfWork: new PrismaUnitOfWork(prisma),
+    auditLogRepo,
+    unitOfWork,
     catalogSyncPort,
     simulatorFaultControlPort,
+  });
+
+  const productCostService = new ProductCostService({
+    productCostRepo,
+    auditLogRepo,
+    unitOfWork,
   });
 
   return {
     auth: getDefaultAuthDependencies(),
     catalogService,
+    productCostService,
   };
 }
 
-export function getDefaultCatalogDependencies(): CatalogRouteDependencies {
+export function getDefaultCatalogDependencies(): FullCatalogRouteDependencies {
   if (cachedDefaultCatalogDeps) {
     return cachedDefaultCatalogDeps;
   }
