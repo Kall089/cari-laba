@@ -250,8 +250,8 @@ describePg("CORE-02 Live PostgreSQL 16 Foundation Integration Tests (carilaba_te
     const productA1 = catalog.productA1Id;
     const connA1 = catalog.connectionA1Id;
     const listingA1 = catalog.listingA1Id;
-    const now = new Date("2026-12-20T12:00:00.000Z");
-    const expiresAt = new Date("2026-12-20T12:15:00.000Z");
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 15 * 60 * 1000);
 
     const run = await prisma.agentRun.create({
       data: {
