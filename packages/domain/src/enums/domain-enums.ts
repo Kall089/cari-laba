@@ -153,3 +153,35 @@ export const PROVIDER_CAPABILITIES = [
 ] as const;
 export type ProviderCapability = (typeof PROVIDER_CAPABILITIES)[number];
 export const providerCapabilitySchema = z.enum(PROVIDER_CAPABILITIES);
+
+/**
+ * Single authoritative active listing reservation enums ratified by DG-2.3 (APPROVED 2026-12-20).
+ */
+export const LISTING_RESERVATION_HOLDER_TYPES = ["PROPOSAL", "EXECUTION"] as const;
+export type ListingReservationHolderType = (typeof LISTING_RESERVATION_HOLDER_TYPES)[number];
+export const listingReservationHolderTypeSchema = z.enum(LISTING_RESERVATION_HOLDER_TYPES);
+
+export const LISTING_RESERVATION_REASONS = [
+  "PENDING_PROPOSAL",
+  "EXECUTION_ACTIVE",
+  "FAILED_RETRYABLE",
+  "UNKNOWN_RECONCILING",
+  "UNVERIFIED_QUARANTINE",
+] as const;
+export type ListingReservationReason = (typeof LISTING_RESERVATION_REASONS)[number];
+export const listingReservationReasonSchema = z.enum(LISTING_RESERVATION_REASONS);
+
+export const LISTING_RESERVATION_RELEASE_REASONS = [
+  "VERIFIED",
+  "REJECTED",
+  "EXPIRED",
+  "SUPERSEDED",
+  "NOT_SELECTED",
+  "STALE",
+  "ABANDONED",
+  "RETRY_EXHAUSTED",
+  "RECONCILED",
+  "RESET_DEMO",
+] as const;
+export type ListingReservationReleaseReason = (typeof LISTING_RESERVATION_RELEASE_REASONS)[number];
+export const listingReservationReleaseReasonSchema = z.enum(LISTING_RESERVATION_RELEASE_REASONS);

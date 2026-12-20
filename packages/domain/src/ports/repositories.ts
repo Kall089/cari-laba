@@ -1,3 +1,4 @@
+import type { ProductCostRecord } from "../catalog/cost-dto";
 import type {
   AgentMode,
   AgentRunStatus,
@@ -9,6 +10,9 @@ import type {
   CostCompleteness,
   DataFreshness,
   ExecutionStatus,
+  ListingReservationHolderType,
+  ListingReservationReason,
+  ListingReservationReleaseReason,
   ListingStatus,
   OutboxStatus,
   PricingMode,
@@ -29,8 +33,7 @@ import type { CurrencyCode, IdrAmount } from "../money/money-idr";
  * - Zero ORM/Prisma/Next/Redis/Gemini imports.
  * - Every tenant-scoped read/write requires explicit trusted `workspaceId`.
  * - Monetary amounts use `IdrAmount` (`bigint`), rates use `DecimalRate` (`NUMERIC(9,6)`).
- * - ProductCost 6-component field names are intentionally omitted until Phase 2 Decision 2.1
- *   reconciles DATABASE_SCHEMA.md §6.7 vs ADR-006 §6.
+ * - Aligned with accepted ADRs (ADR-001..ADR-006) and approved CORE-02 Decision Gates (DG-2.1..DG-2.4).
  */
 
 export interface CursorPageRequest {
@@ -85,21 +88,6 @@ export interface ProductRecord {
   readonly updatedAt: Date;
 }
 
-/**
- * Versioned cost metadata safe across all decisions.
- * Detailed 6-component breakdown fields will extend this record once Decision 2.1 is ratified.
- */
-export interface ProductCostMetadataRecord {
-  readonly id: string;
-  readonly workspaceId: string;
-  readonly productId: string;
-  readonly version: number;
-  readonly completeness: CostCompleteness;
-  readonly currencyCode: CurrencyCode;
-  readonly createdBy: string | null;
-  readonly createdAt: Date;
-}
-
 export interface ProductListFilter {
   readonly search?: string;
   readonly connectionId?: string;
@@ -114,10 +102,7 @@ export interface ProductRepository {
     filter: ProductListFilter,
     page: CursorPageRequest,
   ): Promise<CursorPageResult<ProductRecord>>;
-  findLatestCostMetadata(
-    workspaceId: string,
-    productId: string,
-  ): Promise<ProductCostMetadataRecord | null>;
+  findLatestCost(workspaceId: string, productId: string): Promise<ProductCostRecord | null>;
 }
 
 export interface MarketplaceListingRecord {
@@ -265,6 +250,36 @@ export interface ExecutionRepository {
   ): Promise<readonly ExecutionAttemptRecord[]>;
 }
 
+/**
+ * Single authoritative active listing reservation record ratified by DG-2.3 (APPROVED 2026-12-20).
+ * At most one row with `releasedAt === null` exists per `(workspaceId, listingId)`.
+ */
+export interface ListingReservationRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly listingId: string;
+  readonly holderType: ListingReservationHolderType;
+  readonly proposalId: string | null;
+  readonly proposalItemId: string | null;
+  readonly executionId: string | null;
+  readonly reason: ListingReservationReason;
+  readonly resetEpoch: bigint;
+  readonly acquiredAt: Date;
+  readonly releasedAt: Date | null;
+  readonly releaseReason: ListingReservationReleaseReason | null;
+}
+
+export interface ListingReservationRepository {
+  findActiveByListing(
+    workspaceId: string,
+    listingId: string,
+  ): Promise<ListingReservationRecord | null>;
+  listActiveByListings(
+    workspaceId: string,
+    listingIds: readonly string[],
+  ): Promise<readonly ListingReservationRecord[]>;
+}
+
 export interface OutboxEventRecord {
   readonly eventId: string;
   readonly workspaceId: string;
@@ -386,4 +401,20 @@ export interface IdempotencyRepository {
     operation: string,
     idempotencyKey: string,
   ): Promise<IdempotencyRecord | null>;
+}
+
+/**
+ * Generic non-auth rate limit record (`rate_limits`, DG-2.2).
+ * Authentication login rate limiting remains isolated in `login_rate_limits` (`AuthRepository`).
+ */
+export interface RateLimitRecord {
+  readonly key: string;
+  readonly windowStart: Date;
+  readonly count: number;
+  readonly expiresAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface RateLimitRepository {
+  findWindow(key: string, windowStart: Date): Promise<RateLimitRecord | null>;
 }
