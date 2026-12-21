@@ -47,3 +47,5 @@ export {
   type FixedWorkflowExecutionContext,
   type FixedWorkflowExecutionOutcome,
 } from "./workflows/margin-review";
+
+export { AgentRunManager, type AgentRunManagerDependencies } from "./run-manager";
