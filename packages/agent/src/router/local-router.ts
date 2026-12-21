@@ -1,4 +1,5 @@
 import {
+  compareRates,
   MARGIN_REVIEW_WORKFLOW_DEFAULTS,
   parseUnitIntervalDecimalRate,
   type AgentWorkflowInput,
@@ -7,17 +8,20 @@ import {
 } from "@carilaba/domain";
 
 /**
- * Deterministic local router for CORE-07 `FIXED` mode (`ADR-008`, `AI_AGENT_SPEC.md`, `C01`/`C02`).
+ * Deterministic local router for CORE-07 `FIXED` mode (`ADR-008`, hardened in `CP-07`).
  *
  * Rules:
  * - Zero LLM / Gemini calls.
  * - Pure greetings (`C01`) and pure off-topic messages (`C02`) MUST execute with zero tool calls.
- * - Greeting + business task (e.g., "Halo, cek margin di bawah 10%") MUST route to `margin_review`,
- *   NOT get trapped by pure greeting.
- * - Chat approval attempts ("setuju", "approve", "ubah sekarang") are ALWAYS refused safely.
- * - Strictly separates margin threshold (`maxMarginPct`) from target margin (`targetMarginPct`).
- * - Broad NL nominal/relative price parsing is NOT guessed (`NEXT-05` boundary); requires structured
- *   `workflow.pricing` or clarification.
+ * - Greeting + business task routes to `margin_review` (never trapped by pure greeting).
+ * - Chat approval attempts ("setuju", "approve", "langsung ubah harga") ALWAYS take priority
+ *   over generic margin triggers and are refused safely (`CP07-F05`).
+ * - Free-form explicit/relative price commands ALWAYS take priority over generic margin triggers
+ *   and request structured pricing input (`CP07-F05`).
+ * - Product query extraction stops at Indonesian prepositions/function words so phrases like
+ *   "cek margin produk di bawah target" or "produk yang rugi" never produce false product names (`CP07-F03`).
+ * - Invalid explicit percentages (`0%`, `100%`, `150%`, negative) and threshold/target inversion
+ *   (`targetMarginPct < maxMarginPct`) are NEVER silently replaced with defaults (`CP07-F04`).
  */
 
 export type LocalRouteDecision =
@@ -49,7 +53,9 @@ export type LocalRouteDecision =
   | {
       readonly kind: "clarification_needed";
       readonly clarificationKind: "pricing_parameter" | "intent";
-      readonly reason: string;
+      readonly reason:
+        "structured_pricing_required" | "invalid_percentage_range" | "target_below_threshold";
+      readonly detail?: string;
     }
   | {
       readonly kind: "unsupported_fixed_request";
@@ -68,10 +74,10 @@ const PROPOSE_ACTION_PATTERN =
   /(?:buat\s+proposal|usulkan\s+harga|buatkan\s+proposal|siapkan\s+proposal|propose)/i;
 
 const RECOMMEND_ACTION_PATTERN =
-  /(?:rekomendasi|sarankan|hitung\s+harga\s+target|target\s+margin|target\s+\d)/i;
+  /(?:rekomendasi|sarankan|hitung\s+harga\s+target|target\s+margin|target\s+-?\d)/i;
 
 const FREEFORM_EXPLICIT_OR_RELATIVE_PRICE_PATTERN =
-  /(?:(?:ubah|ganti|set|naikkan|turunkan|naik|turun)\s+(?:harga\s+)?(?:ke|jadi|menjadi|sebesar)?\s*(?:rp\.?\s*\d[\d.,]*|\+?\s*-?\s*\d+(?:[.,]\d+)?\s*%))/i;
+  /(?:(?:ubah|ganti|set|naikkan|turunkan|naik|turun)\s+(?:harga\s+)?(?:ke|jadi|menjadi|sebesar)?\s*(?:rp\.?\s*\d[\d.,]*|[+-]?\s*\d+(?:[.,]\d+)?\s*%))/i;
 
 const OFFTOPIC_KEYWORD_PATTERN =
   /(?:cuaca|hujan|ramalan|politik|presiden|pemilu|resep\s+masak|masakan|sepak\s*bola|pertandingan|lirik\s+lagu|puisi|cerpen|lelucon|joke|film|bioskop|horoskop|zodiak|coding\s+python|javascript|kripto|bitcoin|saham|ibukota|ibu\s+kota|sejarah\s+dunia)/i;
@@ -80,7 +86,8 @@ const BUSINESS_DOMAIN_KEYWORD_PATTERN =
   /(?:margin|harga|produk|sku|toko|marketplace|biaya|hpp|cogs|fee|komisi|proposal|eksekusi|stok|penjualan|omzet|untung|rugi|laba|katalog|listing|varian|diskon|iklan)/i;
 
 /**
- * Exact string-based percentage to decimal rate converter (e.g. `"10"` -> `"0.10"`, `"12.5"` -> `"0.125"`).
+ * Exact string-based percentage to decimal rate converter for strictly open interval `(0%, 100%)`
+ * (e.g. `"10"` -> `"0.1"`, `"12.5"` -> `"0.125"`, `"0"` -> `null`, `"100"` -> `null`, `"-5"` -> `null`).
  * Zero binary floating-point arithmetic.
  */
 export function convertPercentLiteralToDecimalRateString(percentLiteral: string): string | null {
@@ -105,43 +112,119 @@ export function convertPercentLiteralToDecimalRateString(percentLiteral: string)
   }
 }
 
-function extractThresholdPercent(message: string): { raw: string; rate: string } | null {
+type ExtractedPercentResult =
+  | { readonly status: "absent" }
+  | { readonly status: "valid"; readonly raw: string; readonly rate: string }
+  | { readonly status: "invalid"; readonly raw: string };
+
+function extractThresholdPercent(message: string): ExtractedPercentResult {
   const match = message.match(
-    /(?:di\s*bawah|kurang\s+dari|maksimal|maks\.?|below|under|<=|<)\s*(\d{1,2}(?:[.,]\d{1,4})?)\s*%/i,
+    /(?:di\s*bawah|kurang\s+dari|maksimal|maks\.?|below|under|<=|<)\s*([+-]?\d+(?:[.,]\d+)?)\s*%/i,
   );
   if (!match?.[1]) {
-    return null;
+    return { status: "absent" };
   }
   const rate = convertPercentLiteralToDecimalRateString(match[1]);
-  return rate ? { raw: match[1], rate } : null;
+  return rate ? { status: "valid", raw: match[1], rate } : { status: "invalid", raw: match[1] };
 }
 
-function extractTargetPercent(message: string): { raw: string; rate: string } | null {
+function extractTargetPercent(message: string): ExtractedPercentResult {
   const match = message.match(
-    /(?:target\s*(?:margin)?(?:\s+(?:ke|menjadi))?|menjadi\s+margin)\s*(\d{1,2}(?:[.,]\d{1,4})?)\s*%/i,
+    /(?:target\s*(?:margin)?(?:\s+(?:ke|menjadi))?|menjadi\s+margin)\s*([+-]?\d+(?:[.,]\d+)?)\s*%/i,
   );
   if (!match?.[1]) {
-    return null;
+    return { status: "absent" };
   }
   const rate = convertPercentLiteralToDecimalRateString(match[1]);
-  return rate ? { raw: match[1], rate } : null;
+  return rate ? { status: "valid", raw: match[1], rate } : { status: "invalid", raw: match[1] };
 }
 
-function extractQuotedOrNamedProductQuery(message: string): string | null {
+const INDONESIAN_PRODUCT_STOPWORDS = new Set([
+  "di",
+  "dibawah",
+  "bawah",
+  "yang",
+  "dengan",
+  "bermargin",
+  "margin",
+  "target",
+  "pada",
+  "untuk",
+  "dari",
+  "ke",
+  "saya",
+  "kami",
+  "ini",
+  "itu",
+  "semua",
+  "apa",
+  "mana",
+  "toko",
+  "kurang",
+  "lebih",
+  "rugi",
+  "tipis",
+  "rendah",
+  "kecil",
+  "maksimal",
+  "minimal",
+  "tertentu",
+  "dan",
+  "atau",
+  "lalu",
+  "serta",
+  "rekomendasi",
+  "proposal",
+  "harga",
+]);
+
+/**
+ * Extracts explicit product names from quotes (`"..."`) or bounded `produk <Name>` patterns
+ * while stopping immediately at Indonesian prepositions and function words (`CP07-F03`).
+ */
+export function extractQuotedOrNamedProductQuery(message: string): string | null {
   const quoted = message.match(/["“]([^"”]{2,80})["”]/);
   if (quoted?.[1]) {
-    return quoted[1].trim();
+    const cleaned = quoted[1].trim();
+    return cleaned.length > 0 ? cleaned : null;
   }
-  const produkMatch = message.match(
-    /(?:produk|barang|item)\s+([a-zA-Z0-9][a-zA-Z0-9\s-]{1,50}?)(?:\s+(?:di\s*bawah|kurang|target|dengan|pada|untuk|di\s+toko|$)|[,.!?]|$)/i,
-  );
-  if (produkMatch?.[1]) {
-    const candidate = produkMatch[1].trim();
-    if (!/^(?:saya|kami|yang|ini|itu|semua|apa|mana)$/i.test(candidate)) {
-      return candidate;
+
+  const afterKeyword = message.match(/(?:\bproduk|\bbarang|\bitem)\s+(.+)$/i);
+  if (!afterKeyword?.[1]) {
+    return null;
+  }
+
+  // Split at sentence punctuation first
+  const clause = afterKeyword[1].split(/[,.!?;\n]/)[0]?.trim() ?? "";
+  if (clause.length === 0) {
+    return null;
+  }
+
+  const tokens = clause.split(/\s+/);
+  const collected: string[] = [];
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (INDONESIAN_PRODUCT_STOPWORDS.has(lower)) {
+      break;
+    }
+    if (/^[<>=%+-]/.test(token) || /^\d+(?:[.,]\d+)?%$/.test(token)) {
+      break;
+    }
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(token)) {
+      break;
+    }
+    collected.push(token);
+    if (collected.length >= 6) {
+      break;
     }
   }
-  return null;
+
+  if (collected.length === 0) {
+    return null;
+  }
+
+  const candidate = collected.join(" ").trim();
+  return candidate.length >= 2 ? candidate : null;
 }
 
 export function routeLocalFixedRequest(input: {
@@ -162,19 +245,16 @@ export function routeLocalFixedRequest(input: {
     return { kind: "greeting" };
   }
 
-  // Approval via chat is strictly forbidden (`AGENTS.md §8`, `AI_AGENT_SPEC.md`).
-  if (APPROVAL_INTENT_PATTERN.test(trimmed) && !MARGIN_TRIGGER_PATTERN.test(trimmed)) {
+  // CP07-F05: Approval via chat ALWAYS takes priority over generic margin triggers.
+  if (APPROVAL_INTENT_PATTERN.test(trimmed)) {
     return {
       kind: "approval_refusal",
       reason: "chat_approval_forbidden",
     };
   }
 
-  // Broad free-form nominal/relative price change belongs to structured UI form or NEXT-05 parser.
-  if (
-    FREEFORM_EXPLICIT_OR_RELATIVE_PRICE_PATTERN.test(trimmed) &&
-    !MARGIN_TRIGGER_PATTERN.test(trimmed)
-  ) {
+  // CP07-F05: Explicit/relative free-form price changes ALWAYS require structured workflow input.
+  if (FREEFORM_EXPLICIT_OR_RELATIVE_PRICE_PATTERN.test(trimmed)) {
     return {
       kind: "clarification_needed",
       clarificationKind: "pricing_parameter",
@@ -186,21 +266,58 @@ export function routeLocalFixedRequest(input: {
     const threshold = extractThresholdPercent(trimmed);
     const target = extractTargetPercent(trimmed);
 
-    // Reject impossible threshold/target inversion if both are explicitly supplied and target < threshold.
+    // CP07-F04: Never silently fall back to defaults when user provided an explicit invalid percentage!
+    if (threshold.status === "invalid") {
+      return {
+        kind: "clarification_needed",
+        clarificationKind: "pricing_parameter",
+        reason: "invalid_percentage_range",
+        detail: `Ambang batas margin (${threshold.raw}%) tidak valid. Masukkan persentase lebih dari 0% dan kurang dari 100%.`,
+      };
+    }
+
+    if (target.status === "invalid") {
+      return {
+        kind: "clarification_needed",
+        clarificationKind: "pricing_parameter",
+        reason: "invalid_percentage_range",
+        detail: `Target margin (${target.raw}%) tidak valid. Masukkan persentase lebih dari 0% dan kurang dari 100%.`,
+      };
+    }
+
+    const resolvedMaxStr =
+      threshold.status === "valid" ? threshold.rate : MARGIN_REVIEW_WORKFLOW_DEFAULTS.maxMarginPct;
+    const resolvedTargetStr =
+      target.status === "valid" ? target.rate : MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct;
+
+    // CP07-F04: Reject impossible threshold/target inversion when both are explicit (or explicit target < effective max).
+    if (threshold.status === "valid" && target.status === "valid") {
+      const maxRate = parseUnitIntervalDecimalRate(resolvedMaxStr, "maxMarginPct");
+      const targetRate = parseUnitIntervalDecimalRate(resolvedTargetStr, "targetMarginPct");
+      if (compareRates(targetRate, maxRate) < 0) {
+        return {
+          kind: "clarification_needed",
+          clarificationKind: "pricing_parameter",
+          reason: "target_below_threshold",
+          detail: `Target margin (${target.raw}%) lebih rendah dari ambang batas (${threshold.raw}%). Pastikan target margin >= ambang batas margin.`,
+        };
+      }
+    }
+
     let action: MarginReviewAction = "ANALYSIS_ONLY";
     if (PROPOSE_ACTION_PATTERN.test(trimmed)) {
       action = "PROPOSE";
-    } else if (RECOMMEND_ACTION_PATTERN.test(trimmed) || target !== null) {
+    } else if (RECOMMEND_ACTION_PATTERN.test(trimmed) || target.status === "valid") {
       action = "RECOMMEND";
     }
 
     return {
       kind: "guided_margin_review",
       action,
-      maxMarginPct: threshold?.rate ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.maxMarginPct,
-      targetMarginPct: target?.rate ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct,
-      maxMarginWasExplicit: threshold !== null,
-      targetMarginWasExplicit: target !== null,
+      maxMarginPct: resolvedMaxStr,
+      targetMarginPct: resolvedTargetStr,
+      maxMarginWasExplicit: threshold.status === "valid",
+      targetMarginWasExplicit: target.status === "valid",
       queryText: extractQuotedOrNamedProductQuery(trimmed),
       source: "LOCAL_GUIDED_TRIGGER",
     };

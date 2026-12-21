@@ -12,11 +12,16 @@ import {
   type ProposalStatus,
 } from "../enums/domain-enums";
 import { AppError, ERROR_STATUS_MAP, type ErrorCode } from "../errors/app-error";
-import { unitIntervalDecimalRateStringSchema } from "../money/decimal-rate";
+import {
+  compareRates,
+  parseUnitIntervalDecimalRate,
+  unitIntervalDecimalRateStringSchema,
+} from "../money/decimal-rate";
 import type { TransactionScope } from "../ports/repositories";
 import {
   MAX_RECOMMENDATION_LISTINGS,
   MIN_RECOMMENDATION_LISTINGS,
+  parseRecommendationPricingInput,
   recommendationPricingInputSchema,
   type CreatePriceRecommendationsRequest,
   type PersistedPriceRecommendationRecord,
@@ -300,6 +305,42 @@ export const marginReviewWorkflowInputSchema = z
           path: ["pricing"],
           message: "Parameter pricing bertentangan dengan targetMarginPct.",
         });
+      }
+    }
+
+    // CP07-F06: Synchronously validate CORE-06 pricing bounds (e.g., RELATIVE_PRICE non-zero & ±30%)
+    // before accepting the run with 202 Accepted.
+    if (val.pricing !== undefined) {
+      try {
+        parseRecommendationPricingInput(val.pricing);
+      } catch (error) {
+        const message =
+          error instanceof AppError ? error.message : "Parameter pricing tidak valid.";
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["pricing"],
+          message,
+        });
+      }
+    }
+
+    // CP07-F04: Reject threshold/target inversion when both maxMarginPct and target margin are explicit.
+    const explicitTargetStr =
+      val.targetMarginPct ??
+      (val.pricing?.mode === "TARGET_MARGIN" ? val.pricing.targetMargin : undefined);
+    if (val.maxMarginPct !== undefined && explicitTargetStr !== undefined) {
+      try {
+        const maxRate = parseUnitIntervalDecimalRate(val.maxMarginPct, "maxMarginPct");
+        const targetRate = parseUnitIntervalDecimalRate(explicitTargetStr, "targetMarginPct");
+        if (compareRates(targetRate, maxRate) < 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["targetMarginPct"],
+            message: "Target margin tidak boleh lebih rendah dari ambang batas maxMarginPct.",
+          });
+        }
+      } catch {
+        // Individual field format issues already reported by field schemas.
       }
     }
   });

@@ -19,6 +19,7 @@ export {
 
 export {
   convertPercentLiteralToDecimalRateString,
+  extractQuotedOrNamedProductQuery,
   routeLocalFixedRequest,
   type LocalRouteDecision,
 } from "./router/local-router";
@@ -28,6 +29,7 @@ export {
   buildGreetingSummary,
   buildGroundedResponseSummary,
   buildOfftopicSummary,
+  buildSegmentedGroundedResponseSummary,
   buildUnsupportedFixedOfferSummary,
   CONTRIBUTION_MARGIN_DISCLAIMER,
   ESTIMATED_COST_DISCLAIMER,
@@ -36,10 +38,18 @@ export {
   INCOMPLETE_COST_DISCLAIMER,
   PROJECTION_SENSITIVITY_DISCLAIMER,
   PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
+  renderGroundedSegments,
+  sanitizeDisplayText,
+  sanitizeUserMessageForStorage,
+  trustedText,
   TrustedNumberRegistry,
+  untrustedLabel,
   validateNumberGrounding,
+  validateSegmentedNumberGrounding,
   type GroundedSummaryInput,
+  type GroundedTextSegment,
   type NumberGroundingResult,
+  type SegmentedGroundedSummaryInput,
 } from "./validator/templates-and-grounding";
 
 export {

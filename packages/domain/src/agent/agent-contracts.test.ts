@@ -218,6 +218,47 @@ describe("CORE-07 canonical AgentEvent and request contracts (ADR-008)", () => {
         },
       }).success,
     ).toBe(true);
+
+    // CP07-F06: Synchronous rejection of RELATIVE_PRICE zero (no-op) and out-of-±30% bounds
+    expect(
+      createAgentRunRequestSchema.safeParse({
+        message: "Ubah 0%",
+        mode: "FIXED",
+        workflow: {
+          type: "margin_review",
+          action: "RECOMMEND",
+          pricing: { mode: "RELATIVE_PRICE", relativePriceChange: "0" },
+          listingIds: [SAMPLE_UUID_1],
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      createAgentRunRequestSchema.safeParse({
+        message: "Naik +50%",
+        mode: "FIXED",
+        workflow: {
+          type: "margin_review",
+          action: "RECOMMEND",
+          pricing: { mode: "RELATIVE_PRICE", relativePriceChange: "0.50" },
+          listingIds: [SAMPLE_UUID_1],
+        },
+      }).success,
+    ).toBe(false);
+
+    // CP07-F04: Synchronous rejection of threshold/target inversion
+    expect(
+      createAgentRunRequestSchema.safeParse({
+        message: "Cek margin",
+        mode: "FIXED",
+        workflow: {
+          type: "margin_review",
+          action: "RECOMMEND",
+          maxMarginPct: "0.20",
+          targetMarginPct: "0.10",
+        },
+      }).success,
+    ).toBe(false);
   });
 
   it("enforces bounded polling query params (after >= 0, limit 1..100 default 50)", () => {

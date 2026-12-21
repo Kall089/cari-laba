@@ -29,6 +29,7 @@ import {
   buildGreetingSummary,
   buildGroundedResponseSummary,
   buildOfftopicSummary,
+  buildSegmentedGroundedResponseSummary,
   buildUnsupportedFixedOfferSummary,
   CONTRIBUTION_MARGIN_DISCLAIMER,
   ESTIMATED_COST_DISCLAIMER,
@@ -37,7 +38,10 @@ import {
   INCOMPLETE_COST_DISCLAIMER,
   PROJECTION_SENSITIVITY_DISCLAIMER,
   PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
+  trustedText,
   TrustedNumberRegistry,
+  untrustedLabel,
+  type GroundedTextSegment,
 } from "../validator/templates-and-grounding";
 
 /**
@@ -191,14 +195,16 @@ export async function executeFixedWorkflow(
     await emitProgress(ctx, {
       stage: "plan",
       status: "done",
-      message: "Membutuhkan parameter harga terstruktur sebelum melanjutkan.",
+      message: "Membutuhkan parameter harga terstruktur atau persentase valid sebelum melanjutkan.",
     });
+    const question =
+      route.detail ??
+      "Perubahan harga nominal atau relatif pada fase ini harus dikirim melalui formulir/parameter terstruktur agar listing dan angkanya tidak ambigu. Pilih mode harga atau jalankan Cek Margin terlebih dahulu.";
     await ctx.emitEvent({
       type: "clarification",
       schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
       kind: route.clarificationKind,
-      question:
-        "Perubahan harga nominal atau relatif pada fase ini harus dikirim melalui formulir/parameter terstruktur agar listing dan angkanya tidak ambigu. Pilih mode harga atau jalankan Cek Margin terlebih dahulu.",
+      question,
       options: [
         {
           id: "margin_review:analysis",
@@ -222,6 +228,7 @@ export async function executeFixedWorkflow(
       clarificationContext: {
         resetEpoch: ctx.actor.resetEpoch.toString(10),
         clarificationKind: route.clarificationKind,
+        clarificationReason: route.reason,
       },
     };
   }
@@ -602,36 +609,42 @@ export async function executeFixedWorkflow(
       return { finalStatus: "COMPLETED" };
     }
 
-    const lines: string[] = [
-      `Ditemukan ${lowMarginListings.length} listing dengan margin kontribusi <= ${formatPercentDisplay(maxMarginRate)} (dari ${evaluated.length} listing tervalidasi):`,
+    const bodySegments: GroundedTextSegment[] = [
+      trustedText(
+        `Ditemukan ${lowMarginListings.length} listing dengan margin kontribusi <= ${formatPercentDisplay(maxMarginRate)} (dari ${evaluated.length} listing tervalidasi):`,
+      ),
     ];
-    const trustedLabels: string[] = [];
     for (const item of lowMarginListings.slice(0, 10)) {
       registry.addIdr(item.sellingPrice);
       registry.addIdr(item.currentContribution);
       registry.addIdr(item.breakEvenPrice);
       registry.addDecimalRatePercent(item.currentMargin);
-      trustedLabels.push(item.productName, item.connectionDisplayName);
-      if (item.variantLabel) {
-        trustedLabels.push(item.variantLabel);
-      }
-      const variantText = item.variantLabel ? ` (${item.variantLabel})` : "";
       const estTag = item.costCompleteness === "ESTIMATED" ? " [ESTIMATED]" : "";
-      lines.push(
-        `- ${item.productName}${variantText} [${item.connectionDisplayName}]${estTag}: harga ${formatIdrDisplay(item.sellingPrice)}, margin ${formatPercentDisplay(item.currentMargin)}, kontribusi ${formatIdrDisplay(item.currentContribution)}, break-even ${formatIdrDisplay(item.breakEvenPrice)}.`,
+      bodySegments.push(trustedText("\n- "), untrustedLabel(item.productName));
+      if (item.variantLabel) {
+        bodySegments.push(trustedText(" ("), untrustedLabel(item.variantLabel), trustedText(")"));
+      }
+      bodySegments.push(
+        trustedText(" ["),
+        untrustedLabel(item.connectionDisplayName),
+        trustedText(
+          `]${estTag}: harga ${formatIdrDisplay(item.sellingPrice)}, margin ${formatPercentDisplay(item.currentMargin)}, kontribusi ${formatIdrDisplay(item.currentContribution)}, break-even ${formatIdrDisplay(item.breakEvenPrice)}.`,
+        ),
       );
     }
     if (incompleteCount > 0) {
-      lines.push(
-        `Catatan: ${incompleteCount} listing dilewati karena konfigurasi biaya berstatus INCOMPLETE.`,
+      bodySegments.push(
+        trustedText(
+          `\nCatatan: ${incompleteCount} listing dilewati karena konfigurasi biaya berstatus INCOMPLETE.`,
+        ),
       );
     }
 
     await ctx.emitEvent(
-      buildGroundedResponseSummary({
+      buildSegmentedGroundedResponseSummary({
         templateId: "margin_list",
-        title: "Hasil Analisis Margin Kontribusi",
-        body: lines.join("\n"),
+        titleSegments: [trustedText("Hasil Analisis Margin Kontribusi")],
+        bodySegments,
         facts: {
           action,
           maxMarginPct: maxMarginPctStr,
@@ -656,7 +669,6 @@ export async function executeFixedWorkflow(
         },
         disclaimers,
         registry,
-        trustedEntityLabels: trustedLabels,
       }),
     );
     return { finalStatus: "COMPLETED" };
@@ -892,44 +904,59 @@ export async function executeFixedWorkflow(
     registry.addInteger(incompleteCount);
   }
 
-  const lines: string[] = [
-    `Rekomendasi harga selesai diproses: ${batchResult.summary.readyCount} siap, ${batchResult.summary.rejectedCount} ditolak dari ${batchResult.summary.requestedCount} listing.`,
+  const bodySegments: GroundedTextSegment[] = [
+    trustedText(
+      `Rekomendasi harga selesai diproses: ${batchResult.summary.readyCount} siap, ${batchResult.summary.rejectedCount} ditolak dari ${batchResult.summary.requestedCount} listing.`,
+    ),
   ];
-  const trustedLabels: string[] = [];
 
   for (const item of readyItems) {
     const rec = item.recommendation;
     const context = listingContexts.get(item.listingId);
-    const label = context
-      ? `${context.product.name} [${context.connection.displayName}]`
-      : item.listingId;
-    if (context) {
-      trustedLabels.push(context.product.name, context.connection.displayName);
-    }
     registry.addIdr(rec.expectedPrice);
     registry.addIdr(rec.targetPrice);
     registry.addDecimalRatePercent(rec.currentMargin);
     registry.addDecimalRatePercent(rec.targetMargin);
     const estTag = rec.costCompleteness === "ESTIMATED" ? " [ESTIMATED]" : "";
-    lines.push(
-      `- ${label}${estTag}: ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
+    bodySegments.push(trustedText("\n- "));
+    if (context) {
+      bodySegments.push(
+        untrustedLabel(context.product.name),
+        trustedText(" ["),
+        untrustedLabel(context.connection.displayName),
+        trustedText("]"),
+      );
+    } else {
+      bodySegments.push(trustedText(item.listingId));
+    }
+    bodySegments.push(
+      trustedText(
+        `${estTag}: ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
+      ),
     );
   }
 
   for (const rejected of rejectedItems) {
     const context = listingContexts.get(rejected.listingId);
-    const label = context
-      ? `${context.product.name} [${context.connection.displayName}]`
-      : rejected.listingId;
+    bodySegments.push(trustedText("\n- "));
     if (context) {
-      trustedLabels.push(context.product.name, context.connection.displayName);
+      bodySegments.push(
+        untrustedLabel(context.product.name),
+        trustedText(" ["),
+        untrustedLabel(context.connection.displayName),
+        trustedText("]"),
+      );
+    } else {
+      bodySegments.push(trustedText(rejected.listingId));
     }
-    lines.push(`- ${label} ditolak (${rejected.errorCode}).`);
+    bodySegments.push(trustedText(` ditolak (${rejected.errorCode}).`));
   }
 
   if (action === "PROPOSE" && ctx.proposalCreationPort === null) {
-    lines.push(
-      "Catatan: Pembuatan draf proposal belum diaktifkan pada CORE-07; belum ada proposal yang dibuat.",
+    bodySegments.push(
+      trustedText(
+        "\nCatatan: Pembuatan draf proposal belum diaktifkan pada CORE-07; belum ada proposal yang dibuat.",
+      ),
     );
   }
 
@@ -945,10 +972,10 @@ export async function executeFixedWorkflow(
   }
 
   await ctx.emitEvent(
-    buildGroundedResponseSummary({
+    buildSegmentedGroundedResponseSummary({
       templateId: "recommendation_ready",
-      title: "Rekomendasi Harga Siap Ditinjau",
-      body: lines.join("\n"),
+      titleSegments: [trustedText("Rekomendasi Harga Siap Ditinjau")],
+      bodySegments,
       facts: {
         action,
         proposalCreated: false,
@@ -981,7 +1008,6 @@ export async function executeFixedWorkflow(
       },
       disclaimers,
       registry,
-      trustedEntityLabels: trustedLabels,
     }),
   );
 

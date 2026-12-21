@@ -32,6 +32,7 @@ import {
   type ProposalCreationPort,
 } from "@carilaba/domain";
 
+import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
 import { executeFixedWorkflow } from "./workflows/margin-review";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -225,7 +226,7 @@ export class AgentRunManager {
       workspaceId: actor.workspaceId,
       userId: actor.userId,
       mode: "FIXED",
-      userMessage: request.message,
+      userMessage: sanitizeUserMessageForStorage(request.message),
       promptVersion: FIXED_WORKFLOW_PROMPT_VERSION,
       sanitizedContext,
       initialProgressEvent: {
