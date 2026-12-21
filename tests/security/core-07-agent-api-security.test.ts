@@ -149,9 +149,13 @@ function makeHarness(options?: {
         createdAt: input.now,
       };
       eventsByRun.set(`${input.workspaceId}:${runId}`, [initialEvent]);
-      return { run, initialEvent, supersededRunId: null };
+      return { run, initialEvent, supersededRunId: null, reapedRunIds: [] };
     }),
     findRunById: vi.fn(async (wsId, id) => runs.get(`${wsId}:${id}`) ?? null),
+    readLiveWorkspaceResetState: vi.fn(async () => ({
+      resetState: "ACTIVE" as const,
+      resetEpoch: 1n,
+    })),
     claimQueuedRun: vi.fn(async (wsId, id, startedAt) => {
       const existing = runs.get(`${wsId}:${id}`);
       if (!existing || existing.status !== "QUEUED") {
@@ -173,6 +177,33 @@ function makeHarness(options?: {
         errorCode: input.errorCode !== undefined ? input.errorCode : existing.errorCode,
       });
       return true;
+    }),
+    failRunWithErrorEvent: vi.fn(async (input) => {
+      const key = `${input.workspaceId}:${input.runId}`;
+      const existing = runs.get(key);
+      if (!existing || !input.fromStatuses.includes(existing.status)) {
+        return { transitioned: false };
+      }
+      const list = eventsByRun.get(key) ?? [];
+      const seq = list.length + 1;
+      list.push({
+        eventId: `90000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
+        workspaceId: input.workspaceId,
+        runId: input.runId,
+        seq,
+        type: "error",
+        schemaVersion: 1,
+        payload: input.errorEvent,
+        createdAt: input.endedAt,
+      });
+      eventsByRun.set(key, list);
+      runs.set(key, {
+        ...existing,
+        status: "FAILED",
+        endedAt: input.endedAt,
+        errorCode: input.errorCode,
+      });
+      return { transitioned: true };
     }),
     appendEvent: vi.fn(async (wsId, runId, payload: AgentEventPayload) => {
       const list = eventsByRun.get(`${wsId}:${runId}`) ?? [];

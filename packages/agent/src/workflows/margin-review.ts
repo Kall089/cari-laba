@@ -63,6 +63,9 @@ export interface FixedWorkflowExecutionContext {
   readonly emitEvent: (payload: AgentEventPayload) => Promise<void>;
   readonly recordToolCall: (toolName: MvpToolName, status: "done" | "failed") => void;
   readonly checkDeadline: () => void;
+  readonly signal?: AbortSignal;
+  /** Re-validates live workspace `resetState` and `resetEpoch` before business writes (`CP06-F06`). */
+  readonly verifyWorkspaceActive?: () => Promise<void>;
 }
 
 export interface FixedWorkflowExecutionOutcome {
@@ -737,6 +740,9 @@ export async function executeFixedWorkflow(
 
   // Step 4: recommend_price (real CORE-06 PriceRecommendationService via recommendationPort)
   ctx.checkDeadline();
+  if (ctx.verifyWorkspaceActive) {
+    await ctx.verifyWorkspaceActive();
+  }
   await emitProgress(ctx, {
     stage: "tool",
     toolName: "recommend_price",
@@ -757,7 +763,7 @@ export async function executeFixedWorkflow(
         },
         agentRunId: ctx.runId,
       },
-      { correlationId: ctx.correlationId },
+      { correlationId: ctx.correlationId, signal: ctx.signal },
     );
   } catch (error) {
     ctx.recordToolCall("recommend_price", "failed");
@@ -790,6 +796,9 @@ export async function executeFixedWorkflow(
   // Branch B1: PROPOSE with wired ProposalCreationPort (CORE-09+ future wiring)
   if (action === "PROPOSE" && ctx.proposalCreationPort !== null && readyItems.length > 0) {
     ctx.checkDeadline();
+    if (ctx.verifyWorkspaceActive) {
+      await ctx.verifyWorkspaceActive();
+    }
     await emitProgress(ctx, {
       stage: "propose",
       status: "running",

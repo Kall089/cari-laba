@@ -35,9 +35,21 @@ import {
 import { executeFixedWorkflow } from "./workflows/margin-review";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_ERROR_EVENT_MESSAGE_LENGTH = 500;
 
 function toNullableUuid(value: string): string | null {
   return UUID_PATTERN.test(value) ? value : null;
+}
+
+function clampErrorEventMessage(raw: string): string {
+  const normalized = raw.replace(/[\r\n\t]+/g, " ").trim();
+  if (normalized.length === 0) {
+    return "Terjadi kesalahan saat memproses permintaan Agent.";
+  }
+  if (normalized.length <= MAX_ERROR_EVENT_MESSAGE_LENGTH) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_ERROR_EVENT_MESSAGE_LENGTH - 3).trimEnd()}...`;
 }
 
 export interface AgentRunManagerDependencies {
@@ -63,7 +75,7 @@ export interface AgentRunManagerDependencies {
 }
 
 /**
- * CORE-07 Agent Run Lifecycle Manager (`T-CORE-07-AI`, `ADR-008`).
+ * CORE-07 Agent Run Lifecycle Manager (`T-CORE-07-AI`, `ADR-008`, hardened in `CP-06`).
  *
  * Guarantees:
  * - Zero Next.js, Prisma, Redis, or Gemini SDK dependencies.
@@ -71,9 +83,13 @@ export interface AgentRunManagerDependencies {
  * - Mode Resolution Gate D: `AGENT` without consent -> `403 CONSENT_REQUIRED`;
  *   `AGENT` with consent when `geminiGateway === null` -> `503 MODEL_UNAVAILABLE` (0 runs created).
  * - Atomic PostgreSQL rate limiter (`15 req/min/user`, fail-closed) -> `429 RATE_LIMITED` + `Retry-After`.
- * - Stale active run recovery (>60s) + max 2 concurrent `QUEUED|RUNNING` runs (excluding `WAITING_CLARIFICATION`).
- * - Post-commit async dispatch via `AgentRunScheduler` (`202 Accepted` non-blocking).
- * - Guaranteed terminal/waiting state under `try/catch/finally` with 30-second execution budget.
+ * - Atomic per-user concurrency guard (max 2 active `QUEUED|RUNNING` runs across workspaces,
+ *   excluding `WAITING_CLARIFICATION`) + race-safe stale-run recovery (`>60s`) inside ONE transaction.
+ * - Live workspace `resetState` / `resetEpoch` revalidation before business execution (`CP06-F06`).
+ * - Cooperative `AbortController` + PostgreSQL `agent_runs` `FOR UPDATE` transactional fencing
+ *   so timed-out/failed runs cannot commit late recommendations (`CP06-F05`).
+ * - Atomic `failRunWithErrorEvent` + strict CAS return checking so terminal runs never receive
+ *   duplicate error events or misleading audit logs (`CP06-F02`, `CP06-F03`).
  */
 export class AgentRunManager {
   private readonly runRepo: AgentRunPersistencePort;
@@ -101,6 +117,46 @@ export class AgentRunManager {
     this.executionBudgetMs = deps.executionBudgetMs ?? AGENT_RUN_EXECUTION_BUDGET_MS;
     this.staleActiveThresholdMs =
       deps.staleActiveThresholdMs ?? AGENT_RUN_STALE_ACTIVE_THRESHOLD_MS;
+  }
+
+  private async verifyLiveWorkspaceForExecution(actor: ActorContext): Promise<void> {
+    let liveState;
+    try {
+      liveState = await this.runRepo.readLiveWorkspaceResetState(actor.workspaceId);
+    } catch {
+      throw new AppError({
+        code: "INTERNAL_ERROR",
+        message: "Gagal memverifikasi status workspace sebelum eksekusi Agent.",
+      });
+    }
+
+    if (!liveState) {
+      throw new AppError({
+        code: "NOT_FOUND",
+        message: "Workspace tidak ditemukan atau tidak lagi tersedia.",
+      });
+    }
+
+    if (liveState.resetState === "RESETTING") {
+      throw new AppError({
+        code: "RESET_BUSY",
+        message: "Workspace sedang dalam proses reset. Eksekusi Agent dihentikan.",
+      });
+    }
+
+    if (liveState.resetState === "RESET_FAILED") {
+      throw new AppError({
+        code: "RESET_FAILED",
+        message: "Workspace diblokir karena reset sebelumnya belum selesai.",
+      });
+    }
+
+    if (liveState.resetEpoch !== actor.resetEpoch) {
+      throw new AppError({
+        code: "RESET_EPOCH_MISMATCH",
+        message: "Data workspace telah di-reset sejak permintaan dikirim. Mulai permintaan baru.",
+      });
+    }
   }
 
   public async startRun(
@@ -156,22 +212,6 @@ export class AgentRunManager {
       });
     }
 
-    // Reap stale active runs (>60s) and enforce max 2 active QUEUED|RUNNING runs (WAITING_CLARIFICATION excluded).
-    const concurrency = await this.runRepo.reapStaleActiveRunsAndCount(
-      actor.workspaceId,
-      actor.userId,
-      now,
-      this.staleActiveThresholdMs,
-    );
-    if (concurrency.activeCount >= AGENT_RUN_MAX_CONCURRENT_ACTIVE) {
-      throw new AppError({
-        code: "RATE_LIMITED",
-        message:
-          "Maksimal 2 proses Agent aktif bersamaan sedang berjalan. Tunggu proses sebelumnya selesai.",
-        retryAfter: 5,
-      });
-    }
-
     const sanitizedContext: Record<string, unknown> = {
       resetEpoch: actor.resetEpoch.toString(10),
       workflowType: request.workflow?.type ?? "local_router",
@@ -179,6 +219,8 @@ export class AgentRunManager {
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     };
 
+    // CP06-F01: Stale reaping, global per-user active cap (max 2), live workspace check,
+    // replyToRunId supersede, and QUEUED run + seq=1 event execute in ONE serialized transaction.
     const created = await this.runRepo.createRunWithInitialEvent({
       workspaceId: actor.workspaceId,
       userId: actor.userId,
@@ -195,6 +237,8 @@ export class AgentRunManager {
       },
       replyToRunId: request.workflow?.replyToRunId,
       expectedResetEpoch: actor.resetEpoch,
+      maxActiveRunsPerUser: AGENT_RUN_MAX_CONCURRENT_ACTIVE,
+      staleActiveThresholdMs: this.staleActiveThresholdMs,
       now,
     });
 
@@ -213,7 +257,7 @@ export class AgentRunManager {
         workflowType: request.workflow?.type ?? "local_router",
         action: request.workflow?.action ?? null,
         supersededRunId: created.supersededRunId,
-        reapedStaleRunCount: concurrency.reapedRunIds.length,
+        reapedStaleRunCount: created.reapedRunIds.length,
       },
       correlationId: toNullableUuid(options.correlationId),
       resetEpoch: actor.resetEpoch,
@@ -222,28 +266,31 @@ export class AgentRunManager {
     // Post-commit best-effort async dispatch (`DG-CORE-07-E`).
     try {
       this.scheduler.schedule(async () => {
-        await this.executeQueuedRun(actor, created.run.id, request, options.correlationId);
+        await this.executeQueuedRun(
+          actor,
+          created.run.id,
+          request,
+          options.correlationId,
+          sanitizedContext,
+        );
       });
     } catch {
       const failTime = this.now();
       const safeEnd =
         failTime.getTime() < created.run.startedAt.getTime() ? created.run.startedAt : failTime;
       await this.runRepo
-        .appendEvent(actor.workspaceId, created.run.id, {
-          type: "error",
-          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
-          code: "INTERNAL_ERROR",
-          message: "Gagal menjadwalkan eksekusi Agent. Silakan coba lagi.",
-          retryable: true,
-          fallbackAvailable: true,
-        })
-        .catch(() => undefined);
-      await this.runRepo
-        .transitionRunStatus({
+        .failRunWithErrorEvent({
           workspaceId: actor.workspaceId,
           runId: created.run.id,
           fromStatuses: ["QUEUED", "RUNNING"],
-          toStatus: "FAILED",
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: "INTERNAL_ERROR",
+            message: "Gagal menjadwalkan eksekusi Agent. Silakan coba lagi.",
+            retryable: true,
+            fallbackAvailable: true,
+          },
           endedAt: safeEnd,
           errorCode: "INTERNAL_ERROR",
         })
@@ -261,6 +308,12 @@ export class AgentRunManager {
     runId: string,
     request: CreateAgentRunRequest,
     correlationId: string,
+    initialSanitizedContext: Readonly<Record<string, unknown>> = {
+      resetEpoch: actor.resetEpoch.toString(10),
+      workflowType: request.workflow?.type ?? "local_router",
+      correlationId,
+      ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
+    },
   ): Promise<void> {
     const startedAt = this.now();
     const claimed = await this.runRepo.claimQueuedRun(actor.workspaceId, runId, startedAt);
@@ -275,13 +328,15 @@ export class AgentRunManager {
     }> = [];
 
     const deadlineMs = startedAt.getTime() + this.executionBudgetMs;
-    let deadlineReached = false;
+    const abortController = new AbortController();
     let timerHandle: ReturnType<typeof setTimeout> | null = null;
     let finalized = false;
 
     const checkDeadline = (): void => {
-      if (deadlineReached || this.now().getTime() > deadlineMs) {
-        deadlineReached = true;
+      if (abortController.signal.aborted || this.now().getTime() > deadlineMs) {
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
         throw new AppError({
           code: "INTERNAL_ERROR",
           message: "Batas waktu eksekusi Agent (30 detik) terlampaui.",
@@ -290,9 +345,12 @@ export class AgentRunManager {
     };
 
     try {
+      // CP06-F06: Revalidate authoritative workspace reset state & epoch before any business work.
+      await this.verifyLiveWorkspaceForExecution(actor);
+
       const timeoutPromise = new Promise<never>((_, reject) => {
         timerHandle = setTimeout(() => {
-          deadlineReached = true;
+          abortController.abort();
           reject(
             new AppError({
               code: "INTERNAL_ERROR",
@@ -323,6 +381,8 @@ export class AgentRunManager {
             });
           },
           checkDeadline,
+          signal: abortController.signal,
+          verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
         }),
         timeoutPromise,
       ]);
@@ -330,21 +390,25 @@ export class AgentRunManager {
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
 
+      let transitioned: boolean;
       if (outcome.finalStatus === "WAITING_CLARIFICATION") {
-        await this.runRepo.transitionRunStatus({
+        // CP06-F07: Preserve prior sanitizedContext and pin trusted resetEpoch separately.
+        const mergedContext: Record<string, unknown> = {
+          ...initialSanitizedContext,
+          ...(outcome.clarificationContext ?? {}),
+          resetEpoch: actor.resetEpoch.toString(10),
+        };
+        transitioned = await this.runRepo.transitionRunStatus({
           workspaceId: actor.workspaceId,
           runId,
           fromStatuses: ["RUNNING"],
           toStatus: "WAITING_CLARIFICATION",
           endedAt: null,
           toolCallRecords,
-          sanitizedContext: {
-            resetEpoch: actor.resetEpoch.toString(10),
-            ...(outcome.clarificationContext ?? {}),
-          },
+          sanitizedContext: mergedContext,
         });
       } else {
-        await this.runRepo.transitionRunStatus({
+        transitioned = await this.runRepo.transitionRunStatus({
           workspaceId: actor.workspaceId,
           runId,
           fromStatuses: ["RUNNING"],
@@ -356,79 +420,85 @@ export class AgentRunManager {
 
       finalized = true;
 
-      await this.auditLogRepo
-        .append({
-          workspaceId: actor.workspaceId,
-          actorType: "SYSTEM",
-          actorId: actor.userId,
-          event:
-            outcome.finalStatus === "WAITING_CLARIFICATION"
-              ? "AGENT_RUN_WAITING_CLARIFICATION"
-              : "AGENT_RUN_COMPLETED",
-          entityType: "agent_run",
-          entityId: runId,
-          proposalId: null,
-          executionId: null,
-          version: null,
-          payloadRedacted: {
-            mode: "FIXED",
-            finalStatus: outcome.finalStatus,
-            toolCallCount: toolCallRecords.length,
-          },
-          correlationId: toNullableUuid(correlationId),
-          resetEpoch: actor.resetEpoch,
-        })
-        .catch(() => undefined);
+      // CP06-F03: Emit completion audit log ONLY when CAS actually won the lifecycle transition.
+      if (transitioned) {
+        await this.auditLogRepo
+          .append({
+            workspaceId: actor.workspaceId,
+            actorType: "SYSTEM",
+            actorId: actor.userId,
+            event:
+              outcome.finalStatus === "WAITING_CLARIFICATION"
+                ? "AGENT_RUN_WAITING_CLARIFICATION"
+                : "AGENT_RUN_COMPLETED",
+            entityType: "agent_run",
+            entityId: runId,
+            proposalId: null,
+            executionId: null,
+            version: null,
+            payloadRedacted: {
+              mode: "FIXED",
+              finalStatus: outcome.finalStatus,
+              toolCallCount: toolCallRecords.length,
+            },
+            correlationId: toNullableUuid(correlationId),
+            resetEpoch: actor.resetEpoch,
+          })
+          .catch(() => undefined);
+      }
     } catch (error) {
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
       const appError = toAppError(error);
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
 
-      await this.runRepo
-        .appendEvent(actor.workspaceId, runId, {
-          type: "error",
-          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
-          code: appError.code,
-          message: appError.message,
-          retryable: appError.statusCode >= 500 || appError.code === "RATE_LIMITED",
-          fallbackAvailable: true,
-        })
-        .catch(() => undefined);
-
-      await this.runRepo
-        .transitionRunStatus({
+      // CP06-F02 + CP06-F03: Atomic check-non-terminal + append clamped error + FAILED transition.
+      // Never emits duplicate error events or misleading audit logs if run was already terminal.
+      const failResult = await this.runRepo
+        .failRunWithErrorEvent({
           workspaceId: actor.workspaceId,
           runId,
           fromStatuses: ["QUEUED", "RUNNING"],
-          toStatus: "FAILED",
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: appError.code,
+            message: clampErrorEventMessage(appError.message),
+            retryable: appError.statusCode >= 500 || appError.code === "RATE_LIMITED",
+            fallbackAvailable: true,
+          },
           endedAt: safeEndedAt,
           errorCode: appError.code,
           toolCallRecords,
         })
-        .catch(() => undefined);
+        .catch(() => ({ transitioned: false }));
 
       finalized = true;
 
-      await this.auditLogRepo
-        .append({
-          workspaceId: actor.workspaceId,
-          actorType: "SYSTEM",
-          actorId: actor.userId,
-          event: "AGENT_RUN_FAILED",
-          entityType: "agent_run",
-          entityId: runId,
-          proposalId: null,
-          executionId: null,
-          version: null,
-          payloadRedacted: {
-            mode: "FIXED",
-            errorCode: appError.code,
-            toolCallCount: toolCallRecords.length,
-          },
-          correlationId: toNullableUuid(correlationId),
-          resetEpoch: actor.resetEpoch,
-        })
-        .catch(() => undefined);
+      if (failResult.transitioned) {
+        await this.auditLogRepo
+          .append({
+            workspaceId: actor.workspaceId,
+            actorType: "SYSTEM",
+            actorId: actor.userId,
+            event: "AGENT_RUN_FAILED",
+            entityType: "agent_run",
+            entityId: runId,
+            proposalId: null,
+            executionId: null,
+            version: null,
+            payloadRedacted: {
+              mode: "FIXED",
+              errorCode: appError.code,
+              toolCallCount: toolCallRecords.length,
+            },
+            correlationId: toNullableUuid(correlationId),
+            resetEpoch: actor.resetEpoch,
+          })
+          .catch(() => undefined);
+      }
     } finally {
       if (timerHandle !== null) {
         clearTimeout(timerHandle);
@@ -437,11 +507,18 @@ export class AgentRunManager {
         const fallbackEnd = this.now();
         const safeEndedAt = fallbackEnd.getTime() < startedAt.getTime() ? startedAt : fallbackEnd;
         await this.runRepo
-          .transitionRunStatus({
+          .failRunWithErrorEvent({
             workspaceId: actor.workspaceId,
             runId,
             fromStatuses: ["QUEUED", "RUNNING"],
-            toStatus: "FAILED",
+            errorEvent: {
+              type: "error",
+              schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+              code: "INTERNAL_ERROR",
+              message: "Eksekusi Agent dihentikan secara tidak terduga.",
+              retryable: true,
+              fallbackAvailable: true,
+            },
             endedAt: safeEndedAt,
             errorCode: "INTERNAL_ERROR",
             toolCallRecords,

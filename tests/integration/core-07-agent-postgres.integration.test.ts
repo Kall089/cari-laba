@@ -285,6 +285,8 @@ describePg(
         actorA,
         actorB,
         scheduler,
+        agentDeps,
+        catalogDeps,
         postHandler: createAgentRunsPostHandler(() => agentDeps),
         getEventsHandler: createAgentRunEventsGetHandler(() => agentDeps),
       };
@@ -567,6 +569,353 @@ describePg(
       const parentAfter = await runRepo.findRunById(actorA.workspaceId, waiting.run.id);
       expect(parentAfter?.status).toBe("COMPLETED");
       expect(parentAfter?.sanitizedContext?.supersededByRunId).toBe(reply.run.id);
+    });
+
+    it("CP06-F01: enforces atomic 2-active-run cap per user across 6 parallel startRun calls and across multiple workspaces", async () => {
+      const { actorA, catalog, agentDeps } = await seedActorsAndCatalog();
+
+      const sameWsOutcomes = await Promise.allSettled(
+        Array.from({ length: 6 }, (_, idx) =>
+          agentDeps.runManager.startRun(
+            actorA,
+            { message: "Halo", mode: "FIXED" },
+            { correlationId: `00000000-0000-4000-8000-00000000000${idx + 1}` },
+          ),
+        ),
+      );
+
+      const accepted = sameWsOutcomes.filter((r) => r.status === "fulfilled");
+      const rejected = sameWsOutcomes.filter((r) => r.status === "rejected");
+      expect(accepted).toHaveLength(2);
+      expect(rejected).toHaveLength(4);
+      for (const rej of rejected) {
+        if (rej.status === "rejected") {
+          expect(rej.reason).toMatchObject({ code: "RATE_LIMITED", statusCode: 429 });
+        }
+      }
+
+      const activeInDb = await prisma.agentRun.findMany({
+        where: { userId: actorA.userId, status: { in: ["QUEUED", "RUNNING"] } },
+        include: { events: true },
+      });
+      expect(activeInDb).toHaveLength(2);
+      expect(activeInDb.every((r) => r.events.length === 1 && r.events[0]!.seq === 1)).toBe(true);
+
+      await prisma.agentRun.updateMany({
+        where: { userId: actorA.userId },
+        data: { status: "COMPLETED", endedAt: new Date() },
+      });
+      await prisma.workspaceMember.create({
+        data: {
+          workspaceId: catalog.workspaceBId,
+          userId: actorA.userId,
+          role: "OWNER",
+        },
+      });
+      const wsB = await prisma.workspace.findUniqueOrThrow({ where: { id: catalog.workspaceBId } });
+      const actorAInWsB: ActorContext = {
+        ...actorA,
+        workspaceId: wsB.id,
+        workspaceName: wsB.name,
+        resetEpoch: wsB.resetEpoch,
+        resetState: wsB.resetState,
+      };
+
+      const crossWsOutcomes = await Promise.allSettled([
+        agentDeps.runManager.startRun(
+          actorA,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "c1" },
+        ),
+        agentDeps.runManager.startRun(
+          actorAInWsB,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "c2" },
+        ),
+        agentDeps.runManager.startRun(
+          actorA,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "c3" },
+        ),
+        agentDeps.runManager.startRun(
+          actorAInWsB,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "c4" },
+        ),
+        agentDeps.runManager.startRun(
+          actorA,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "c5" },
+        ),
+      ]);
+
+      expect(crossWsOutcomes.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+      expect(crossWsOutcomes.filter((r) => r.status === "rejected")).toHaveLength(3);
+      expect(
+        await prisma.agentRun.count({
+          where: { userId: actorA.userId, status: { in: ["QUEUED", "RUNNING"] } },
+        }),
+      ).toBe(2);
+    });
+
+    it("CP06-F02 + CP06-F04: rejects post-terminal event appends, deduplicates concurrent failRunWithErrorEvent, and protects newly claimed runs from stale reaper", async () => {
+      const { actorA } = await seedActorsAndCatalog();
+      const oldTime = new Date("2026-12-21T07:50:00.000Z");
+      const nowTime = new Date("2026-12-21T08:00:00.000Z");
+
+      for (const terminalStatus of ["COMPLETED", "FAILED", "CANCELLED"] as const) {
+        const created = await runRepo.createRunWithInitialEvent({
+          workspaceId: actorA.workspaceId,
+          userId: actorA.userId,
+          mode: "FIXED",
+          promptVersion: "fixed-margin-review-v1",
+          sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+          initialProgressEvent: {
+            type: "progress",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            stage: "plan",
+            status: "running",
+            message: `Init ${terminalStatus}`,
+          },
+          expectedResetEpoch: actorA.resetEpoch,
+          now: oldTime,
+        });
+        expect(
+          await runRepo.transitionRunStatus({
+            workspaceId: actorA.workspaceId,
+            runId: created.run.id,
+            fromStatuses: ["QUEUED"],
+            toStatus: terminalStatus,
+            endedAt: nowTime,
+          }),
+        ).toBe(true);
+
+        await expect(
+          runRepo.appendEvent(actorA.workspaceId, created.run.id, {
+            type: "progress",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            stage: "validate",
+            status: "done",
+            message: "Late illegal event",
+          }),
+        ).rejects.toMatchObject({ code: "VERSION_CONFLICT", statusCode: 409 });
+      }
+
+      const raceRun = await runRepo.createRunWithInitialEvent({
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        promptVersion: "fixed-margin-review-v1",
+        sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+        initialProgressEvent: {
+          type: "progress",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          stage: "plan",
+          status: "running",
+          message: "Init fail race",
+        },
+        expectedResetEpoch: actorA.resetEpoch,
+        now: nowTime,
+      });
+      expect(await runRepo.claimQueuedRun(actorA.workspaceId, raceRun.run.id, nowTime)).toBe(true);
+
+      const [f1, f2] = await Promise.all([
+        runRepo.failRunWithErrorEvent({
+          workspaceId: actorA.workspaceId,
+          runId: raceRun.run.id,
+          fromStatuses: ["QUEUED", "RUNNING"],
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: "INTERNAL_ERROR",
+            message: "Fail 1",
+            retryable: true,
+            fallbackAvailable: true,
+          },
+          endedAt: nowTime,
+          errorCode: "INTERNAL_ERROR",
+        }),
+        runRepo.failRunWithErrorEvent({
+          workspaceId: actorA.workspaceId,
+          runId: raceRun.run.id,
+          fromStatuses: ["QUEUED", "RUNNING"],
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: "INTERNAL_ERROR",
+            message: "Fail 2",
+            retryable: true,
+            fallbackAvailable: true,
+          },
+          endedAt: nowTime,
+          errorCode: "INTERNAL_ERROR",
+        }),
+      ]);
+      expect([f1.transitioned, f2.transitioned].filter(Boolean)).toHaveLength(1);
+      const failEvents = await prisma.agentEvent.findMany({
+        where: { workspaceId: actorA.workspaceId, runId: raceRun.run.id, type: "error" },
+      });
+      expect(failEvents).toHaveLength(1);
+
+      const claimedRun = await runRepo.createRunWithInitialEvent({
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        promptVersion: "fixed-margin-review-v1",
+        sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+        initialProgressEvent: {
+          type: "progress",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          stage: "plan",
+          status: "running",
+          message: "Queued old then claimed fresh",
+        },
+        expectedResetEpoch: actorA.resetEpoch,
+        now: oldTime,
+      });
+      expect(await runRepo.claimQueuedRun(actorA.workspaceId, claimedRun.run.id, nowTime)).toBe(
+        true,
+      );
+      const reapRes = await runRepo.reapStaleActiveRunsAndCount(
+        actorA.workspaceId,
+        actorA.userId,
+        nowTime,
+        60_000,
+      );
+      expect(reapRes.reapedRunIds).not.toContain(claimedRun.run.id);
+      const survivor = await runRepo.findRunById(actorA.workspaceId, claimedRun.run.id);
+      expect(survivor?.status).toBe("RUNNING");
+      const survivorEvents = await prisma.agentEvent.findMany({
+        where: { workspaceId: actorA.workspaceId, runId: claimedRun.run.id },
+        orderBy: { seq: "asc" },
+      });
+      expect(survivorEvents.map((e) => e.seq)).toEqual([1]);
+    });
+
+    it("CP06-F05 + CP06-F06 + CP06-F07: fences late recommendations after FAILED, blocks execution when workspace enters RESETTING after 202, and fails closed on missing recordedResetEpoch", async () => {
+      const { actorA, catalog, scheduler, catalogDeps, postHandler } = await seedActorsAndCatalog();
+      const now = new Date("2026-12-21T08:00:00.000Z");
+
+      const failedRun = await runRepo.createRunWithInitialEvent({
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        promptVersion: "fixed-margin-review-v1",
+        sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+        initialProgressEvent: {
+          type: "progress",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          stage: "plan",
+          status: "running",
+          message: "Init timed-out run",
+        },
+        expectedResetEpoch: actorA.resetEpoch,
+        now,
+      });
+      await runRepo.failRunWithErrorEvent({
+        workspaceId: actorA.workspaceId,
+        runId: failedRun.run.id,
+        fromStatuses: ["QUEUED"],
+        errorEvent: {
+          type: "error",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          code: "INTERNAL_ERROR",
+          message: "Timed out",
+          retryable: true,
+          fallbackAvailable: true,
+        },
+        endedAt: now,
+        errorCode: "INTERNAL_ERROR",
+      });
+
+      await expect(
+        catalogDeps.recommendationService.generateRecommendations(
+          actorA,
+          {
+            listingIds: [catalog.listingA1Id],
+            pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+            provenance: { source: "FIXED_WORKFLOW", workflowConfigId: "margin_review_v1" },
+            agentRunId: failedRun.run.id,
+          },
+          { correlationId: "corr-late-fence" },
+        ),
+      ).rejects.toMatchObject({ code: "VERSION_CONFLICT", statusCode: 409 });
+      expect(
+        await prisma.priceRecommendation.count({ where: { agentRunId: failedRun.run.id } }),
+      ).toBe(0);
+
+      const badParent = await prisma.agentRun.create({
+        data: {
+          workspaceId: actorA.workspaceId,
+          userId: actorA.userId,
+          mode: "FIXED",
+          status: "WAITING_CLARIFICATION",
+          sanitizedContext: { workflowType: "margin_review" },
+          toolCalls: [],
+          startedAt: now,
+        },
+      });
+      await expect(
+        runRepo.createRunWithInitialEvent({
+          workspaceId: actorA.workspaceId,
+          userId: actorA.userId,
+          mode: "FIXED",
+          promptVersion: "fixed-margin-review-v1",
+          sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+          initialProgressEvent: {
+            type: "progress",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            stage: "plan",
+            status: "running",
+            message: "Follow-up",
+          },
+          replyToRunId: badParent.id,
+          expectedResetEpoch: actorA.resetEpoch,
+          now,
+        }),
+      ).rejects.toMatchObject({ code: "RESET_EPOCH_MISMATCH", statusCode: 409 });
+
+      const postRes = await postHandler(
+        new Request(`${ORIGIN}/api/agent/runs`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({
+            message: "Rekomendasi target 15%",
+            mode: "FIXED",
+            workflow: {
+              type: "margin_review",
+              action: "RECOMMEND",
+              targetMarginPct: "0.15",
+              listingIds: [catalog.listingA1Id],
+            },
+          }),
+        }),
+      );
+      expect(postRes.status).toBe(202);
+      const postJson = createAgentRunResponseDtoSchema.parse(await postRes.json());
+
+      await prisma.workspace.update({
+        where: { id: actorA.workspaceId },
+        data: {
+          resetState: "RESETTING",
+          resetId: "99999999-9999-4999-8999-999999999999",
+          resetStartedAt: now,
+        },
+      });
+
+      await scheduler.drain();
+
+      const runAfter = await runRepo.findRunById(actorA.workspaceId, postJson.runId);
+      expect(runAfter?.status).toBe("FAILED");
+      expect(runAfter?.errorCode).toBe("RESET_BUSY");
+      expect(
+        await prisma.priceRecommendation.count({ where: { agentRunId: postJson.runId } }),
+      ).toBe(0);
     });
   },
 );

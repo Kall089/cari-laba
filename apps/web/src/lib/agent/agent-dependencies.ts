@@ -88,6 +88,7 @@ export function createAgentDependencies(
       catalogDeps.recommendationService.generateRecommendations(actor, request, {
         correlationId: callOptions.correlationId,
         requireProviderConstraints: false,
+        signal: callOptions.signal,
       }),
   };
 

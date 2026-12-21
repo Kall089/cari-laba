@@ -1,15 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
-import type {
-  ActorContext,
-  AgentCatalogReadPort,
-  AgentEventDetailsRecord,
-  AgentEventPayload,
-  AgentRateLimiterPort,
-  AgentRecommendationPort,
-  AgentRunDetailsRecord,
-  AgentRunPersistencePort,
-  AgentRunScheduler,
-  AuditLogRepository,
+import {
+  AppError,
+  type ActorContext,
+  type AgentCatalogReadPort,
+  type AgentEventDetailsRecord,
+  type AgentEventPayload,
+  type AgentRateLimiterPort,
+  type AgentRecommendationPort,
+  type AgentRunDetailsRecord,
+  type AgentRunPersistencePort,
+  type AgentRunScheduler,
+  type AuditLogRepository,
+  type LiveWorkspaceResetSnapshot,
 } from "@carilaba/domain";
 
 import { AgentRunManager } from "./run-manager";
@@ -40,13 +42,29 @@ function makeInMemoryHarness(options?: {
   rateAllowed?: boolean;
   activeCount?: number;
   catalogError?: Error;
+  liveWorkspaceState?: LiveWorkspaceResetSnapshot | null;
+  liveWorkspaceError?: Error;
+  forceTransitionFalse?: boolean;
+  executionBudgetMs?: number;
+  catalogDelayMs?: number;
 }) {
   const events: AgentEventDetailsRecord[] = [];
+  const auditEvents: Array<{ event: string; payloadRedacted: Record<string, unknown> }> = [];
   let storedRun: AgentRunDetailsRecord | null = null;
   const tasks: Array<() => Promise<void>> = [];
 
   const runRepo: AgentRunPersistencePort = {
     createRunWithInitialEvent: vi.fn(async (input) => {
+      if (
+        input.maxActiveRunsPerUser !== undefined &&
+        (options?.activeCount ?? 0) >= input.maxActiveRunsPerUser
+      ) {
+        throw new AppError({
+          code: "RATE_LIMITED",
+          message: "Maksimal 2 proses Agent aktif bersamaan sedang berjalan.",
+          retryAfter: 5,
+        });
+      }
       storedRun = {
         id: RUN_ID,
         workspaceId: input.workspaceId,
@@ -72,11 +90,25 @@ function makeInMemoryHarness(options?: {
         createdAt: input.now,
       };
       events.push(initialEvent);
-      return { run: storedRun, initialEvent, supersededRunId: input.replyToRunId ?? null };
+      return {
+        run: storedRun,
+        initialEvent,
+        supersededRunId: input.replyToRunId ?? null,
+        reapedRunIds: [],
+      };
     }),
     findRunById: vi.fn(async (wsId, id) =>
       storedRun && storedRun.workspaceId === wsId && storedRun.id === id ? storedRun : null,
     ),
+    readLiveWorkspaceResetState: vi.fn(async () => {
+      if (options?.liveWorkspaceError) {
+        throw options.liveWorkspaceError;
+      }
+      if (options?.liveWorkspaceState !== undefined) {
+        return options.liveWorkspaceState;
+      }
+      return { resetState: "ACTIVE" as const, resetEpoch: 1n };
+    }),
     claimQueuedRun: vi.fn(async (wsId, id, startedAt) => {
       if (!storedRun || storedRun.workspaceId !== wsId || storedRun.id !== id) {
         return false;
@@ -88,6 +120,9 @@ function makeInMemoryHarness(options?: {
       return true;
     }),
     transitionRunStatus: vi.fn(async (input) => {
+      if (options?.forceTransitionFalse) {
+        return false;
+      }
       if (!storedRun || storedRun.id !== input.runId) {
         return false;
       }
@@ -99,10 +134,59 @@ function makeInMemoryHarness(options?: {
         status: input.toStatus,
         endedAt: input.endedAt !== undefined ? input.endedAt : storedRun.endedAt,
         errorCode: input.errorCode !== undefined ? input.errorCode : storedRun.errorCode,
+        sanitizedContext:
+          input.sanitizedContext !== undefined
+            ? input.sanitizedContext
+            : storedRun.sanitizedContext,
       };
       return true;
     }),
+    failRunWithErrorEvent: vi.fn(async (input) => {
+      if (options?.forceTransitionFalse) {
+        return { transitioned: false };
+      }
+      if (!storedRun || storedRun.id !== input.runId) {
+        return { transitioned: false };
+      }
+      if (
+        !input.fromStatuses.includes(storedRun.status) ||
+        storedRun.status === "COMPLETED" ||
+        storedRun.status === "FAILED" ||
+        storedRun.status === "CANCELLED"
+      ) {
+        return { transitioned: false };
+      }
+      const nextSeq = events.length + 1;
+      events.push({
+        eventId: `66666666-6666-4666-8666-${String(nextSeq).padStart(12, "0")}`,
+        workspaceId: input.workspaceId,
+        runId: input.runId,
+        seq: nextSeq,
+        type: "error",
+        schemaVersion: 1,
+        payload: input.errorEvent,
+        createdAt: input.endedAt,
+      });
+      storedRun = {
+        ...storedRun,
+        status: "FAILED",
+        endedAt: input.endedAt,
+        errorCode: input.errorCode,
+      };
+      return { transitioned: true };
+    }),
     appendEvent: vi.fn(async (wsId, runId, payload: AgentEventPayload) => {
+      if (
+        storedRun &&
+        (storedRun.status === "COMPLETED" ||
+          storedRun.status === "FAILED" ||
+          storedRun.status === "CANCELLED")
+      ) {
+        throw new AppError({
+          code: "VERSION_CONFLICT",
+          message: "Tidak dapat menambahkan event pada Agent run yang telah berakhir.",
+        });
+      }
       const nextSeq = events.length + 1;
       const evt: AgentEventDetailsRecord = {
         eventId: `66666666-6666-4666-8666-${String(nextSeq).padStart(12, "0")}`,
@@ -143,16 +227,25 @@ function makeInMemoryHarness(options?: {
   };
 
   const auditLogRepo: AuditLogRepository = {
-    append: vi.fn(async (entry) => ({
-      ...entry,
-      id: "77777777-7777-4777-8777-777777777777",
-      createdAt: new Date("2026-12-21T08:00:00.000Z"),
-    })),
+    append: vi.fn(async (entry) => {
+      auditEvents.push({
+        event: entry.event,
+        payloadRedacted: entry.payloadRedacted as Record<string, unknown>,
+      });
+      return {
+        ...entry,
+        id: "77777777-7777-4777-8777-777777777777",
+        createdAt: new Date("2026-12-21T08:00:00.000Z"),
+      };
+    }),
     listByWorkspace: vi.fn(),
   };
 
   const catalogPort: AgentCatalogReadPort = {
     listConnections: vi.fn(async () => {
+      if (options?.catalogDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.catalogDelayMs));
+      }
       if (options?.catalogError) {
         throw options.catalogError;
       }
@@ -182,13 +275,16 @@ function makeInMemoryHarness(options?: {
     geminiGateway: null,
     scheduler,
     now: () => new Date("2026-12-21T08:00:00.000Z"),
+    executionBudgetMs: options?.executionBudgetMs,
   });
 
   return {
     manager,
     runRepo,
     rateLimiter,
+    catalogPort,
     events,
+    auditEvents,
     getRun: () => storedRun,
     drain: async () => {
       while (tasks.length > 0) {
@@ -198,7 +294,7 @@ function makeInMemoryHarness(options?: {
   };
 }
 
-describe("CP-04 AgentRunManager lifecycle and Gate D/E enforcement", () => {
+describe("CP-04 + CP-06 AgentRunManager lifecycle, Gate D/E, CAS & live workspace hardening", () => {
   it("rejects AGENT mode without consent with 403 CONSENT_REQUIRED and creates 0 runs", async () => {
     const h = makeInMemoryHarness();
     await expect(
@@ -261,7 +357,6 @@ describe("CP-04 AgentRunManager lifecycle and Gate D/E enforcement", () => {
     expect(polled.events.map((e) => e.seq)).toEqual([1, 2, 3]);
     expect(polled.events.every((e) => e.schemaVersion === 1)).toBe(true);
 
-    // Error path guarantees terminal FAILED status + canonical error event (never stuck RUNNING)
     const errHarness = makeInMemoryHarness({ catalogError: new Error("simulated DB outage") });
     await errHarness.manager.startRun(
       makeActor(),
@@ -270,7 +365,7 @@ describe("CP-04 AgentRunManager lifecycle and Gate D/E enforcement", () => {
     );
     await errHarness.drain();
     expect(errHarness.getRun()?.status).toBe("FAILED");
-    expect(errHarness.events.some((e) => e.type === "error")).toBe(true);
+    expect(errHarness.events.filter((e) => e.type === "error")).toHaveLength(1);
   });
 
   it("blocks run creation during RESETTING (409 RESET_BUSY) and RESET_FAILED (503 RESET_FAILED)", async () => {
@@ -290,5 +385,106 @@ describe("CP-04 AgentRunManager lifecycle and Gate D/E enforcement", () => {
         { correlationId: "corr-8" },
       ),
     ).rejects.toMatchObject({ code: "RESET_FAILED", statusCode: 503 });
+  });
+
+  it("CP06-F03: suppresses misleading AGENT_RUN_COMPLETED audit logs and duplicate error events when CAS loses a lifecycle race", async () => {
+    const h = makeInMemoryHarness({ forceTransitionFalse: true });
+    await h.manager.startRun(
+      makeActor(),
+      { message: "Halo", mode: "FIXED" },
+      { correlationId: "corr-cas" },
+    );
+    await h.drain();
+
+    expect(h.auditEvents.map((a) => a.event)).toEqual(["AGENT_RUN_STARTED"]);
+    expect(h.events.filter((e) => e.type === "error")).toHaveLength(0);
+  });
+
+  it("CP06-F06: revalidates live workspace state after 202 and fails closed on RESETTING, RESET_FAILED, epoch change, missing, or unreadable workspace", async () => {
+    const cases: Array<{
+      name: string;
+      liveWorkspaceState?: LiveWorkspaceResetSnapshot | null;
+      liveWorkspaceError?: Error;
+      expectedCode: string;
+    }> = [
+      {
+        name: "RESETTING after 202",
+        liveWorkspaceState: { resetState: "RESETTING", resetEpoch: 1n },
+        expectedCode: "RESET_BUSY",
+      },
+      {
+        name: "RESET_FAILED after 202",
+        liveWorkspaceState: { resetState: "RESET_FAILED", resetEpoch: 1n },
+        expectedCode: "RESET_FAILED",
+      },
+      {
+        name: "resetEpoch changed after 202",
+        liveWorkspaceState: { resetState: "ACTIVE", resetEpoch: 2n },
+        expectedCode: "RESET_EPOCH_MISMATCH",
+      },
+      {
+        name: "workspace unavailable (null)",
+        liveWorkspaceState: null,
+        expectedCode: "NOT_FOUND",
+      },
+      {
+        name: "workspace state read error",
+        liveWorkspaceError: new Error("db timeout"),
+        expectedCode: "INTERNAL_ERROR",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const h = makeInMemoryHarness({
+        liveWorkspaceState: testCase.liveWorkspaceState,
+        liveWorkspaceError: testCase.liveWorkspaceError,
+      });
+      await h.manager.startRun(
+        makeActor(),
+        { message: "Cek margin produk", mode: "FIXED" },
+        { correlationId: `corr-${testCase.name}` },
+      );
+      await h.drain();
+
+      expect(h.getRun()?.status).toBe("FAILED");
+      expect(h.getRun()?.errorCode).toBe(testCase.expectedCode);
+      expect(h.catalogPort.listConnections).not.toHaveBeenCalled();
+    }
+  });
+
+  it("CP06-F07: preserves initial sanitizedContext fields and pins trusted resetEpoch on WAITING_CLARIFICATION", async () => {
+    const h = makeInMemoryHarness();
+    await h.manager.startRun(
+      makeActor({ resetEpoch: 3n }),
+      { message: "ubah harga jadi Rp110.000", mode: "FIXED" },
+      { correlationId: "corr-clarify-ctx" },
+    );
+    (h.runRepo.readLiveWorkspaceResetState as ReturnType<typeof vi.fn>).mockResolvedValue({
+      resetState: "ACTIVE",
+      resetEpoch: 3n,
+    });
+    await h.drain();
+
+    expect(h.getRun()?.status).toBe("WAITING_CLARIFICATION");
+    expect(h.getRun()?.sanitizedContext).toMatchObject({
+      resetEpoch: "3",
+      workflowType: "local_router",
+      correlationId: "corr-clarify-ctx",
+      clarificationKind: "pricing_parameter",
+    });
+  });
+
+  it("CP06-F05: marks timed-out run FAILED with clamped error message and aborts execution budget cleanly", async () => {
+    const h = makeInMemoryHarness({ executionBudgetMs: 25, catalogDelayMs: 120 });
+    await h.manager.startRun(
+      makeActor(),
+      { message: "Cek margin produk", mode: "FIXED" },
+      { correlationId: "corr-timeout" },
+    );
+    await h.drain();
+
+    expect(h.getRun()?.status).toBe("FAILED");
+    expect(h.getRun()?.errorCode).toBe("INTERNAL_ERROR");
+    expect(h.events.filter((e) => e.type === "error")).toHaveLength(1);
   });
 });

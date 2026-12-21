@@ -5,6 +5,7 @@ import {
   AppError,
   DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
   isAppError,
+  isTerminalAgentRunStatus,
   MAX_AGENT_EVENTS_PAGE_LIMIT,
   validateAgentEventPayload,
   type AgentEventDetailsRecord,
@@ -18,6 +19,7 @@ import {
   type AgentRunPersistencePort,
   type AgentRunRecord,
   type AgentRunRepository,
+  type AgentRunStatus,
   type AuditLogRecord,
   type AuditLogRepository,
   type BoundedAgentEventsSlice,
@@ -27,12 +29,15 @@ import {
   type CreateAgentRunPersistenceResult,
   type CursorPageRequest,
   type CursorPageResult,
+  type FailAgentRunWithErrorInput,
   type IdempotencyRecord,
   type IdempotencyRepository,
+  type LiveWorkspaceResetSnapshot,
   type RateLimitRecord,
   type RateLimitRepository,
   type TransactionScope,
   type TransitionAgentRunStatusInput,
+  type WorkspaceResetState,
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
@@ -238,8 +243,35 @@ interface LockedParentRunRow {
   readonly started_at: Date;
 }
 
+interface LockedRunStatusRow {
+  readonly id: string;
+  readonly status: string;
+  readonly started_at?: Date;
+}
+
+interface LockedStaleRunRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly started_at: Date;
+}
+
+interface LiveWorkspaceRow {
+  readonly reset_state: string;
+  readonly reset_epoch: bigint | string | number;
+}
+
 interface NextSeqRow {
   readonly next_seq: number | bigint | string;
+}
+
+function parseWorkspaceResetState(raw: string): WorkspaceResetState {
+  if (raw === "ACTIVE" || raw === "RESETTING" || raw === "RESET_FAILED") {
+    return raw;
+  }
+  throw new AppError({
+    code: "INTERNAL_ERROR",
+    message: "Status reset workspace tidak dikenali.",
+  });
 }
 
 /**
@@ -312,6 +344,97 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     }
   }
 
+  public async readLiveWorkspaceResetState(
+    workspaceId: string,
+    tx?: TransactionScope,
+  ): Promise<LiveWorkspaceResetSnapshot | null> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      const row = await client.workspace.findUnique({
+        where: { id: workspaceId },
+        select: {
+          resetState: true,
+          resetEpoch: true,
+        },
+      });
+      if (!row) {
+        return null;
+      }
+      return {
+        resetState: row.resetState,
+        resetEpoch: row.resetEpoch,
+      };
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  private async reapStaleRunsForUserWithClient(
+    client: PrismaClientOrTransaction,
+    userId: string,
+    now: Date,
+    staleThresholdMs: number,
+  ): Promise<readonly string[]> {
+    const cutoff = new Date(now.getTime() - Math.max(1_000, Math.trunc(staleThresholdMs)));
+    const staleRows = await client.$queryRaw<LockedStaleRunRow[]>`
+      SELECT id, workspace_id, started_at
+      FROM agent_runs
+      WHERE user_id = ${userId}::uuid
+        AND status IN ('QUEUED', 'RUNNING')
+        AND started_at <= ${cutoff}
+      ORDER BY started_at ASC
+      FOR UPDATE
+    `;
+
+    const reapedRunIds: string[] = [];
+    for (const stale of staleRows) {
+      const safeEndedAt = now.getTime() < stale.started_at.getTime() ? stale.started_at : now;
+
+      // Append error event FIRST while locked row is still non-terminal (`CP06-F02`),
+      // then CAS transition with explicit `startedAt <= cutoff` predicate (`CP06-F04`).
+      await this.appendEventWithClient(
+        client,
+        stale.workspace_id,
+        stale.id,
+        {
+          type: "error",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          code: "INTERNAL_ERROR",
+          message:
+            "Proses analisis melebihi batas waktu pemulihan dan dihentikan otomatis. Silakan coba lagi.",
+          retryable: true,
+          fallbackAvailable: true,
+        },
+        safeEndedAt,
+      );
+
+      const transitioned = await client.agentRun.updateMany({
+        where: {
+          workspaceId: stale.workspace_id,
+          id: stale.id,
+          status: { in: ["QUEUED", "RUNNING"] },
+          startedAt: { lte: cutoff },
+        },
+        data: {
+          status: "FAILED",
+          errorCode: "INTERNAL_ERROR",
+          endedAt: safeEndedAt,
+        },
+      });
+
+      if (transitioned.count !== 1) {
+        throw new AppError({
+          code: "VERSION_CONFLICT",
+          message: "Status run berubah saat proses pemulihan stale run.",
+        });
+      }
+
+      reapedRunIds.push(stale.id);
+    }
+
+    return reapedRunIds;
+  }
+
   public async createRunWithInitialEvent(
     input: CreateAgentRunPersistenceInput,
     tx?: TransactionScope,
@@ -323,6 +446,81 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
         let supersededRunId: string | null = null;
         let parentOldContext: Readonly<Record<string, unknown>> | null = null;
         let parentStartedAt: Date | null = null;
+        let reapedRunIds: readonly string[] = [];
+
+        // CP06-F01: Serialize per-user across ALL workspaces via user-level row lock before
+        // reaping stale runs, checking active quota, and creating a new QUEUED run atomically.
+        if (input.maxActiveRunsPerUser !== undefined) {
+          const lockedUsers = await client.$queryRaw<Array<{ readonly id: string }>>`
+            SELECT id
+            FROM users
+            WHERE id = ${input.userId}::uuid
+            FOR UPDATE
+          `;
+          if (lockedUsers.length === 0) {
+            throw new AppError({
+              code: "UNAUTHENTICATED",
+              message: "Pengguna tidak ditemukan.",
+            });
+          }
+
+          // Re-verify live workspace state & reset epoch inside the atomic creation transaction.
+          const wsRows = await client.$queryRaw<LiveWorkspaceRow[]>`
+            SELECT reset_state::text AS reset_state, reset_epoch
+            FROM workspaces
+            WHERE id = ${input.workspaceId}::uuid
+          `;
+          const ws = wsRows[0];
+          if (!ws) {
+            throw new AppError({
+              code: "NOT_FOUND",
+              message: "Workspace tidak ditemukan.",
+            });
+          }
+          const liveResetState = parseWorkspaceResetState(ws.reset_state);
+          if (liveResetState === "RESETTING") {
+            throw new AppError({
+              code: "RESET_BUSY",
+              message: "Workspace sedang dalam proses reset. Coba lagi setelah reset selesai.",
+            });
+          }
+          if (liveResetState === "RESET_FAILED") {
+            throw new AppError({
+              code: "RESET_FAILED",
+              message: "Workspace diblokir karena reset sebelumnya belum selesai.",
+            });
+          }
+          if (BigInt(ws.reset_epoch) !== input.expectedResetEpoch) {
+            throw new AppError({
+              code: "RESET_EPOCH_MISMATCH",
+              message: "Workspace telah di-reset. Muat ulang sesi dan mulai permintaan baru.",
+            });
+          }
+
+          if (input.staleActiveThresholdMs !== undefined) {
+            reapedRunIds = await this.reapStaleRunsForUserWithClient(
+              client,
+              input.userId,
+              input.now,
+              input.staleActiveThresholdMs,
+            );
+          }
+
+          const activeCount = await client.agentRun.count({
+            where: {
+              userId: input.userId,
+              status: { in: ["QUEUED", "RUNNING"] },
+            },
+          });
+          if (activeCount >= input.maxActiveRunsPerUser) {
+            throw new AppError({
+              code: "RATE_LIMITED",
+              message:
+                "Maksimal 2 proses Agent aktif bersamaan sedang berjalan. Tunggu proses sebelumnya selesai.",
+              retryAfter: 5,
+            });
+          }
+        }
 
         if (input.replyToRunId) {
           const lockedRows = await client.$queryRaw<LockedParentRunRow[]>`
@@ -349,14 +547,17 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
           parentOldContext = toRecordObject(parent.sanitized_context);
           parentStartedAt = parent.started_at;
           const recordedResetEpoch = parentOldContext.resetEpoch;
-          if (typeof recordedResetEpoch === "string" && /^\d+$/.test(recordedResetEpoch)) {
-            if (BigInt(recordedResetEpoch) !== input.expectedResetEpoch) {
-              throw new AppError({
-                code: "RESET_EPOCH_MISMATCH",
-                message:
-                  "Workspace telah di-reset sejak klarifikasi dibuat. Mulai permintaan baru.",
-              });
-            }
+          // CP06-F07: Fail closed when recordedResetEpoch is missing, malformed, or mismatched.
+          if (
+            typeof recordedResetEpoch !== "string" ||
+            !/^\d+$/.test(recordedResetEpoch) ||
+            BigInt(recordedResetEpoch) !== input.expectedResetEpoch
+          ) {
+            throw new AppError({
+              code: "RESET_EPOCH_MISMATCH",
+              message:
+                "Workspace telah di-reset atau konteks epoch klarifikasi tidak valid. Mulai permintaan baru.",
+            });
           }
         }
 
@@ -422,6 +623,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
           run: mapAgentRunDetailsRow(createdRun),
           initialEvent: mapAgentEventDetailsRow(createdEvent),
           supersededRunId,
+          reapedRunIds,
         };
       });
     } catch (error) {
@@ -493,6 +695,80 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     }
   }
 
+  public async failRunWithErrorEvent(
+    input: FailAgentRunWithErrorInput,
+    tx?: TransactionScope,
+  ): Promise<{ readonly transitioned: boolean }> {
+    const validatedErrorEvent = validateAgentEventPayload("error", input.errorEvent);
+    try {
+      return await this.runWithTx(tx, async (client) => {
+        const locked = await client.$queryRaw<LockedRunStatusRow[]>`
+          SELECT id, status::text AS status, started_at
+          FROM agent_runs
+          WHERE workspace_id = ${input.workspaceId}::uuid
+            AND id = ${input.runId}::uuid
+          FOR UPDATE
+        `;
+        const row = locked[0];
+        if (!row) {
+          return { transitioned: false };
+        }
+        const currentStatus = row.status as AgentRunStatus;
+        if (
+          isTerminalAgentRunStatus(currentStatus) ||
+          !input.fromStatuses.includes(currentStatus)
+        ) {
+          return { transitioned: false };
+        }
+
+        const safeEndedAt =
+          row.started_at && input.endedAt.getTime() < row.started_at.getTime()
+            ? row.started_at
+            : input.endedAt;
+
+        await this.appendEventWithClient(
+          client,
+          input.workspaceId,
+          input.runId,
+          validatedErrorEvent,
+          safeEndedAt,
+        );
+
+        const data: Prisma.AgentRunUpdateManyMutationInput = {
+          status: "FAILED",
+          endedAt: safeEndedAt,
+          errorCode: input.errorCode,
+        };
+        if (input.toolCallRecords !== undefined) {
+          data.toolCalls = input.toolCallRecords as unknown as Prisma.InputJsonValue;
+        }
+
+        const updated = await client.agentRun.updateMany({
+          where: {
+            workspaceId: input.workspaceId,
+            id: input.runId,
+            status: currentStatus,
+          },
+          data,
+        });
+
+        if (updated.count !== 1) {
+          throw new AppError({
+            code: "VERSION_CONFLICT",
+            message: "Gagal memperbarui status Agent run secara atomik.",
+          });
+        }
+
+        return { transitioned: true };
+      });
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
   private async appendEventWithClient(
     client: PrismaClientOrTransaction,
     workspaceId: string,
@@ -500,17 +776,26 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     validatedPayload: AgentEventPayload,
     createdAt?: Date,
   ): Promise<AgentEventDetailsRecord> {
-    const locked = await client.$queryRaw<Array<{ readonly id: string }>>`
-      SELECT id
+    const locked = await client.$queryRaw<LockedRunStatusRow[]>`
+      SELECT id, status::text AS status
       FROM agent_runs
       WHERE workspace_id = ${workspaceId}::uuid
         AND id = ${runId}::uuid
       FOR UPDATE
     `;
-    if (locked.length === 0) {
+    const runRow = locked[0];
+    if (!runRow) {
       throw new AppError({
         code: "NOT_FOUND",
         message: "Agent run tidak ditemukan pada workspace ini.",
+      });
+    }
+
+    // CP06-F02: Atomically reject event writes after terminal status (`COMPLETED | FAILED | CANCELLED`).
+    if (isTerminalAgentRunStatus(runRow.status as AgentRunStatus)) {
+      throw new AppError({
+        code: "VERSION_CONFLICT",
+        message: "Tidak dapat menambahkan event pada Agent run yang telah berakhir.",
       });
     }
 
@@ -625,7 +910,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
   }
 
   public async reapStaleActiveRunsAndCount(
-    workspaceId: string,
+    _workspaceId: string,
     userId: string,
     now: Date,
     staleThresholdMs: number,
@@ -634,63 +919,17 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     readonly reapedRunIds: readonly string[];
     readonly activeCount: number;
   }> {
-    const cutoff = new Date(now.getTime() - Math.max(1_000, Math.trunc(staleThresholdMs)));
-
     try {
       return await this.runWithTx(tx, async (client) => {
-        const staleRows = await client.agentRun.findMany({
-          where: {
-            workspaceId,
-            userId,
-            status: { in: ["QUEUED", "RUNNING"] },
-            startedAt: { lte: cutoff },
-          },
-          select: {
-            id: true,
-            startedAt: true,
-          },
-          orderBy: { startedAt: "asc" },
-        });
-
-        const reapedRunIds: string[] = [];
-        for (const stale of staleRows) {
-          const safeEndedAt = now.getTime() < stale.startedAt.getTime() ? stale.startedAt : now;
-          const transitioned = await client.agentRun.updateMany({
-            where: {
-              workspaceId,
-              id: stale.id,
-              status: { in: ["QUEUED", "RUNNING"] },
-            },
-            data: {
-              status: "FAILED",
-              errorCode: "INTERNAL_ERROR",
-              endedAt: safeEndedAt,
-            },
-          });
-
-          if (transitioned.count === 1) {
-            reapedRunIds.push(stale.id);
-            await this.appendEventWithClient(
-              client,
-              workspaceId,
-              stale.id,
-              {
-                type: "error",
-                schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
-                code: "INTERNAL_ERROR",
-                message:
-                  "Proses analisis melebihi batas waktu pemulihan dan dihentikan otomatis. Silakan coba lagi.",
-                retryable: true,
-                fallbackAvailable: true,
-              },
-              safeEndedAt,
-            );
-          }
-        }
+        const reapedRunIds = await this.reapStaleRunsForUserWithClient(
+          client,
+          userId,
+          now,
+          staleThresholdMs,
+        );
 
         const activeCount = await client.agentRun.count({
           where: {
-            workspaceId,
             userId,
             status: { in: ["QUEUED", "RUNNING"] },
           },

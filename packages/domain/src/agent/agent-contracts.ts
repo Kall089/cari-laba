@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { ActorContext } from "../auth/actor-context";
+import type { ActorContext, WorkspaceResetState } from "../auth/actor-context";
 import type { ConnectionDto, ProductCatalogItemDto } from "../catalog/catalog-contracts";
 import {
   agentModeSchema,
@@ -467,6 +467,13 @@ export interface CreateAgentRunPersistenceInput {
   readonly initialProgressEvent: AgentProgressEventPayload;
   readonly replyToRunId?: string;
   readonly expectedResetEpoch: bigint;
+  /**
+   * When provided, enforces global per-user concurrency cap (`QUEUED | RUNNING`, excluding
+   * `WAITING_CLARIFICATION`) atomically inside the SAME transaction under a user-level lock
+   * after reaping stale runs (`CP06-F01`).
+   */
+  readonly maxActiveRunsPerUser?: number;
+  readonly staleActiveThresholdMs?: number;
   readonly now: Date;
 }
 
@@ -474,6 +481,7 @@ export interface CreateAgentRunPersistenceResult {
   readonly run: AgentRunDetailsRecord;
   readonly initialEvent: AgentEventDetailsRecord;
   readonly supersededRunId: string | null;
+  readonly reapedRunIds: readonly string[];
 }
 
 export interface TransitionAgentRunStatusInput {
@@ -487,6 +495,21 @@ export interface TransitionAgentRunStatusInput {
   readonly sanitizedContext?: Readonly<Record<string, unknown>>;
 }
 
+export interface FailAgentRunWithErrorInput {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly fromStatuses: readonly AgentRunStatus[];
+  readonly errorEvent: AgentErrorEventPayload;
+  readonly endedAt: Date;
+  readonly errorCode: string;
+  readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+}
+
+export interface LiveWorkspaceResetSnapshot {
+  readonly resetState: WorkspaceResetState;
+  readonly resetEpoch: bigint;
+}
+
 export interface AgentRunPersistencePort {
   createRunWithInitialEvent(
     input: CreateAgentRunPersistenceInput,
@@ -498,6 +521,15 @@ export interface AgentRunPersistencePort {
     runId: string,
     tx?: TransactionScope,
   ): Promise<AgentRunDetailsRecord | null>;
+
+  /**
+   * Reads authoritative workspace `reset_state` and `reset_epoch` directly from PostgreSQL
+   * (`CP06-F06`) so post-`202` execution never trusts a stale HTTP-time `ActorContext`.
+   */
+  readLiveWorkspaceResetState(
+    workspaceId: string,
+    tx?: TransactionScope,
+  ): Promise<LiveWorkspaceResetSnapshot | null>;
 
   /** Atomically transitions `QUEUED -> RUNNING` via CAS. Returns `false` if already claimed. */
   claimQueuedRun(
@@ -513,8 +545,20 @@ export interface AgentRunPersistencePort {
   ): Promise<boolean>;
 
   /**
+   * Atomically locks `agent_runs` `FOR UPDATE`, verifies status is still non-terminal and in
+   * `fromStatuses`, appends the canonical `error` event, and transitions to `FAILED` in one
+   * transaction (`CP06-F02`, `CP06-F03`). Returns `{ transitioned: false }` without emitting
+   * duplicate events when the run has already reached a terminal state.
+   */
+  failRunWithErrorEvent(
+    input: FailAgentRunWithErrorInput,
+    tx?: TransactionScope,
+  ): Promise<{ readonly transitioned: boolean }>;
+
+  /**
    * Serializes per-run sequence allocation via `SELECT ... FOR UPDATE` on `agent_runs`
    * and inserts a Zod-validated `AgentEvent` with monotonic `seq = COALESCE(MAX(seq), 0) + 1`.
+   * Rejects writes to terminal runs (`COMPLETED | FAILED | CANCELLED`) with `409 VERSION_CONFLICT` (`CP06-F02`).
    */
   appendEvent(
     workspaceId: string,
@@ -532,9 +576,9 @@ export interface AgentRunPersistencePort {
   ): Promise<BoundedAgentEventsSlice>;
 
   /**
-   * Fails stale `QUEUED | RUNNING` runs older than `staleThresholdMs` (recovery for non-durable
-   * runtime crashes) and returns the remaining active `QUEUED | RUNNING` run count for `(workspaceId, userId)`.
-   * Explicitly excludes `WAITING_CLARIFICATION`.
+   * Fails stale `QUEUED | RUNNING` runs older than `staleThresholdMs` for `userId` (globally across
+   * workspaces, using `FOR UPDATE` + `startedAt <= cutoff` CAS so healthy newly claimed runs survive)
+   * and returns the remaining active `QUEUED | RUNNING` run count for `userId` (`WAITING_CLARIFICATION` excluded).
    */
   reapStaleActiveRunsAndCount(
     workspaceId: string,
@@ -647,7 +691,7 @@ export interface AgentRecommendationPort {
   generateRecommendations(
     actor: ActorContext,
     request: CreatePriceRecommendationsRequest,
-    options: { readonly correlationId: string },
+    options: { readonly correlationId: string; readonly signal?: AbortSignal },
   ): Promise<AgentRecommendationBatchResult>;
 }
 
