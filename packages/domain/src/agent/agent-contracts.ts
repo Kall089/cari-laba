@@ -461,6 +461,7 @@ export interface CreateAgentRunPersistenceInput {
   readonly workspaceId: string;
   readonly userId: string;
   readonly mode: AgentMode;
+  readonly userMessage?: string | null;
   readonly promptVersion: string;
   readonly sanitizedContext: Readonly<Record<string, unknown>>;
   readonly initialProgressEvent: AgentProgressEventPayload;
@@ -482,7 +483,7 @@ export interface TransitionAgentRunStatusInput {
   readonly toStatus: AgentRunStatus;
   readonly endedAt?: Date | null;
   readonly errorCode?: string | null;
-  readonly toolCalls?: number;
+  readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
   readonly sanitizedContext?: Readonly<Record<string, unknown>>;
 }
 
@@ -522,7 +523,7 @@ export interface AgentRunPersistencePort {
     tx?: TransactionScope,
   ): Promise<AgentEventDetailsRecord>;
 
-  listEventsAfterSeq(
+  listEventsPageAfterSeq(
     workspaceId: string,
     runId: string,
     afterSeq: number,
