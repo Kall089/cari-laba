@@ -16,3 +16,34 @@ export {
   type AgentRunScheduler,
   type ProposalCreationPort,
 } from "@carilaba/domain";
+
+export {
+  convertPercentLiteralToDecimalRateString,
+  routeLocalFixedRequest,
+  type LocalRouteDecision,
+} from "./router/local-router";
+
+export {
+  buildApprovalRefusalSummary,
+  buildGreetingSummary,
+  buildGroundedResponseSummary,
+  buildOfftopicSummary,
+  buildUnsupportedFixedOfferSummary,
+  CONTRIBUTION_MARGIN_DISCLAIMER,
+  ESTIMATED_COST_DISCLAIMER,
+  formatIdrDisplay,
+  formatPercentDisplay,
+  INCOMPLETE_COST_DISCLAIMER,
+  PROJECTION_SENSITIVITY_DISCLAIMER,
+  PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
+  TrustedNumberRegistry,
+  validateNumberGrounding,
+  type GroundedSummaryInput,
+  type NumberGroundingResult,
+} from "./validator/templates-and-grounding";
+
+export {
+  executeFixedWorkflow,
+  type FixedWorkflowExecutionContext,
+  type FixedWorkflowExecutionOutcome,
+} from "./workflows/margin-review";
