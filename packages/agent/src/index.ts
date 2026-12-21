@@ -62,4 +62,52 @@ export {
   type FixedWorkflowExecutionOutcome,
 } from "./workflows/margin-review";
 
+export {
+  AgentRunBudgetGuard,
+  type AgentRunBudgetGuardOptions,
+  type AgentRunBudgetTelemetry,
+  type GuardedModelTurnInput,
+} from "./budget/budget-guard";
+
+export {
+  buildAgentSystemInstruction,
+  buildInitialAgentUserContent,
+  requiresOutboundGeminiCall,
+  type AgentPreRouteDecision,
+} from "./gemini/context-builder";
+
+export {
+  extractExplicitIdrMentions,
+  extractExplicitRelativeChangeMentions,
+  extractExplicitTargetMarginMentions,
+  verifyRecommendPriceProvenance,
+  type RecommendPriceProvenanceCheck,
+} from "./tools/provenance-parser";
+
+export {
+  AgentToolExecutor,
+  MVP_GEMINI_FUNCTION_DECLARATIONS,
+  type AgentToolExecutionResult,
+  type AgentToolExecutorOptions,
+  type CreatedProposalRefSummary,
+  type ExecutedToolFactRecord,
+  type ObservedToolEntityOption,
+} from "./tools/tool-registry";
+
+export {
+  executeAgentWorkflow,
+  type AgentWorkflowExecutionContext,
+  type AgentWorkflowExecutionOutcome,
+} from "./workflows/agent-orchestrator";
+
+export {
+  GOLDEN_SET_30_CASES,
+  GOLDEN_SET_DATASET_VERSION,
+  runOfflineGoldenSetEvaluation,
+  type GoldenCaseCategory,
+  type GoldenSetCaseOutcome,
+  type GoldenSetCaseSpec,
+  type GoldenSetEvaluationReport,
+} from "./evaluation/golden-set";
+
 export { AgentRunManager, type AgentRunManagerDependencies } from "./run-manager";

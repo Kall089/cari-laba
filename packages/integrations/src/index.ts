@@ -48,3 +48,9 @@ export { SimulatorMarketplaceAdapter } from "./simulator/simulator-adapter";
 export { SimulatorCatalogSyncAdapter } from "./simulator/catalog-sync-adapter";
 export { SimulatorFaultControlAdapter } from "./simulator/fault-control-adapter";
 export { SimulatorPriceConstraintAdapter } from "./simulator/price-constraint-adapter";
+
+export {
+  GeminiRestModelGateway,
+  type GeminiCircuitBreakerOptions,
+  type GeminiRestModelGatewayOptions,
+} from "./gemini/gemini-rest-gateway";
