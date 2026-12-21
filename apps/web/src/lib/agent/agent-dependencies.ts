@@ -1,19 +1,35 @@
 import { AgentRunManager } from "@carilaba/agent";
 import {
   getPrismaClient,
+  PrismaAgentBudgetLedgerRepository,
   PrismaAgentRunRepository,
+  PrismaAgentToolReadRepository,
   PrismaAuditLogRepository,
+  PrismaGeminiConsentRepository,
   PrismaPriceRecommendationRepository,
   PrismaRateLimitRepository,
   PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
-import type {
-  AgentCatalogReadPort,
-  AgentRecommendationPort,
-  AgentRunScheduler,
-  ProposalCreationPort,
+import {
+  DEFAULT_GEMINI_BILLING_PROJECT,
+  GEMINI_DAILY_PAID_RUN_CAP,
+  GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+  GEMINI_MONTHLY_HARD_STOP_MICROUSD,
+  PINNED_GEMINI_MODEL_ID,
+  type AgentActivityReadPort,
+  type AgentBudgetLedgerPort,
+  type AgentCatalogReadPort,
+  type AgentCostConfigReadPort,
+  type AgentGeminiGatewayPort,
+  type AgentProposalReadPort,
+  type AgentRecommendationPort,
+  type AgentRunScheduler,
+  type AgentSalesReadPort,
+  type GeminiConsentPersistencePort,
+  type ProposalCreationPort,
 } from "@carilaba/domain";
+import { GeminiRestModelGateway } from "@carilaba/integrations";
 
 import {
   getDefaultAuthDependencies,
@@ -36,8 +52,20 @@ export interface CreateAgentDependenciesOptions {
   readonly auth?: AuthRequestDependencies;
   readonly catalogDeps?: FullCatalogRouteDependencies;
   readonly scheduler?: AgentRunScheduler;
-  /** Always `null` in CORE-07 default runtime (`DG-CORE-07-C`). Overridable only in unit/integration tests. */
+  /** Bound to `null` before CORE-09 implements `ProposalService` (`DG-CORE-07-C` / `DG-CORE-08-C`). */
   readonly proposalCreationPort?: ProposalCreationPort | null;
+  /** Optional override for tests; when omitted, constructed from `GEMINI_API_KEY` or `null` if unset. */
+  readonly geminiGateway?: AgentGeminiGatewayPort | null;
+  readonly consentPort?: GeminiConsentPersistencePort | null;
+  readonly budgetLedgerPort?: AgentBudgetLedgerPort | null;
+  readonly salesPort?: AgentSalesReadPort | null;
+  readonly costConfigPort?: AgentCostConfigReadPort | null;
+  readonly proposalReadPort?: AgentProposalReadPort | null;
+  readonly activityPort?: AgentActivityReadPort | null;
+  readonly billingProject?: string;
+  readonly dailyPaidRunCap?: number;
+  readonly monthlyBudgetLimitMicroUsd?: bigint;
+  readonly monthlyEarlyWarningMicroUsd?: bigint;
   readonly now?: () => Date;
   readonly executionBudgetMs?: number;
   readonly staleActiveThresholdMs?: number;
@@ -45,13 +73,44 @@ export interface CreateAgentDependenciesOptions {
 
 let cachedDefaultAgentDeps: AgentRouteDependencies | null = null;
 
+function parseEnvPositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseEnvMonthlyBudgetMicroUsd(raw: string | undefined, fallback: bigint): bigint {
+  if (!raw) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d{0,4}$/.test(trimmed)) {
+    return fallback;
+  }
+  return BigInt(trimmed) * 1_000_000n;
+}
+
+function buildDefaultGeminiGatewayFromEnv(now?: () => Date): AgentGeminiGatewayPort | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
+  if (apiKey.length === 0) {
+    return null;
+  }
+  const configuredModelId = process.env.MODEL_ID?.trim() || PINNED_GEMINI_MODEL_ID;
+  return new GeminiRestModelGateway({
+    apiKey,
+    modelId: configuredModelId,
+    now,
+  });
+}
+
 /**
- * Composition root for CORE-07 Agent Run APIs (`POST /api/agent/runs`, `GET /api/agent/runs/:id/events`).
- *
- * Enforces CORE-07 boundaries:
- * - Reuses CORE-03 `CatalogService` and CORE-06 `PriceRecommendationService` via narrow domain ports.
- * - Explicitly binds `proposalCreationPort: null` (`DG-CORE-07-C`) and `geminiGateway: null` (Zero Gemini).
- * - Uses `NextAfterAgentRunScheduler` (best-effort, non-durable `next/server` `after()`).
+ * Composition root for Agent Run APIs (`POST /api/agent/runs`, `GET /api/agent/runs/:id/events`)
+ * supporting both CORE-07 `FIXED` mode and CORE-08 `AGENT` mode (`ADR-008`, `ADR-009`).
  */
 export function createAgentDependencies(
   options: CreateAgentDependenciesOptions = {},
@@ -65,6 +124,10 @@ export function createAgentDependencies(
   const auditLogRepo = new PrismaAuditLogRepository(prisma);
   const recommendationRepo = new PrismaPriceRecommendationRepository(prisma);
   const unitOfWork = new PrismaUnitOfWork(prisma);
+  const consentRepo = options.consentPort ?? new PrismaGeminiConsentRepository(prisma);
+  const budgetLedgerRepo =
+    options.budgetLedgerPort ?? new PrismaAgentBudgetLedgerRepository(prisma);
+  const toolReadRepo = new PrismaAgentToolReadRepository(prisma);
 
   const catalogPort: AgentCatalogReadPort = {
     listCatalogProductsPage: async (actor, filter) => {
@@ -168,6 +231,11 @@ export function createAgentDependencies(
       }),
   };
 
+  const resolvedGateway =
+    options.geminiGateway !== undefined
+      ? options.geminiGateway
+      : buildDefaultGeminiGatewayFromEnv(options.now);
+
   const runManager = new AgentRunManager({
     runRepo,
     rateLimiter,
@@ -176,7 +244,28 @@ export function createAgentDependencies(
     catalogPort,
     recommendationPort,
     proposalCreationPort: options.proposalCreationPort ?? null,
-    geminiGateway: null,
+    geminiGateway: resolvedGateway,
+    consentPort: consentRepo,
+    budgetLedgerPort: budgetLedgerRepo,
+    salesPort: options.salesPort ?? toolReadRepo,
+    costConfigPort: options.costConfigPort ?? toolReadRepo,
+    proposalReadPort: options.proposalReadPort ?? toolReadRepo,
+    activityPort: options.activityPort ?? toolReadRepo,
+    billingProject:
+      options.billingProject ??
+      process.env.GEMINI_BILLING_PROJECT?.trim() ??
+      DEFAULT_GEMINI_BILLING_PROJECT,
+    dailyPaidRunCap:
+      options.dailyPaidRunCap ??
+      parseEnvPositiveInt(process.env.GEMINI_DAILY_RUN_CAP, GEMINI_DAILY_PAID_RUN_CAP),
+    monthlyBudgetLimitMicroUsd:
+      options.monthlyBudgetLimitMicroUsd ??
+      parseEnvMonthlyBudgetMicroUsd(
+        process.env.GEMINI_MONTHLY_BUDGET_USD,
+        GEMINI_MONTHLY_HARD_STOP_MICROUSD,
+      ),
+    monthlyEarlyWarningMicroUsd:
+      options.monthlyEarlyWarningMicroUsd ?? GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
     scheduler: options.scheduler ?? new NextAfterAgentRunScheduler(),
     now: options.now,
     executionBudgetMs: options.executionBudgetMs,
