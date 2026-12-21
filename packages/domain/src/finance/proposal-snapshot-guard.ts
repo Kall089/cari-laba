@@ -259,11 +259,11 @@ export function assertProposalItemsSnapshotsCurrent(
       });
     }
 
-    if (listing.freshness === "STALE" || listing.freshness === "UNKNOWN") {
+    if (listing.freshness !== "FRESH") {
       throw new AppError({
         code: "STALE_DATA",
         message:
-          "Snapshot data listing sudah kedaluwarsa. Lakukan sinkronisasi lalu buat rekomendasi dan usulan baru.",
+          "Snapshot data listing tidak dalam status FRESH. Lakukan sinkronisasi lalu buat rekomendasi dan usulan baru.",
         details: [{ field: "listing.freshness", issue: "listing_snapshot_not_fresh" }],
       });
     }
@@ -287,7 +287,7 @@ export function assertProposalItemsSnapshotsCurrent(
     }
 
     // 5. Recommendation freshness & snapshot consistency check
-    if (recommendation.expiresAt.getTime() <= now.getTime()) {
+    if (recommendation.expiresAt !== null && recommendation.expiresAt.getTime() <= now.getTime()) {
       throw new AppError({
         code: "EXPIRED",
         message:

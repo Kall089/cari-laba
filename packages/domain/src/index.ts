@@ -322,6 +322,63 @@ export {
   type ValidatedProductMaster,
 } from "./catalog/catalog-contracts";
 
+export {
+  assertUnambiguousListingSelection,
+  createPriceRecommendationsRequestSchema,
+  explicitPricePricingInputSchema,
+  formatScaledSalesUnits,
+  isDecimalRateScaleValid,
+  MAX_PRICE_CHANGE_RATIO_SCALED,
+  MAX_RECOMMENDATION_LISTINGS,
+  MIN_PRICE_CHANGE_RATIO_SCALED,
+  MIN_RECOMMENDATION_LISTINGS,
+  parseRecommendationPricingInput,
+  parseSalesUnitsToScaled,
+  RECOMMENDATION_INPUT_SOURCES,
+  recommendationPricingInputSchema,
+  recommendationProvenanceInputSchema,
+  relativePricePricingInputSchema,
+  targetMarginPricingInputSchema,
+  VOLUME_UNITS_SCALE,
+  VOLUME_UNITS_SCALE_FACTOR,
+  VOLUME_UNITS_STRING_PATTERN,
+  type BatchListingRecommendationOutcome,
+  type ComputedPriceRecommendation,
+  type CreatePriceRecommendationPersistenceInput,
+  type CreatePriceRecommendationsRequest,
+  type ListingProviderConstraintContext,
+  type ListingProviderConstraintPort,
+  type ListingRiskAnalysisResult,
+  type ListingSalesStatSnapshot,
+  type ParsedRecommendationPricingInput,
+  type PersistedPriceRecommendationRecord,
+  type ProviderPriceConstraints,
+  type RecommendationInputSource,
+  type RecommendationListingContext,
+  type RecommendationPersistencePort,
+  type RecommendationPricingInputDto,
+  type RecommendationProvenanceInput,
+  type RecommendationStalenessAssessment,
+  type RiskSensitivityScenario,
+} from "./recommendations/recommendation-contracts";
+
+export {
+  evaluateBatchPriceRecommendations,
+  evaluateListingPriceRecommendation,
+  evaluateRecommendationStaleness,
+  type EvaluateListingRecommendationInput,
+  type ListingRiskCalculator,
+} from "./recommendations/pricing-guardrails";
+
+export {
+  aggregateCompatibleMonthlyImpact,
+  analyzeListingRiskSensitivity,
+  RISK_SENSITIVITY_DISCLAIMER,
+  STANDARD_VOLUME_DROP_SCENARIOS,
+  type AggregatedMonthlyImpact,
+  type AnalyzeListingRiskInput,
+} from "./recommendations/risk-analysis";
+
 export type {
   AgentEventRecord,
   AgentRunRecord,

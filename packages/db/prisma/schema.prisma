@@ -570,7 +570,7 @@ model PriceRecommendation {
   riskScenarios       Json                 @default("[]") @map("risk_scenarios") @db.JsonB
   inputProvenance     Json                 @default("{}") @map("input_provenance") @db.JsonB
   status              RecommendationStatus @default(READY)
-  expiresAt           DateTime             @map("expires_at") @db.Timestamptz(6)
+  expiresAt           DateTime?            @map("expires_at") @db.Timestamptz(6)
   createdAt           DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
 
   listing      MarketplaceListing @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)

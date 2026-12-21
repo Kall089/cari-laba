@@ -284,18 +284,20 @@ describe("ADR-007 — Approval-Time Proposal Snapshot Revalidation Guard", () =>
       captureAppError(() => assertProposalItemsSnapshotsCurrent(listingStaleVersion)).code,
     ).toBe("STALE_DATA");
 
-    const listingStaleFreshness: ValidateProposalApprovalSnapshotsInput = {
-      ...input,
-      selectedItems: [
-        {
-          ...input.selectedItems[0]!,
-          listing: { ...input.selectedItems[0]!.listing!, freshness: "STALE" },
-        },
-      ],
-    };
-    expect(
-      captureAppError(() => assertProposalItemsSnapshotsCurrent(listingStaleFreshness)).code,
-    ).toBe("STALE_DATA");
+    for (const nonFresh of ["STALE", "UNKNOWN", "CONFLICT"] as const) {
+      const listingNonFresh: ValidateProposalApprovalSnapshotsInput = {
+        ...input,
+        selectedItems: [
+          {
+            ...input.selectedItems[0]!,
+            listing: { ...input.selectedItems[0]!.listing!, freshness: nonFresh },
+          },
+        ],
+      };
+      expect(captureAppError(() => assertProposalItemsSnapshotsCurrent(listingNonFresh)).code).toBe(
+        "STALE_DATA",
+      );
+    }
 
     const recStale: ValidateProposalApprovalSnapshotsInput = {
       ...input,

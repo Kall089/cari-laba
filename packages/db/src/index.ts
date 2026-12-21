@@ -14,6 +14,7 @@ export {
 } from "./repositories/catalog-repositories";
 export { PrismaCatalogRepository } from "./repositories/catalog-persistence-repository";
 export { PrismaProductCostRepository } from "./repositories/product-cost-repository";
+export { PrismaPriceRecommendationRepository } from "./repositories/recommendation-persistence-repository";
 export {
   PrismaApprovalRepository,
   PrismaExecutionRepository,

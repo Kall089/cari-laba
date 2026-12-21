@@ -2,6 +2,7 @@ import {
   getPrismaClient,
   PrismaAuditLogRepository,
   PrismaCatalogRepository,
+  PrismaPriceRecommendationRepository,
   PrismaProductCostRepository,
   PrismaUnitOfWork,
 } from "@carilaba/db";
@@ -11,12 +12,14 @@ import {
   SimulatorFaultControlAdapter,
   SimulatorHttpClient,
   SimulatorMarketplaceAdapter,
+  SimulatorPriceConstraintAdapter,
 } from "@carilaba/integrations";
 
 import {
   getDefaultAuthDependencies,
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
+import { PriceRecommendationService } from "@/lib/recommendations/price-recommendation-service";
 
 import { CatalogService } from "./catalog-service";
 import { ProductCostService } from "./product-cost-service";
@@ -32,7 +35,9 @@ export interface ProductCostRouteDependencies {
 }
 
 export interface FullCatalogRouteDependencies
-  extends CatalogRouteDependencies, ProductCostRouteDependencies {}
+  extends CatalogRouteDependencies, ProductCostRouteDependencies {
+  readonly recommendationService: PriceRecommendationService;
+}
 
 let cachedDefaultCatalogDeps: FullCatalogRouteDependencies | null = null;
 
@@ -55,17 +60,20 @@ export function createCatalogDependenciesFromEnv(
 
   let catalogSyncPort: SimulatorCatalogSyncAdapter | null = null;
   let simulatorFaultControlPort: SimulatorFaultControlAdapter | null = null;
+  let providerConstraintPort: SimulatorPriceConstraintAdapter | null = null;
 
   if (simConfig !== null) {
     const httpClient = new SimulatorHttpClient(simConfig);
     const marketplaceAdapter = new SimulatorMarketplaceAdapter(httpClient, { env });
     catalogSyncPort = new SimulatorCatalogSyncAdapter(marketplaceAdapter);
     simulatorFaultControlPort = new SimulatorFaultControlAdapter(marketplaceAdapter);
+    providerConstraintPort = new SimulatorPriceConstraintAdapter(marketplaceAdapter);
   }
 
   const auditLogRepo = new PrismaAuditLogRepository(prisma);
   const unitOfWork = new PrismaUnitOfWork(prisma);
   const productCostRepo = new PrismaProductCostRepository(prisma);
+  const recommendationRepo = new PrismaPriceRecommendationRepository(prisma);
 
   const catalogService = new CatalogService({
     catalogRepo,
@@ -82,10 +90,18 @@ export function createCatalogDependenciesFromEnv(
     unitOfWork,
   });
 
+  const recommendationService = new PriceRecommendationService({
+    recommendationRepo,
+    auditLogRepo,
+    unitOfWork,
+    providerConstraintPort,
+  });
+
   return {
     auth: getDefaultAuthDependencies(),
     catalogService,
     productCostService,
+    recommendationService,
   };
 }
 
