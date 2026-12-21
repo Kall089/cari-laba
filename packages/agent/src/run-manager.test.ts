@@ -487,4 +487,27 @@ describe("CP-04 + CP-06 AgentRunManager lifecycle, Gate D/E, CAS & live workspac
     expect(h.getRun()?.errorCode).toBe("INTERNAL_ERROR");
     expect(h.events.filter((e) => e.type === "error")).toHaveLength(1);
   });
+
+  it("CP08-F08: clamps oversized error event messages to <= 500 characters safely", async () => {
+    const oversizedMsg = "Kesalahan validasi panjang ".repeat(40);
+    const h = makeInMemoryHarness({
+      catalogError: new AppError({
+        code: "VALIDATION_ERROR",
+        message: oversizedMsg,
+      }),
+    });
+    await h.manager.startRun(
+      makeActor(),
+      { message: "Cek margin produk", mode: "FIXED" },
+      { correlationId: "corr-long-err" },
+    );
+    await h.drain();
+
+    const errEvt = h.events.find((e) => e.type === "error");
+    expect(errEvt?.payload.type).toBe("error");
+    if (errEvt?.payload.type === "error") {
+      expect(errEvt.payload.message.length).toBeLessThanOrEqual(500);
+      expect(errEvt.payload.message.endsWith("...")).toBe(true);
+    }
+  });
 });

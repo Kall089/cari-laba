@@ -47,6 +47,9 @@ export function untrustedLabel(text: string): GroundedTextSegment {
   return { kind: "untrusted_label", text: sanitizeDisplayText(text) };
 }
 
+export const MAX_CLARIFICATION_LABEL_LENGTH = 240;
+export const MAX_SUMMARY_BODY_LENGTH = 4000;
+
 /**
  * Removes control characters and collapses embedded newlines in untrusted display text
  * (product names, variant labels, connection names) before rendering.
@@ -56,6 +59,78 @@ export function sanitizeDisplayText(raw: string): string {
     .replace(/[\u0000-\u001F\u007F]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Sanitizes and deterministically bounds display labels (e.g. clarification options <= 240 chars)
+ * without corrupting UTF-8 or leaving control/newline injection (`CP08-F05`).
+ */
+export function boundDisplayLabel(raw: string, maxLength = MAX_CLARIFICATION_LABEL_LENGTH): string {
+  const sanitized = sanitizeDisplayText(raw);
+  if (sanitized.length <= maxLength) {
+    return sanitized;
+  }
+  const safeMax = Math.max(4, maxLength);
+  return `${sanitized.slice(0, safeMax - 3).trimEnd()}...`;
+}
+
+/**
+ * Deterministically clamps segmented summary bodies to <= `maxLength` (4000 chars) (`CP08-F05`):
+ * 1. First clamps overly long `untrusted_label` segments (preserving all financial numbers intact).
+ * 2. If still over limit, trims optional middle bullet blocks at line boundaries while preserving
+ *    header + trailing disclosure notes (never cutting mid-number).
+ */
+export function clampSegmentedBodyBlocks(
+  headerSegments: readonly GroundedTextSegment[],
+  bulletBlocks: readonly (readonly GroundedTextSegment[])[],
+  footerSegments: readonly GroundedTextSegment[],
+  maxLength = MAX_SUMMARY_BODY_LENGTH,
+): {
+  readonly segments: readonly GroundedTextSegment[];
+  readonly omittedBulletCount: number;
+} {
+  const clampLabels = (
+    segs: readonly GroundedTextSegment[],
+    labelMax: number,
+  ): GroundedTextSegment[] =>
+    segs.map((s) =>
+      s.kind === "untrusted_label" ? untrustedLabel(boundDisplayLabel(s.text, labelMax)) : s,
+    );
+
+  const measure = (segs: readonly GroundedTextSegment[]): number =>
+    segs.reduce((acc, s) => acc + s.text.length, 0);
+
+  for (const labelCap of [120, 60]) {
+    const hdr = clampLabels(headerSegments, labelCap);
+    const ftr = clampLabels(footerSegments, labelCap);
+    const clampedBullets = bulletBlocks.map((b) => clampLabels(b, labelCap));
+    const full = [...hdr, ...clampedBullets.flat(), ...ftr];
+    if (measure(full) <= maxLength) {
+      return { segments: full, omittedBulletCount: 0 };
+    }
+  }
+
+  const hdr = clampLabels(headerSegments, 60);
+  const ftr = clampLabels(footerSegments, 60);
+  const clampedBullets = bulletBlocks.map((b) => clampLabels(b, 60));
+  const reservedNoteBudget = 120;
+  let runningLen = measure(hdr) + measure(ftr) + reservedNoteBudget;
+  const kept: GroundedTextSegment[] = [...hdr];
+  let keptCount = 0;
+
+  for (const block of clampedBullets) {
+    const blockLen = measure(block);
+    if (runningLen + blockLen > maxLength) {
+      break;
+    }
+    kept.push(...block);
+    runningLen += blockLen;
+    keptCount += 1;
+  }
+
+  const omittedBulletCount = clampedBullets.length - keptCount;
+  kept.push(...ftr);
+  return { segments: kept, omittedBulletCount };
 }
 
 /**

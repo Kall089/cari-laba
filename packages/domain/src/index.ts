@@ -486,6 +486,8 @@ export {
   MAX_AGENT_EVENTS_PAGE_LIMIT,
   MVP_TOOL_NAMES,
   validateAgentEventPayload,
+  type AgentActiveProductSummary,
+  type AgentCatalogProductPage,
   type AgentCatalogReadPort,
   type AgentClarificationEventPayload,
   type AgentClarificationKind,

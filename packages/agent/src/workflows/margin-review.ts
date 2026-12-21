@@ -25,17 +25,20 @@ import {
 
 import { routeLocalFixedRequest } from "../router/local-router";
 import {
+  boundDisplayLabel,
   buildApprovalRefusalSummary,
   buildGreetingSummary,
   buildGroundedResponseSummary,
   buildOfftopicSummary,
   buildSegmentedGroundedResponseSummary,
   buildUnsupportedFixedOfferSummary,
+  clampSegmentedBodyBlocks,
   CONTRIBUTION_MARGIN_DISCLAIMER,
   ESTIMATED_COST_DISCLAIMER,
   formatIdrDisplay,
   formatPercentDisplay,
   INCOMPLETE_COST_DISCLAIMER,
+  MAX_CLARIFICATION_LABEL_LENGTH,
   PROJECTION_SENSITIVITY_DISCLAIMER,
   PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
   trustedText,
@@ -45,16 +48,22 @@ import {
 } from "../validator/templates-and-grounding";
 
 /**
- * CORE-07 Deterministic Guided `margin_review` Workflow (`T-CORE-07-AI`, `ADR-008`).
+ * CORE-07 Deterministic Guided `margin_review` Workflow (`T-CORE-07-AI`, `ADR-008`, hardened in `CP-06..CP-08`).
  *
  * Guarantees:
  * - Zero LLM / Gemini dependencies.
  * - Zero marketplace write operations.
- * - Emits `progress` events ONLY as real internal service calls start/complete/fail.
- * - Reuses CORE-03/05/06 services/domain calculators via ports (never invents numbers).
- * - Never coerces missing cost or missing fee rate to 0; tracks `INCOMPLETE` & `ESTIMATED` explicitly.
+ * - Emits `progress` events ONLY as real internal service calls start/complete/fail (`CP08-F07`).
+ * - Complete cursor-paginated catalog & active-listing loading + explicit truncation disclosure (`CP08-F01`).
+ * - Strictly excludes `ARCHIVED` products and `INACTIVE`/`ARCHIVED`/`UNMAPPED` listings (`CP08-F02`).
+ * - Preserves explicit user listing selection without hidden 10% filtering (`CP08-F03`).
+ * - Never forwards `targetAlreadyMet === true` or `expectedPrice === targetPrice` no-op items to proposal (`CP08-F04`).
+ * - Bounded/sanitized labels (<=240) and summary bodies (<=4000) + explicit missing fee/price/truncation disclosure (`CP08-F05`, `CP08-F06`).
  * - Never emits fake `proposal_ref` when `proposalCreationPort === null` (`DG-CORE-07-C`).
  */
+
+const MAX_CATALOG_PAGINATION_PAGES = 20;
+const MAX_DISPLAY_ANALYSIS_BULLETS = 10;
 
 export interface FixedWorkflowExecutionContext {
   readonly actor: ActorContext;
@@ -97,14 +106,25 @@ interface SkippedMarginListing {
   readonly listingId: string;
   readonly productName: string;
   readonly connectionDisplayName: string;
-  readonly reason: "COST_INCOMPLETE" | "MISSING_FEE_RATE" | "MISSING_PRICE";
+  readonly reason: "COST_INCOMPLETE" | "MISSING_FEE_RATE" | "MISSING_PRICE" | "INACTIVE_ENTITY";
 }
 
 function formatListingLabel(context: RecommendationListingContext): string {
   const variantSuffix = context.listing.variantLabel ? ` (${context.listing.variantLabel})` : "";
   const priceSuffix =
     context.listing.price !== null ? ` — ${formatIdrDisplay(context.listing.price)}` : "";
-  return `${context.product.name}${variantSuffix} · ${context.connection.displayName}${priceSuffix}`;
+  return boundDisplayLabel(
+    `${context.product.name}${variantSuffix} · ${context.connection.displayName}${priceSuffix}`,
+    MAX_CLARIFICATION_LABEL_LENGTH,
+  );
+}
+
+function formatProductOptionLabel(product: {
+  readonly name: string;
+  readonly sku: string | null;
+}): string {
+  const raw = product.sku ? `${product.name} (${product.sku})` : product.name;
+  return boundDisplayLabel(raw, MAX_CLARIFICATION_LABEL_LENGTH);
 }
 
 function matchesProductQuery(product: ProductCatalogItemDto, queryText: string): boolean {
@@ -117,8 +137,9 @@ function matchesProductQuery(product: ProductCatalogItemDto, queryText: string):
   }
   return product.listings.some(
     (l) =>
-      (l.title && l.title.toLowerCase().includes(needle)) ||
-      (l.variantLabel && l.variantLabel.toLowerCase().includes(needle)),
+      l.status === "ACTIVE" &&
+      ((l.title && l.title.toLowerCase().includes(needle)) ||
+        (l.variantLabel && l.variantLabel.toLowerCase().includes(needle))),
   );
 }
 
@@ -139,6 +160,112 @@ async function emitProgress(
     status: input.status,
     message: input.message,
   });
+}
+
+async function loadAllActiveCatalogProducts(
+  ctx: FixedWorkflowExecutionContext,
+  filter: { readonly connectionId?: string; readonly search?: string },
+): Promise<{
+  readonly products: readonly ProductCatalogItemDto[];
+  readonly catalogTruncated: boolean;
+}> {
+  if (ctx.catalogPort.listCatalogProductsPage) {
+    const collected: ProductCatalogItemDto[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    let catalogTruncated = false;
+
+    for (let pageIndex = 0; pageIndex < MAX_CATALOG_PAGINATION_PAGES; pageIndex += 1) {
+      ctx.checkDeadline();
+      const page = await ctx.catalogPort.listCatalogProductsPage(ctx.actor, {
+        ...(filter.connectionId ? { connectionId: filter.connectionId } : {}),
+        ...(filter.search ? { search: filter.search } : {}),
+        ...(cursor ? { cursor } : {}),
+        limit: 100,
+      });
+
+      for (const product of page.items) {
+        if (product.status === "ACTIVE") {
+          collected.push(product);
+        }
+      }
+
+      if (!page.hasMore) {
+        break;
+      }
+      if (!page.nextCursor || seenCursors.has(page.nextCursor)) {
+        throw new AppError({
+          code: "INTERNAL_ERROR",
+          message: "Cursor pagination katalog tidak valid atau berulang.",
+        });
+      }
+      if (pageIndex === MAX_CATALOG_PAGINATION_PAGES - 1) {
+        catalogTruncated = true;
+        break;
+      }
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+
+    return { products: collected, catalogTruncated };
+  }
+
+  const rawProducts = await ctx.catalogPort.listCatalogProducts(ctx.actor, {
+    ...(filter.connectionId ? { connectionId: filter.connectionId } : {}),
+    ...(filter.search ? { search: filter.search } : {}),
+    limit: 100,
+  });
+  return {
+    products: rawProducts.filter((p) => p.status === "ACTIVE"),
+    catalogTruncated: false,
+  };
+}
+
+function buildSkipDisclosureNote(input: {
+  readonly incompleteCount: number;
+  readonly missingFeeCount: number;
+  readonly missingPriceCount: number;
+  readonly inactiveCount: number;
+  readonly catalogTruncated: boolean;
+  readonly nestedListingsTruncatedCount: number;
+  readonly registry: TrustedNumberRegistry;
+}): string {
+  const parts: string[] = [];
+  if (input.incompleteCount > 0) {
+    input.registry.addInteger(input.incompleteCount);
+    parts.push(
+      `${input.incompleteCount} listing dilewati karena biaya wajib belum lengkap (INCOMPLETE)`,
+    );
+  }
+  if (input.missingFeeCount > 0) {
+    input.registry.addInteger(input.missingFeeCount);
+    parts.push(
+      `${input.missingFeeCount} listing dilewati karena tarif fee koneksi belum dikonfigurasi`,
+    );
+  }
+  if (input.missingPriceCount > 0) {
+    input.registry.addInteger(input.missingPriceCount);
+    parts.push(`${input.missingPriceCount} listing dilewati karena harga listing belum tersedia`);
+  }
+  if (input.inactiveCount > 0) {
+    input.registry.addInteger(input.inactiveCount);
+    parts.push(`${input.inactiveCount} listing tidak aktif/arsip dikecualikan`);
+  }
+  if (input.catalogTruncated) {
+    parts.push(
+      "sebagian katalog melampaui batas halaman pembacaan sehingga hasil bersifat parsial",
+    );
+  }
+  if (input.nestedListingsTruncatedCount > 0) {
+    input.registry.addInteger(input.nestedListingsTruncatedCount);
+    parts.push(
+      `${input.nestedListingsTruncatedCount} produk memiliki lebih dari 10 listing sehingga sebagian listing tidak dimuat`,
+    );
+  }
+  if (parts.length === 0) {
+    return "";
+  }
+  return `\nCatatan: ${parts.join("; ")}.`;
 }
 
 export async function executeFixedWorkflow(
@@ -236,6 +363,7 @@ export async function executeFixedWorkflow(
   // Extract resolved margin_review parameters
   let action: MarginReviewAction;
   let maxMarginPctStr: string;
+  let maxMarginWasExplicit: boolean;
   let targetMarginPctStr: string;
   let explicitPricing: RecommendationPricingInputDto | undefined;
   let connectionIdFilter: string | undefined;
@@ -246,6 +374,7 @@ export async function executeFixedWorkflow(
   if (route.kind === "structured_workflow") {
     const wf = route.workflow;
     action = wf.action;
+    maxMarginWasExplicit = wf.maxMarginPct !== undefined;
     maxMarginPctStr = wf.maxMarginPct ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.maxMarginPct;
     targetMarginPctStr =
       wf.targetMarginPct ??
@@ -258,6 +387,7 @@ export async function executeFixedWorkflow(
     explicitListingIds = wf.listingIds;
   } else {
     action = route.action;
+    maxMarginWasExplicit = route.maxMarginWasExplicit;
     maxMarginPctStr = route.maxMarginPct;
     targetMarginPctStr = route.targetMarginPct;
     queryText = route.queryText;
@@ -272,19 +402,22 @@ export async function executeFixedWorkflow(
     message: `Rencana alur Cek Margin (${action}) disusun.`,
   });
 
-  // Step 1: get_products (real service call through catalogPort)
+  // Step 1: get_products (complete cursor-paginated / direct lookup through catalogPort)
   ctx.checkDeadline();
   await emitProgress(ctx, {
     stage: "tool",
     toolName: "get_products",
     status: "running",
-    message: "Membaca katalog produk dan koneksi marketplace workspace.",
+    message: "Membaca katalog produk aktif dan koneksi marketplace workspace.",
   });
 
-  let connections;
-  let catalogProducts: readonly ProductCatalogItemDto[];
+  let catalogProducts: readonly ProductCatalogItemDto[] = [];
+  let catalogTruncated = false;
+  let nestedListingsTruncatedCount = 0;
+  let candidateListingIds: string[] = [];
+
   try {
-    connections = await ctx.catalogPort.listConnections(ctx.actor);
+    const connections = await ctx.catalogPort.listConnections(ctx.actor);
     if (connectionIdFilter && !connections.some((c) => c.id === connectionIdFilter)) {
       throw new AppError({
         code: "NOT_FOUND",
@@ -292,10 +425,68 @@ export async function executeFixedWorkflow(
       });
     }
 
-    catalogProducts = await ctx.catalogPort.listCatalogProducts(ctx.actor, {
-      ...(connectionIdFilter ? { connectionId: connectionIdFilter } : {}),
-      limit: 100,
-    });
+    if (explicitListingIds && explicitListingIds.length > 0) {
+      // Explicit listing IDs: verify optional productId directly if given, then validate contexts in Step 2.
+      if (productIdFilter && ctx.catalogPort.findActiveProductById) {
+        const directProduct = await ctx.catalogPort.findActiveProductById(
+          ctx.actor.workspaceId,
+          productIdFilter,
+        );
+        if (!directProduct) {
+          throw new AppError({
+            code: "NOT_FOUND",
+            message: "Produk aktif yang diminta tidak ditemukan pada workspace ini.",
+          });
+        }
+      }
+      candidateListingIds = [...explicitListingIds];
+    } else if (productIdFilter && ctx.catalogPort.findActiveProductById) {
+      // CP08-F01: Direct authoritative lookup for productId regardless of catalog page (>100 products).
+      const directProduct = await ctx.catalogPort.findActiveProductById(
+        ctx.actor.workspaceId,
+        productIdFilter,
+      );
+      if (!directProduct) {
+        throw new AppError({
+          code: "NOT_FOUND",
+          message: "Produk aktif yang diminta tidak ditemukan pada workspace ini.",
+        });
+      }
+      if (ctx.catalogPort.listActiveListingIdsByProductIds) {
+        candidateListingIds = [
+          ...(await ctx.catalogPort.listActiveListingIdsByProductIds(
+            ctx.actor.workspaceId,
+            [directProduct.id],
+            connectionIdFilter,
+          )),
+        ];
+      } else {
+        const loaded = await loadAllActiveCatalogProducts(ctx, {
+          connectionId: connectionIdFilter,
+        });
+        catalogProducts = loaded.products;
+        catalogTruncated = loaded.catalogTruncated;
+        const found = catalogProducts.find((p) => p.id === productIdFilter);
+        if (found) {
+          if (found.hasMoreListings) {
+            nestedListingsTruncatedCount += 1;
+          }
+          candidateListingIds = found.listings
+            .filter(
+              (l) =>
+                l.status === "ACTIVE" &&
+                (!connectionIdFilter || l.connectionId === connectionIdFilter),
+            )
+            .map((l) => l.id);
+        }
+      }
+    } else {
+      const loaded = await loadAllActiveCatalogProducts(ctx, {
+        connectionId: connectionIdFilter,
+      });
+      catalogProducts = loaded.products;
+      catalogTruncated = loaded.catalogTruncated;
+    }
   } catch (error) {
     ctx.recordToolCall("get_products", "failed");
     await emitProgress(ctx, {
@@ -312,61 +503,88 @@ export async function executeFixedWorkflow(
     stage: "tool",
     toolName: "get_products",
     status: "done",
-    message: "Katalog produk berhasil dibaca.",
+    message: "Katalog produk aktif berhasil dibaca.",
   });
 
-  // Scope resolution & ambiguity handling
-  let scopedProducts = catalogProducts;
-  if (productIdFilter) {
-    scopedProducts = catalogProducts.filter((p) => p.id === productIdFilter);
-    if (scopedProducts.length === 0) {
-      throw new AppError({
-        code: "NOT_FOUND",
-        message: "Produk yang diminta tidak ditemukan pada workspace ini.",
-      });
-    }
-  } else if (queryText) {
-    const matched = catalogProducts.filter((p) => matchesProductQuery(p, queryText!));
-    if (matched.length > 1) {
-      const options: AgentClarificationOption[] = matched.slice(0, 20).map((p) => ({
-        id: p.id,
-        label: p.sku ? `${p.name} (${p.sku})` : p.name,
-        description: `${p.listings.length} listing aktif ditemukan.`,
-        kind: "product",
-      }));
-      await ctx.emitEvent({
-        type: "clarification",
-        schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
-        kind: "product",
-        question: `Ditemukan beberapa produk yang cocok dengan "${queryText}". Pilih produk spesifik yang ingin dianalisis.`,
-        options,
-        requiresReplyToRunId: ctx.runId,
-        resetEpoch: ctx.actor.resetEpoch.toString(10),
-      });
-      return {
-        finalStatus: "WAITING_CLARIFICATION",
-        clarificationContext: {
+  // Resolve product scope when explicitListingIds were not supplied and direct productId wasn't already resolved
+  if (!explicitListingIds && !(productIdFilter && ctx.catalogPort.findActiveProductById)) {
+    let scopedProducts = catalogProducts;
+    if (productIdFilter) {
+      scopedProducts = catalogProducts.filter((p) => p.id === productIdFilter);
+      if (scopedProducts.length === 0) {
+        throw new AppError({
+          code: "NOT_FOUND",
+          message: "Produk aktif yang diminta tidak ditemukan pada workspace ini.",
+        });
+      }
+    } else if (queryText) {
+      const matched = catalogProducts.filter((p) => matchesProductQuery(p, queryText!));
+      if (matched.length > 1) {
+        const options: AgentClarificationOption[] = matched.slice(0, 20).map((p) => {
+          const activeListingCount = p.listings.filter((l) => l.status === "ACTIVE").length;
+          const suffix = p.hasMoreListings ? "+" : "";
+          return {
+            id: p.id,
+            label: formatProductOptionLabel(p),
+            description: `${activeListingCount}${suffix} listing aktif ditemukan.`,
+            kind: "product",
+          };
+        });
+        await ctx.emitEvent({
+          type: "clarification",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          kind: "product",
+          question: `Ditemukan beberapa produk aktif yang cocok dengan "${boundDisplayLabel(queryText, 80)}". Pilih produk spesifik yang ingin dianalisis.`,
+          options,
+          requiresReplyToRunId: ctx.runId,
           resetEpoch: ctx.actor.resetEpoch.toString(10),
-          clarificationKind: "product",
-          candidateProductIds: options.map((o) => o.id),
-        },
-      };
+        });
+        return {
+          finalStatus: "WAITING_CLARIFICATION",
+          clarificationContext: {
+            resetEpoch: ctx.actor.resetEpoch.toString(10),
+            clarificationKind: "product",
+            candidateProductIds: options.map((o) => o.id),
+          },
+        };
+      }
+      scopedProducts = matched;
     }
-    scopedProducts = matched;
-  }
 
-  let candidateListingIds: string[];
-  if (explicitListingIds && explicitListingIds.length > 0) {
-    candidateListingIds = [...explicitListingIds];
-  } else {
     const listingSet = new Set<string>();
+    const productsWithMoreListings: string[] = [];
+
     for (const product of scopedProducts) {
+      if (product.hasMoreListings) {
+        productsWithMoreListings.push(product.id);
+      }
       for (const listing of product.listings) {
-        if (!connectionIdFilter || listing.connectionId === connectionIdFilter) {
+        // CP08-F02: Strictly include ONLY ACTIVE listings.
+        if (
+          listing.status === "ACTIVE" &&
+          (!connectionIdFilter || listing.connectionId === connectionIdFilter)
+        ) {
           listingSet.add(listing.id);
         }
       }
     }
+
+    // CP08-F01: Expand all ACTIVE listings for any product flagged `hasMoreListings: true`.
+    if (productsWithMoreListings.length > 0) {
+      if (ctx.catalogPort.listActiveListingIdsByProductIds) {
+        const expandedIds = await ctx.catalogPort.listActiveListingIdsByProductIds(
+          ctx.actor.workspaceId,
+          productsWithMoreListings,
+          connectionIdFilter,
+        );
+        for (const id of expandedIds) {
+          listingSet.add(id);
+        }
+      } else {
+        nestedListingsTruncatedCount = productsWithMoreListings.length;
+      }
+    }
+
     candidateListingIds = [...listingSet];
   }
 
@@ -375,9 +593,15 @@ export async function executeFixedWorkflow(
     await ctx.emitEvent(
       buildGroundedResponseSummary({
         templateId: "no_data",
-        title: "Tidak Ada Listing dalam Cakupan",
-        body: "Tidak ditemukan listing marketplace yang cocok dengan cakupan permintaan Anda. Pastikan koneksi toko telah disinkronkan atau periksa kembali filter produk.",
-        facts: { evaluatedCount: 0, lowMarginCount: 0, incompleteCount: 0 },
+        title: "Tidak Ada Listing Aktif dalam Cakupan",
+        body: "Tidak ditemukan listing marketplace aktif yang cocok dengan cakupan permintaan Anda. Pastikan koneksi toko telah disinkronkan atau periksa kembali filter produk.",
+        facts: {
+          evaluatedCount: 0,
+          lowMarginCount: 0,
+          incompleteCount: 0,
+          catalogTruncated,
+          nestedListingsTruncatedCount,
+        },
         disclaimers: [],
         registry,
       }),
@@ -442,26 +666,29 @@ export async function executeFixedWorkflow(
     message: "Konfigurasi biaya dan tarif fee koneksi berhasil dimuat.",
   });
 
+  // Active-only view of loaded contexts for disambiguation
+  const activeContexts = [...listingContexts.values()].filter(
+    (item) => item.product.status === "ACTIVE" && item.listing.status === "ACTIVE",
+  );
+
   // Disambiguation for multi-variant / multi-connection explicit or relative pricing without listingIds
   if (
     !explicitListingIds &&
     explicitPricing &&
     (explicitPricing.mode === "EXPLICIT_PRICE" || explicitPricing.mode === "RELATIVE_PRICE") &&
-    listingContexts.size > 1
+    activeContexts.length > 1
   ) {
-    const options: AgentClarificationOption[] = [...listingContexts.values()]
-      .slice(0, 20)
-      .map((item) => ({
-        id: item.listing.id,
-        label: formatListingLabel(item),
-        kind: "listing",
-      }));
+    const options: AgentClarificationOption[] = activeContexts.slice(0, 20).map((item) => ({
+      id: item.listing.id,
+      label: formatListingLabel(item),
+      kind: "listing",
+    }));
     await ctx.emitEvent({
       type: "clarification",
       schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
       kind: "listing",
       question:
-        "Terdapat beberapa listing atau varian pada cakupan ini. Pilih listing spesifik sebelum menghitung harga nominal atau relatif.",
+        "Terdapat beberapa listing atau varian aktif pada cakupan ini. Pilih listing spesifik sebelum menghitung harga nominal atau relatif.",
       options,
       requiresReplyToRunId: ctx.runId,
       resetEpoch: ctx.actor.resetEpoch.toString(10),
@@ -476,7 +703,7 @@ export async function executeFixedWorkflow(
     };
   }
 
-  // Step 3: calculate_margins (deterministic CORE-05 profitability engine)
+  // Step 3: calculate_margins (deterministic CORE-05 profitability engine with truthful failure progress, CP08-F07)
   ctx.checkDeadline();
   await emitProgress(ctx, {
     stage: "tool",
@@ -488,67 +715,89 @@ export async function executeFixedWorkflow(
   const evaluated: EvaluatedMarginListing[] = [];
   const skipped: SkippedMarginListing[] = [];
 
-  for (const id of candidateListingIds) {
-    const item = listingContexts.get(id);
-    if (!item) {
-      continue;
-    }
+  try {
+    for (const id of candidateListingIds) {
+      const item = listingContexts.get(id);
+      if (!item) {
+        continue;
+      }
 
-    if (item.listing.price === null || item.listing.price <= 0n) {
-      skipped.push({
-        listingId: item.listing.id,
-        productName: item.product.name,
-        connectionDisplayName: item.connection.displayName,
-        reason: "MISSING_PRICE",
+      // CP08-F02: Strictly exclude ARCHIVED products and INACTIVE/ARCHIVED/UNMAPPED listings.
+      if (item.product.status !== "ACTIVE" || item.listing.status !== "ACTIVE") {
+        skipped.push({
+          listingId: item.listing.id,
+          productName: item.product.name,
+          connectionDisplayName: item.connection.displayName,
+          reason: "INACTIVE_ENTITY",
+        });
+        continue;
+      }
+
+      if (item.listing.price === null || item.listing.price <= 0n) {
+        skipped.push({
+          listingId: item.listing.id,
+          productName: item.product.name,
+          connectionDisplayName: item.connection.displayName,
+          reason: "MISSING_PRICE",
+        });
+        continue;
+      }
+
+      if (!item.latestCost || item.latestCost.completeness === "INCOMPLETE") {
+        skipped.push({
+          listingId: item.listing.id,
+          productName: item.product.name,
+          connectionDisplayName: item.connection.displayName,
+          reason: "COST_INCOMPLETE",
+        });
+        continue;
+      }
+
+      let feeRate: DecimalRate;
+      try {
+        feeRate = resolveAuthoritativeConnectionFeeRate(item.connection, ctx.actor.workspaceId);
+      } catch {
+        skipped.push({
+          listingId: item.listing.id,
+          productName: item.product.name,
+          connectionDisplayName: item.connection.displayName,
+          reason: "MISSING_FEE_RATE",
+        });
+        continue;
+      }
+
+      const prof = evaluateListingProfitability({
+        sellingPrice: item.listing.price,
+        costRecord: item.latestCost,
+        effectiveFeeRate: feeRate,
+        listingCurrencyCode: item.listing.currencyCode,
       });
-      continue;
-    }
 
-    if (!item.latestCost || item.latestCost.completeness === "INCOMPLETE") {
-      skipped.push({
+      evaluated.push({
         listingId: item.listing.id,
+        productId: item.product.id,
         productName: item.product.name,
+        variantLabel: item.listing.variantLabel,
         connectionDisplayName: item.connection.displayName,
-        reason: "COST_INCOMPLETE",
+        sellingPrice: item.listing.price,
+        unitCost: prof.fixedUnitCost,
+        feeRate,
+        currentContribution: prof.current.contribution,
+        currentMargin: prof.current.margin,
+        breakEvenPrice: prof.breakEven.breakEvenPrice,
+        costCompleteness: item.latestCost.completeness === "ESTIMATED" ? "ESTIMATED" : "COMPLETE",
+        costVersion: item.latestCost.version,
       });
-      continue;
     }
-
-    let feeRate: DecimalRate;
-    try {
-      feeRate = resolveAuthoritativeConnectionFeeRate(item.connection, ctx.actor.workspaceId);
-    } catch {
-      skipped.push({
-        listingId: item.listing.id,
-        productName: item.product.name,
-        connectionDisplayName: item.connection.displayName,
-        reason: "MISSING_FEE_RATE",
-      });
-      continue;
-    }
-
-    const prof = evaluateListingProfitability({
-      sellingPrice: item.listing.price,
-      costRecord: item.latestCost,
-      effectiveFeeRate: feeRate,
-      listingCurrencyCode: item.listing.currencyCode,
+  } catch (error) {
+    ctx.recordToolCall("calculate_margins", "failed");
+    await emitProgress(ctx, {
+      stage: "tool",
+      toolName: "calculate_margins",
+      status: "failed",
+      message: "Perhitungan margin kontribusi gagal karena data biaya atau harga tidak valid.",
     });
-
-    evaluated.push({
-      listingId: item.listing.id,
-      productId: item.product.id,
-      productName: item.product.name,
-      variantLabel: item.listing.variantLabel,
-      connectionDisplayName: item.connection.displayName,
-      sellingPrice: item.listing.price,
-      unitCost: prof.fixedUnitCost,
-      feeRate,
-      currentContribution: prof.current.contribution,
-      currentMargin: prof.current.margin,
-      breakEvenPrice: prof.breakEven.breakEvenPrice,
-      costCompleteness: item.latestCost.completeness === "ESTIMATED" ? "ESTIMATED" : "COMPLETE",
-      costVersion: item.latestCost.version,
-    });
+    throw error;
   }
 
   ctx.recordToolCall("calculate_margins", "done");
@@ -563,17 +812,23 @@ export async function executeFixedWorkflow(
     (entry) => compareRates(entry.currentMargin, maxMarginRate) <= 0,
   );
   const incompleteCount = skipped.filter((s) => s.reason === "COST_INCOMPLETE").length;
+  const missingFeeCount = skipped.filter((s) => s.reason === "MISSING_FEE_RATE").length;
+  const missingPriceCount = skipped.filter((s) => s.reason === "MISSING_PRICE").length;
+  const inactiveCount = skipped.filter((s) => s.reason === "INACTIVE_ENTITY").length;
   const estimatedCount = evaluated.filter((e) => e.costCompleteness === "ESTIMATED").length;
 
   // Branch A: ANALYSIS_ONLY
   if (action === "ANALYSIS_ONLY") {
+    // CP08-F03: Preserve explicit user listing selection when no explicit threshold was given.
+    const preserveExplicitSelection =
+      Boolean(explicitListingIds && explicitListingIds.length > 0) && !maxMarginWasExplicit;
+    const displayListings = preserveExplicitSelection ? evaluated : lowMarginListings;
+
     const registry = new TrustedNumberRegistry();
     registry.addDecimalRatePercent(maxMarginRate);
     registry.addInteger(evaluated.length);
-    registry.addInteger(lowMarginListings.length);
-    registry.addInteger(incompleteCount);
+    registry.addInteger(displayListings.length);
     registry.addInteger(estimatedCount);
-    registry.addInteger(skipped.length);
 
     const disclaimers: string[] = [CONTRIBUTION_MARGIN_DISCLAIMER];
     if (estimatedCount > 0) {
@@ -583,23 +838,37 @@ export async function executeFixedWorkflow(
       disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
     }
 
-    if (lowMarginListings.length === 0) {
-      const skippedNote =
-        incompleteCount > 0
-          ? ` Terdapat ${incompleteCount} listing dilewati karena biaya wajib belum lengkap (INCOMPLETE).`
-          : "";
+    const skipDisclosure = buildSkipDisclosureNote({
+      incompleteCount,
+      missingFeeCount,
+      missingPriceCount,
+      inactiveCount,
+      catalogTruncated,
+      nestedListingsTruncatedCount,
+      registry,
+    });
+
+    if (displayListings.length === 0) {
+      const baseText = preserveExplicitSelection
+        ? `Tidak ada listing aktif yang dapat dihitung dari pilihan Anda (${evaluated.length} listing tervalidasi).`
+        : `Dari ${evaluated.length} listing aktif yang tervalidasi, tidak ditemukan listing dengan margin kontribusi pada atau di bawah ${formatPercentDisplay(maxMarginRate)}.`;
       await ctx.emitEvent(
         buildGroundedResponseSummary({
           templateId: "no_data",
           title: "Tidak Ada Listing dengan Margin Rendah",
-          body: `Dari ${evaluated.length} listing yang tervalidasi, tidak ditemukan listing dengan margin kontribusi pada atau di bawah ${formatPercentDisplay(maxMarginRate)}.${skippedNote}`,
+          body: `${baseText}${skipDisclosure}`,
           facts: {
             action,
-            maxMarginPct: maxMarginPctStr,
+            maxMarginPct: preserveExplicitSelection ? null : maxMarginPctStr,
             evaluatedCount: evaluated.length,
             lowMarginCount: 0,
             incompleteCount,
+            missingFeeCount,
+            missingPriceCount,
+            inactiveCount,
             estimatedCount,
+            catalogTruncated,
+            nestedListingsTruncatedCount,
             skippedListings: skipped,
           },
           disclaimers,
@@ -609,33 +878,58 @@ export async function executeFixedWorkflow(
       return { finalStatus: "COMPLETED" };
     }
 
-    const bodySegments: GroundedTextSegment[] = [
+    const headerSegments: GroundedTextSegment[] = [
       trustedText(
-        `Ditemukan ${lowMarginListings.length} listing dengan margin kontribusi <= ${formatPercentDisplay(maxMarginRate)} (dari ${evaluated.length} listing tervalidasi):`,
+        preserveExplicitSelection
+          ? `Hasil analisis margin kontribusi untuk ${displayListings.length} listing terpilih:`
+          : `Ditemukan ${displayListings.length} listing dengan margin kontribusi <= ${formatPercentDisplay(maxMarginRate)} (dari ${evaluated.length} listing tervalidasi):`,
       ),
     ];
-    for (const item of lowMarginListings.slice(0, 10)) {
+
+    const displayedSlice = displayListings.slice(0, MAX_DISPLAY_ANALYSIS_BULLETS);
+    const bulletBlocks: GroundedTextSegment[][] = [];
+    for (const item of displayedSlice) {
       registry.addIdr(item.sellingPrice);
       registry.addIdr(item.currentContribution);
       registry.addIdr(item.breakEvenPrice);
       registry.addDecimalRatePercent(item.currentMargin);
       const estTag = item.costCompleteness === "ESTIMATED" ? " [ESTIMATED]" : "";
-      bodySegments.push(trustedText("\n- "), untrustedLabel(item.productName));
+      const block: GroundedTextSegment[] = [trustedText("\n- "), untrustedLabel(item.productName)];
       if (item.variantLabel) {
-        bodySegments.push(trustedText(" ("), untrustedLabel(item.variantLabel), trustedText(")"));
+        block.push(trustedText(" ("), untrustedLabel(item.variantLabel), trustedText(")"));
       }
-      bodySegments.push(
+      block.push(
         trustedText(" ["),
         untrustedLabel(item.connectionDisplayName),
         trustedText(
           `]${estTag}: harga ${formatIdrDisplay(item.sellingPrice)}, margin ${formatPercentDisplay(item.currentMargin)}, kontribusi ${formatIdrDisplay(item.currentContribution)}, break-even ${formatIdrDisplay(item.breakEvenPrice)}.`,
         ),
       );
+      bulletBlocks.push(block);
     }
-    if (incompleteCount > 0) {
-      bodySegments.push(
+
+    const footerSegments: GroundedTextSegment[] = [];
+    const hiddenBySlice = displayListings.length - displayedSlice.length;
+    if (hiddenBySlice > 0) {
+      registry.addInteger(displayedSlice.length);
+      registry.addInteger(hiddenBySlice);
+      footerSegments.push(
         trustedText(
-          `\nCatatan: ${incompleteCount} listing dilewati karena konfigurasi biaya berstatus INCOMPLETE.`,
+          `\nMenampilkan ${displayedSlice.length} dari ${displayListings.length} listing; ${hiddenBySlice} listing lainnya tersedia pada data terstruktur.`,
+        ),
+      );
+    }
+    if (skipDisclosure.length > 0) {
+      footerSegments.push(trustedText(skipDisclosure));
+    }
+
+    const clamped = clampSegmentedBodyBlocks(headerSegments, bulletBlocks, footerSegments);
+    const finalBodySegments: GroundedTextSegment[] = [...clamped.segments];
+    if (clamped.omittedBulletCount > 0) {
+      registry.addInteger(clamped.omittedBulletCount);
+      finalBodySegments.push(
+        trustedText(
+          `\n(${clamped.omittedBulletCount} baris diringkas karena batas panjang ringkasan; rincian lengkap tersedia pada data terstruktur.)`,
         ),
       );
     }
@@ -644,15 +938,21 @@ export async function executeFixedWorkflow(
       buildSegmentedGroundedResponseSummary({
         templateId: "margin_list",
         titleSegments: [trustedText("Hasil Analisis Margin Kontribusi")],
-        bodySegments,
+        bodySegments: finalBodySegments,
         facts: {
           action,
-          maxMarginPct: maxMarginPctStr,
+          maxMarginPct: preserveExplicitSelection ? null : maxMarginPctStr,
           evaluatedCount: evaluated.length,
-          lowMarginCount: lowMarginListings.length,
+          lowMarginCount: displayListings.length,
+          displayedCount: displayedSlice.length - clamped.omittedBulletCount,
           incompleteCount,
+          missingFeeCount,
+          missingPriceCount,
+          inactiveCount,
           estimatedCount,
-          items: lowMarginListings.map((item) => ({
+          catalogTruncated,
+          nestedListingsTruncatedCount,
+          items: displayListings.map((item) => ({
             listingId: item.listingId,
             productId: item.productId,
             productName: item.productName,
@@ -675,38 +975,63 @@ export async function executeFixedWorkflow(
   }
 
   // Branch B: RECOMMEND or PROPOSE
-  // Select target listings: explicit user selection if supplied, otherwise low-margin listings.
+  // CP08-F03: Preserve explicit listingIds OR single-listing explicit/relative pricing scope.
+  const useSingleExplicitPricingScope =
+    !explicitListingIds &&
+    !maxMarginWasExplicit &&
+    explicitPricing !== undefined &&
+    (explicitPricing.mode === "EXPLICIT_PRICE" || explicitPricing.mode === "RELATIVE_PRICE") &&
+    activeContexts.length === 1;
+
   const targetListingIds =
     explicitListingIds && explicitListingIds.length > 0
-      ? [...explicitListingIds]
-      : lowMarginListings.map((item) => item.listingId);
+      ? explicitListingIds.filter((id) => {
+          const item = listingContexts.get(id);
+          return (
+            item !== undefined &&
+            item.product.status === "ACTIVE" &&
+            item.listing.status === "ACTIVE"
+          );
+        })
+      : useSingleExplicitPricingScope
+        ? [activeContexts[0]!.listing.id]
+        : lowMarginListings.map((item) => item.listingId);
 
   if (targetListingIds.length === 0) {
     const registry = new TrustedNumberRegistry();
     registry.addDecimalRatePercent(maxMarginRate);
     registry.addInteger(evaluated.length);
-    registry.addInteger(incompleteCount);
     const disclaimers: string[] = [CONTRIBUTION_MARGIN_DISCLAIMER];
     if (incompleteCount > 0) {
       disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
     }
 
-    const skippedNote =
-      incompleteCount > 0
-        ? ` Sebanyak ${incompleteCount} listing dilewati karena biaya wajib belum lengkap (INCOMPLETE).`
-        : "";
+    const skipDisclosure = buildSkipDisclosureNote({
+      incompleteCount,
+      missingFeeCount,
+      missingPriceCount,
+      inactiveCount,
+      catalogTruncated,
+      nestedListingsTruncatedCount,
+      registry,
+    });
 
     await ctx.emitEvent(
       buildGroundedResponseSummary({
         templateId: "no_data",
         title: "Tidak Ada Listing untuk Direkomendasikan",
-        body: `Tidak ada listing yang memenuhi kriteria rekomendasi margin <= ${formatPercentDisplay(maxMarginRate)} dari ${evaluated.length} listing tervalidasi.${skippedNote}`,
+        body: `Tidak ada listing aktif yang memenuhi kriteria rekomendasi margin <= ${formatPercentDisplay(maxMarginRate)} dari ${evaluated.length} listing tervalidasi.${skipDisclosure}`,
         facts: {
           action,
           maxMarginPct: maxMarginPctStr,
           evaluatedCount: evaluated.length,
           eligibleCount: 0,
           incompleteCount,
+          missingFeeCount,
+          missingPriceCount,
+          inactiveCount,
+          catalogTruncated,
+          nestedListingsTruncatedCount,
           skippedListings: skipped,
         },
         disclaimers,
@@ -730,7 +1055,7 @@ export async function executeFixedWorkflow(
       type: "clarification",
       schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
       kind: "scope",
-      question: `Ditemukan ${targetListingIds.length} listing yang memenuhi syarat, melebihi batas maksimal ${MAX_RECOMMENDATION_LISTINGS} listing per rekomendasi. Pilih maksimal ${MAX_RECOMMENDATION_LISTINGS} listing untuk dilanjutkan.`,
+      question: `Ditemukan ${targetListingIds.length} listing aktif yang memenuhi syarat, melebihi batas maksimal ${MAX_RECOMMENDATION_LISTINGS} listing per rekomendasi. Pilih maksimal ${MAX_RECOMMENDATION_LISTINGS} listing untuk dilanjutkan.`,
       options,
       requiresReplyToRunId: ctx.runId,
       resetEpoch: ctx.actor.resetEpoch.toString(10),
@@ -805,8 +1130,20 @@ export async function executeFixedWorkflow(
       item.outcome === "REJECTED",
   );
 
-  // Branch B1: PROPOSE with wired ProposalCreationPort (CORE-09+ future wiring)
-  if (action === "PROPOSE" && ctx.proposalCreationPort !== null && readyItems.length > 0) {
+  // CP08-F04: Exclude no-op recommendations (`targetAlreadyMet === true` or `expectedPrice === targetPrice`).
+  const proposalEligibleItems = readyItems.filter(
+    (item) =>
+      !item.targetAlreadyMet &&
+      item.recommendation.expectedPrice !== item.recommendation.targetPrice,
+  );
+  const noopReadyCount = readyItems.length - proposalEligibleItems.length;
+
+  // Branch B1: PROPOSE with wired ProposalCreationPort AND >= 1 non-noop eligible recommendation
+  if (
+    action === "PROPOSE" &&
+    ctx.proposalCreationPort !== null &&
+    proposalEligibleItems.length > 0
+  ) {
     ctx.checkDeadline();
     if (ctx.verifyWorkspaceActive) {
       await ctx.verifyWorkspaceActive();
@@ -814,7 +1151,7 @@ export async function executeFixedWorkflow(
     await emitProgress(ctx, {
       stage: "propose",
       status: "running",
-      message: "Membuat draf proposal dari rekomendasi tervalidasi.",
+      message: "Membuat draf proposal dari rekomendasi perubahan harga tervalidasi.",
     });
 
     let createdProposal;
@@ -823,7 +1160,7 @@ export async function executeFixedWorkflow(
         ctx.actor,
         {
           agentRunId: ctx.runId,
-          recommendationIds: readyItems.map((item) => item.recommendation.id),
+          recommendationIds: proposalEligibleItems.map((item) => item.recommendation.id),
           correlationId: ctx.correlationId,
         },
       );
@@ -858,20 +1195,28 @@ export async function executeFixedWorkflow(
     registry.addInteger(createdProposal.version);
     registry.addInteger(createdProposal.itemCount);
     registry.addInteger(rejectedItems.length);
+    if (noopReadyCount > 0) {
+      registry.addInteger(noopReadyCount);
+    }
 
     const disclaimers: string[] = [
       CONTRIBUTION_MARGIN_DISCLAIMER,
       PROJECTION_SENSITIVITY_DISCLAIMER,
     ];
-    if (readyItems.some((i) => i.recommendation.costCompleteness === "ESTIMATED")) {
+    if (proposalEligibleItems.some((i) => i.recommendation.costCompleteness === "ESTIMATED")) {
       disclaimers.push(ESTIMATED_COST_DISCLAIMER);
     }
+
+    const noopSuffix =
+      noopReadyCount > 0
+        ? ` Sebanyak ${noopReadyCount} listing yang sudah memenuhi target tidak dimasukkan ke proposal.`
+        : "";
 
     await ctx.emitEvent(
       buildGroundedResponseSummary({
         templateId: "proposal_ready",
         title: "Draf Proposal Siap Ditinjau",
-        body: `Draf proposal versi ${createdProposal.version} dengan ${createdProposal.itemCount} item telah dibuat. Silakan tinjau dan setujui melalui halaman Persetujuan sebelum perubahan harga dieksekusi.`,
+        body: `Draf proposal versi ${createdProposal.version} dengan ${createdProposal.itemCount} item telah dibuat.${noopSuffix} Silakan tinjau dan setujui melalui halaman Persetujuan sebelum perubahan harga dieksekusi.`,
         facts: {
           proposalId: createdProposal.proposalId,
           version: createdProposal.version,
@@ -879,6 +1224,7 @@ export async function executeFixedWorkflow(
           status: createdProposal.status,
           expiresAt: createdProposal.expiresAt.toISOString(),
           rejectedCount: rejectedItems.length,
+          noopExcludedCount: noopReadyCount,
         },
         disclaimers,
         registry,
@@ -887,7 +1233,7 @@ export async function executeFixedWorkflow(
     return { finalStatus: "COMPLETED" };
   }
 
-  // Branch B2: RECOMMEND or PROPOSE while proposalCreationPort === null (CORE-07 default, DG-CORE-07-C).
+  // Branch B2: RECOMMEND, OR PROPOSE when proposalCreationPort === null, OR all ready items are no-op.
   // STRICT: Zero fake `proposal_ref` emitted!
   await emitProgress(ctx, {
     stage: "validate",
@@ -900,15 +1246,14 @@ export async function executeFixedWorkflow(
   registry.addInteger(batchResult.summary.readyCount);
   registry.addInteger(batchResult.summary.rejectedCount);
   registry.addDecimalRatePercent(targetMarginRate);
-  if (incompleteCount > 0) {
-    registry.addInteger(incompleteCount);
-  }
 
-  const bodySegments: GroundedTextSegment[] = [
+  const headerSegments: GroundedTextSegment[] = [
     trustedText(
       `Rekomendasi harga selesai diproses: ${batchResult.summary.readyCount} siap, ${batchResult.summary.rejectedCount} ditolak dari ${batchResult.summary.requestedCount} listing.`,
     ),
   ];
+
+  const bulletBlocks: GroundedTextSegment[][] = [];
 
   for (const item of readyItems) {
     const rec = item.recommendation;
@@ -918,44 +1263,79 @@ export async function executeFixedWorkflow(
     registry.addDecimalRatePercent(rec.currentMargin);
     registry.addDecimalRatePercent(rec.targetMargin);
     const estTag = rec.costCompleteness === "ESTIMATED" ? " [ESTIMATED]" : "";
-    bodySegments.push(trustedText("\n- "));
+    const noopTag =
+      item.targetAlreadyMet || rec.expectedPrice === rec.targetPrice ? " [TARGET TERCAPAI]" : "";
+    const block: GroundedTextSegment[] = [trustedText("\n- ")];
     if (context) {
-      bodySegments.push(
+      block.push(
         untrustedLabel(context.product.name),
         trustedText(" ["),
         untrustedLabel(context.connection.displayName),
         trustedText("]"),
       );
     } else {
-      bodySegments.push(trustedText(item.listingId));
+      block.push(trustedText(item.listingId));
     }
-    bodySegments.push(
+    block.push(
       trustedText(
-        `${estTag}: ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
+        `${estTag}${noopTag}: ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
       ),
     );
+    bulletBlocks.push(block);
   }
 
   for (const rejected of rejectedItems) {
     const context = listingContexts.get(rejected.listingId);
-    bodySegments.push(trustedText("\n- "));
+    const block: GroundedTextSegment[] = [trustedText("\n- ")];
     if (context) {
-      bodySegments.push(
+      block.push(
         untrustedLabel(context.product.name),
         trustedText(" ["),
         untrustedLabel(context.connection.displayName),
         trustedText("]"),
       );
     } else {
-      bodySegments.push(trustedText(rejected.listingId));
+      block.push(trustedText(rejected.listingId));
     }
-    bodySegments.push(trustedText(` ditolak (${rejected.errorCode}).`));
+    block.push(trustedText(` ditolak (${rejected.errorCode}).`));
+    bulletBlocks.push(block);
   }
 
+  const footerSegments: GroundedTextSegment[] = [];
   if (action === "PROPOSE" && ctx.proposalCreationPort === null) {
-    bodySegments.push(
+    footerSegments.push(
       trustedText(
         "\nCatatan: Pembuatan draf proposal belum diaktifkan pada CORE-07; belum ada proposal yang dibuat.",
+      ),
+    );
+  } else if (action === "PROPOSE" && proposalEligibleItems.length === 0) {
+    footerSegments.push(
+      trustedText(
+        "\nCatatan: Tidak ada perubahan harga yang diperlukan untuk diajukan sebagai proposal (seluruh target sudah tercapai atau ditolak guardrail).",
+      ),
+    );
+  }
+
+  const skipDisclosure = buildSkipDisclosureNote({
+    incompleteCount,
+    missingFeeCount,
+    missingPriceCount,
+    inactiveCount,
+    catalogTruncated,
+    nestedListingsTruncatedCount,
+    registry,
+  });
+  if (skipDisclosure.length > 0) {
+    footerSegments.push(trustedText(skipDisclosure));
+  }
+
+  const clamped = clampSegmentedBodyBlocks(headerSegments, bulletBlocks, footerSegments);
+  const finalBodySegments: GroundedTextSegment[] = [...clamped.segments];
+  if (clamped.omittedBulletCount > 0) {
+    registry.addInteger(clamped.omittedBulletCount);
+    finalBodySegments.push(
+      trustedText(
+        `\n(${clamped.omittedBulletCount} baris diringkas karena batas panjang ringkasan; rincian lengkap tersedia pada data terstruktur.)`,
       ),
     );
   }
@@ -975,11 +1355,19 @@ export async function executeFixedWorkflow(
     buildSegmentedGroundedResponseSummary({
       templateId: "recommendation_ready",
       titleSegments: [trustedText("Rekomendasi Harga Siap Ditinjau")],
-      bodySegments,
+      bodySegments: finalBodySegments,
       facts: {
         action,
         proposalCreated: false,
         proposalPortAvailable: ctx.proposalCreationPort !== null,
+        proposalEligibleCount: proposalEligibleItems.length,
+        noopExcludedCount: noopReadyCount,
+        incompleteCount,
+        missingFeeCount,
+        missingPriceCount,
+        inactiveCount,
+        catalogTruncated,
+        nestedListingsTruncatedCount,
         summary: {
           requestedCount: batchResult.summary.requestedCount,
           readyCount: batchResult.summary.readyCount,

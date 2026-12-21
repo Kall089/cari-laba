@@ -681,6 +681,18 @@ export interface AgentRunScheduler {
   schedule(task: () => Promise<void>): void;
 }
 
+export interface AgentCatalogProductPage {
+  readonly items: readonly ProductCatalogItemDto[];
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+}
+
+export interface AgentActiveProductSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly sku: string | null;
+}
+
 export interface AgentCatalogReadPort {
   listCatalogProducts(
     actor: ActorContext,
@@ -690,6 +702,33 @@ export interface AgentCatalogReadPort {
       readonly limit?: number;
     },
   ): Promise<readonly ProductCatalogItemDto[]>;
+
+  /**
+   * Cursor-paginated active product listing (`CP08-F01`, `CP08-F02`).
+   * Reuses CORE-03 `CatalogService.listProducts` pagination contract.
+   */
+  listCatalogProductsPage?(
+    actor: ActorContext,
+    filter: {
+      readonly search?: string;
+      readonly connectionId?: string;
+      readonly cursor?: string;
+      readonly limit?: number;
+    },
+  ): Promise<AgentCatalogProductPage>;
+
+  /** Direct authoritative lookup for an ACTIVE product by ID regardless of catalog page (`CP08-F01`). */
+  findActiveProductById?(
+    workspaceId: string,
+    productId: string,
+  ): Promise<AgentActiveProductSummary | null>;
+
+  /** Loads all ACTIVE listing IDs for given product IDs, preventing DG-3.4 10-nested-listing truncation (`CP08-F01`). */
+  listActiveListingIdsByProductIds?(
+    workspaceId: string,
+    productIds: readonly string[],
+    connectionId?: string,
+  ): Promise<readonly string[]>;
 
   listConnections(actor: ActorContext): Promise<readonly ConnectionDto[]>;
 
