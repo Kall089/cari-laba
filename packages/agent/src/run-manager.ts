@@ -1,5 +1,6 @@
 import {
   AGENT_EVENT_SCHEMA_VERSION,
+  AGENT_MODE_PROMPT_VERSION,
   AGENT_RUN_EXECUTION_BUDGET_MS,
   AGENT_RUN_MAX_CONCURRENT_ACTIVE,
   AGENT_RUN_RATE_LIMIT_MAX_REQUESTS,
@@ -11,21 +12,32 @@ import {
   assertWorkspaceActiveForMutation,
   createAgentRunRequestSchema,
   DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
+  DEFAULT_GEMINI_BILLING_PROJECT,
   FIXED_WORKFLOW_PROMPT_VERSION,
   fromZodError,
+  GEMINI_DAILY_PAID_RUN_CAP,
+  GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+  GEMINI_MONTHLY_HARD_STOP_MICROUSD,
   isGeminiConsentActive,
   MAX_AGENT_EVENTS_PAGE_LIMIT,
+  PINNED_GEMINI_MODEL_ID,
   toAppError,
   type ActorContext,
+  type AgentActivityReadPort,
+  type AgentBudgetLedgerPort,
   type AgentCatalogReadPort,
+  type AgentCostConfigReadPort,
   type AgentGeminiGatewayPort,
+  type AgentProposalReadPort,
   type AgentRateLimiterPort,
   type AgentRecommendationPort,
   type AgentRunPersistencePort,
   type AgentRunScheduler,
+  type AgentSalesReadPort,
   type AuditLogRepository,
   type CreateAgentRunRequest,
   type CreateAgentRunResponseDto,
+  type GeminiConsentPersistencePort,
   type ListAgentRunEventsQuery,
   type ListAgentRunEventsResponseDto,
   type MvpToolName,
@@ -33,7 +45,9 @@ import {
   type UnitOfWork,
 } from "@carilaba/domain";
 
+import { requiresOutboundGeminiCall } from "./gemini/context-builder";
 import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
+import { executeAgentWorkflow } from "./workflows/agent-orchestrator";
 import { executeFixedWorkflow } from "./workflows/margin-review";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -62,16 +76,28 @@ export interface AgentRunManagerDependencies {
   readonly catalogPort: AgentCatalogReadPort;
   readonly recommendationPort: AgentRecommendationPort;
   /**
-   * Optional CORE-09 Proposal creation port (`DG-CORE-07-C`).
-   * MUST be `null` in CORE-07 before CORE-09 implements `ProposalService`.
+   * Optional CORE-09 Proposal creation port (`DG-CORE-07-C` / `DG-CORE-08-C`).
+   * Bound to `null` before CORE-09 implements `ProposalService`.
    */
   readonly proposalCreationPort: ProposalCreationPort | null;
   /**
-   * Placeholder CORE-08 Gemini gateway (`DG-CORE-07-D`).
-   * MUST be `null` in CORE-07; zero Gemini calls are made in CORE-07.
+   * CORE-08 Gemini gateway (`ADR-009` `DG-CORE-08-D`).
+   * Bound to `null` when `GEMINI_API_KEY` is unconfigured (fails closed `503 MODEL_UNAVAILABLE`).
    */
   readonly geminiGateway: AgentGeminiGatewayPort | null;
   readonly scheduler: AgentRunScheduler;
+  /** Optional CORE-08 live DB membership consent port (`CF07`); falls back to `ActorContext` when omitted. */
+  readonly consentPort?: GeminiConsentPersistencePort | null;
+  /** Required for `AGENT` mode outbound Gemini calls (`ADR-009` `DG-CORE-08-A`, fail-closed when null). */
+  readonly budgetLedgerPort?: AgentBudgetLedgerPort | null;
+  readonly salesPort?: AgentSalesReadPort | null;
+  readonly costConfigPort?: AgentCostConfigReadPort | null;
+  readonly proposalReadPort?: AgentProposalReadPort | null;
+  readonly activityPort?: AgentActivityReadPort | null;
+  readonly billingProject?: string;
+  readonly dailyPaidRunCap?: number;
+  readonly monthlyBudgetLimitMicroUsd?: bigint;
+  readonly monthlyEarlyWarningMicroUsd?: bigint;
   readonly now?: () => Date;
   readonly executionBudgetMs?: number;
   readonly staleActiveThresholdMs?: number;
@@ -104,6 +130,16 @@ export class AgentRunManager {
   private readonly proposalCreationPort: ProposalCreationPort | null;
   private readonly geminiGateway: AgentGeminiGatewayPort | null;
   private readonly scheduler: AgentRunScheduler;
+  private readonly consentPort: GeminiConsentPersistencePort | null;
+  private readonly budgetLedgerPort: AgentBudgetLedgerPort | null;
+  private readonly salesPort: AgentSalesReadPort | null;
+  private readonly costConfigPort: AgentCostConfigReadPort | null;
+  private readonly proposalReadPort: AgentProposalReadPort | null;
+  private readonly activityPort: AgentActivityReadPort | null;
+  private readonly billingProject: string;
+  private readonly dailyPaidRunCap: number;
+  private readonly monthlyBudgetLimitMicroUsd: bigint;
+  private readonly monthlyEarlyWarningMicroUsd: bigint;
   private readonly now: () => Date;
   private readonly executionBudgetMs: number;
   private readonly staleActiveThresholdMs: number;
@@ -118,6 +154,18 @@ export class AgentRunManager {
     this.proposalCreationPort = deps.proposalCreationPort;
     this.geminiGateway = deps.geminiGateway;
     this.scheduler = deps.scheduler;
+    this.consentPort = deps.consentPort ?? null;
+    this.budgetLedgerPort = deps.budgetLedgerPort ?? null;
+    this.salesPort = deps.salesPort ?? null;
+    this.costConfigPort = deps.costConfigPort ?? null;
+    this.proposalReadPort = deps.proposalReadPort ?? null;
+    this.activityPort = deps.activityPort ?? null;
+    this.billingProject = deps.billingProject ?? DEFAULT_GEMINI_BILLING_PROJECT;
+    this.dailyPaidRunCap = deps.dailyPaidRunCap ?? GEMINI_DAILY_PAID_RUN_CAP;
+    this.monthlyBudgetLimitMicroUsd =
+      deps.monthlyBudgetLimitMicroUsd ?? GEMINI_MONTHLY_HARD_STOP_MICROUSD;
+    this.monthlyEarlyWarningMicroUsd =
+      deps.monthlyEarlyWarningMicroUsd ?? GEMINI_MONTHLY_EARLY_WARNING_MICROUSD;
     this.now = deps.now ?? (() => new Date());
     this.executionBudgetMs = deps.executionBudgetMs ?? AGENT_RUN_EXECUTION_BUDGET_MS;
     this.staleActiveThresholdMs =
@@ -178,29 +226,69 @@ export class AgentRunManager {
     }
     const request = parsedBody.data;
 
-    // Mode Resolution Gate D (`ADR-008`): reject AGENT fail-closed BEFORE creating any run.
+    const now = this.now();
+    let agentRequiresLlm = false;
+
+    // Mode Resolution Gate (`ADR-008` Gate D & `ADR-009` CORE-08): fail closed BEFORE creating any run.
     if (request.mode === "AGENT") {
-      if (!isGeminiConsentActive(actor)) {
+      if (this.consentPort) {
+        const liveConsent = await this.consentPort.getLiveMembershipConsent(
+          actor.workspaceId,
+          actor.userId,
+        );
+        if (!liveConsent || !liveConsent.granted) {
+          throw new AppError({
+            code: "CONSENT_REQUIRED",
+            message:
+              "Persetujuan penggunaan AI (Gemini) belum diberikan atau telah dicabut. Aktifkan persetujuan terlebih dahulu atau gunakan mode Terpandu (FIXED).",
+          });
+        }
+      } else if (!isGeminiConsentActive(actor)) {
         throw new AppError({
           code: "CONSENT_REQUIRED",
           message:
             "Persetujuan penggunaan AI (Gemini) belum diberikan atau telah dicabut. Aktifkan persetujuan terlebih dahulu atau gunakan mode Terpandu (FIXED).",
         });
       }
+
       if (this.geminiGateway === null) {
         throw new AppError({
           code: "MODEL_UNAVAILABLE",
           message:
-            "Mode AI (Gemini) belum tersedia pada fase ini. Gunakan mode Terpandu (FIXED) untuk menjalankan analisis deterministik.",
+            "Mode AI (Gemini) belum dikonfigurasi pada environment ini. Gunakan mode Terpandu (FIXED) untuk menjalankan analisis deterministik.",
         });
       }
-      throw new AppError({
-        code: "MODEL_UNAVAILABLE",
-        message: "Mode AI (Gemini) belum diaktifkan pada fase CORE-07.",
-      });
-    }
 
-    const now = this.now();
+      if (this.budgetLedgerPort === null) {
+        throw new AppError({
+          code: "MODEL_UNAVAILABLE",
+          message:
+            "Layanan pencatatan anggaran AI belum tersedia (fail-closed). Gunakan mode Terpandu (FIXED).",
+        });
+      }
+
+      if (
+        this.geminiGateway.modelId !== PINNED_GEMINI_MODEL_ID ||
+        this.geminiGateway.pricing.modelId !== PINNED_GEMINI_MODEL_ID ||
+        this.geminiGateway.pricing.status !== "APPROVED"
+      ) {
+        throw new AppError({
+          code: "MODEL_UNAVAILABLE",
+          message:
+            "Konfigurasi model atau tarif Gemini tidak sesuai kebijakan pin. Gunakan mode Terpandu (FIXED).",
+        });
+      }
+
+      if (this.geminiGateway.isCircuitOpen?.()) {
+        throw new AppError({
+          code: "MODEL_UNAVAILABLE",
+          message:
+            "Layanan AI (Gemini) sedang dalam masa pemulihan gangguan (circuit breaker terbuka). Gunakan mode Terpandu (FIXED).",
+        });
+      }
+
+      agentRequiresLlm = requiresOutboundGeminiCall(request).requiresLlm;
+    }
 
     // Atomic PostgreSQL fixed-window rate limiter (15 req/min/user, fail-closed).
     const rateLimitResult = await this.rateLimiter.consumeFixedWindow({
@@ -217,9 +305,31 @@ export class AgentRunManager {
       });
     }
 
+    // Consume daily paid-run slot (40/UTC day) ONLY for AGENT requests requiring outbound Gemini (`GEMINI_BUDGET.md §1.2`).
+    if (request.mode === "AGENT" && agentRequiresLlm && this.budgetLedgerPort !== null) {
+      const dailySlot = await this.budgetLedgerPort.consumeDailyPaidRunSlot({
+        billingProject: this.billingProject,
+        dailyCap: this.dailyPaidRunCap,
+        now,
+      });
+      if (!dailySlot.allowed) {
+        throw new AppError({
+          code: "BUDGET_LIMIT",
+          message:
+            "Kuota harian penggunaan AI telah tercapai. Kamu tetap bisa menggunakan analisis terpandu (Tanpa AI).",
+          retryAfter: dailySlot.retryAfterSeconds,
+        });
+      }
+    }
+
     const sanitizedContext: Record<string, unknown> = {
       resetEpoch: actor.resetEpoch.toString(10),
-      workflowType: request.workflow?.type ?? "local_router",
+      workflowType:
+        request.mode === "AGENT"
+          ? agentRequiresLlm
+            ? "agent_gemini"
+            : "agent_local_fastpath"
+          : (request.workflow?.type ?? "local_router"),
       correlationId: options.correlationId,
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     };
@@ -231,16 +341,24 @@ export class AgentRunManager {
         {
           workspaceId: actor.workspaceId,
           userId: actor.userId,
-          mode: "FIXED",
+          mode: request.mode,
+          modelId:
+            request.mode === "AGENT" && agentRequiresLlm && this.geminiGateway
+              ? this.geminiGateway.modelId
+              : null,
           userMessage: sanitizeUserMessageForStorage(request.message),
-          promptVersion: FIXED_WORKFLOW_PROMPT_VERSION,
+          promptVersion:
+            request.mode === "AGENT" ? AGENT_MODE_PROMPT_VERSION : FIXED_WORKFLOW_PROMPT_VERSION,
           sanitizedContext,
           initialProgressEvent: {
             type: "progress",
             schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
             stage: "plan",
             status: "running",
-            message: "Permintaan diterima dan masuk antrean alur terpandu.",
+            message:
+              request.mode === "AGENT"
+                ? "Permintaan diterima dan masuk antrean Agent AI."
+                : "Permintaan diterima dan masuk antrean alur terpandu.",
           },
           replyToRunId: request.workflow?.replyToRunId,
           expectedResetEpoch: actor.resetEpoch,
@@ -263,8 +381,9 @@ export class AgentRunManager {
           executionId: null,
           version: null,
           payloadRedacted: {
-            mode: "FIXED",
-            workflowType: request.workflow?.type ?? "local_router",
+            mode: request.mode,
+            modelId: run.run.modelId,
+            workflowType: sanitizedContext.workflowType,
             action: request.workflow?.action ?? null,
             supersededRunId: run.supersededRunId,
             reapedStaleRunCount: run.reapedRunIds.length,
@@ -326,7 +445,7 @@ export class AgentRunManager {
             executionId: null,
             version: null,
             payloadRedacted: {
-              mode: "FIXED",
+              mode: request.mode,
               errorCode: "INTERNAL_ERROR",
               toolCallCount: 0,
               failurePhase: "SCHEDULER_DISPATCH",
@@ -410,32 +529,78 @@ export class AgentRunManager {
       await Promise.race([this.verifyLiveWorkspaceForExecution(actor), timeoutPromise]);
       checkDeadline();
 
-      const outcome = await Promise.race([
-        executeFixedWorkflow({
-          actor,
-          runId,
-          request,
-          correlationId,
-          catalogPort: this.catalogPort,
-          recommendationPort: this.recommendationPort,
-          proposalCreationPort: this.proposalCreationPort,
-          emitEvent: async (payload) => {
-            checkDeadline();
-            await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
-          },
-          recordToolCall: (toolName, status) => {
-            toolCallRecords.push({
-              toolName,
-              status,
-              at: this.now().toISOString(),
+      const runWorkflowPromise =
+        request.mode === "AGENT"
+          ? (() => {
+              if (!this.geminiGateway || !this.budgetLedgerPort) {
+                return Promise.reject(
+                  new AppError({
+                    code: "MODEL_UNAVAILABLE",
+                    message:
+                      "Layanan AI atau ledger anggaran tidak tersedia saat eksekusi dimulai. Gunakan mode Terpandu (FIXED).",
+                  }),
+                );
+              }
+              return executeAgentWorkflow({
+                actor,
+                runId,
+                request,
+                correlationId,
+                gateway: this.geminiGateway,
+                budgetLedger: this.budgetLedgerPort,
+                consentPort: this.consentPort,
+                catalogPort: this.catalogPort,
+                salesPort: this.salesPort,
+                costConfigPort: this.costConfigPort,
+                recommendationPort: this.recommendationPort,
+                proposalReadPort: this.proposalReadPort,
+                proposalCreationPort: this.proposalCreationPort,
+                activityPort: this.activityPort,
+                billingProject: this.billingProject,
+                monthlyLimitMicroUsd: this.monthlyBudgetLimitMicroUsd,
+                earlyWarningMicroUsd: this.monthlyEarlyWarningMicroUsd,
+                emitEvent: async (payload) => {
+                  checkDeadline();
+                  await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
+                },
+                recordToolCall: (toolName, status) => {
+                  toolCallRecords.push({
+                    toolName,
+                    status,
+                    at: this.now().toISOString(),
+                  });
+                },
+                checkDeadline,
+                signal: abortController.signal,
+                verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
+                now: this.now,
+              });
+            })()
+          : executeFixedWorkflow({
+              actor,
+              runId,
+              request,
+              correlationId,
+              catalogPort: this.catalogPort,
+              recommendationPort: this.recommendationPort,
+              proposalCreationPort: this.proposalCreationPort,
+              emitEvent: async (payload) => {
+                checkDeadline();
+                await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
+              },
+              recordToolCall: (toolName, status) => {
+                toolCallRecords.push({
+                  toolName,
+                  status,
+                  at: this.now().toISOString(),
+                });
+              },
+              checkDeadline,
+              signal: abortController.signal,
+              verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
             });
-          },
-          checkDeadline,
-          signal: abortController.signal,
-          verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
-        }),
-        timeoutPromise,
-      ]);
+
+      const outcome = await Promise.race([runWorkflowPromise, timeoutPromise]);
 
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
@@ -487,7 +652,7 @@ export class AgentRunManager {
             executionId: null,
             version: null,
             payloadRedacted: {
-              mode: "FIXED",
+              mode: request.mode,
               finalStatus: outcome.finalStatus,
               toolCallCount: toolCallRecords.length,
             },
@@ -529,7 +694,7 @@ export class AgentRunManager {
               executionId: null,
               version: null,
               payloadRedacted: {
-                mode: "FIXED",
+                mode: request.mode,
                 finalStatus: "COMPLETED",
                 completionReason: "PERSISTED_RECOMMENDATIONS_AFTER_TIMEOUT",
                 toolCallCount: toolCallRecords.length,
@@ -578,7 +743,7 @@ export class AgentRunManager {
             executionId: null,
             version: null,
             payloadRedacted: {
-              mode: "FIXED",
+              mode: request.mode,
               errorCode: appError.code,
               toolCallCount: toolCallRecords.length,
             },

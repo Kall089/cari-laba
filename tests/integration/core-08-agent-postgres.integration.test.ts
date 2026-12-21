@@ -1,0 +1,868 @@
+import {
+  createPrismaClient,
+  PrismaAgentBudgetLedgerRepository,
+  PrismaAgentToolReadRepository,
+  PrismaAuditLogRepository,
+  PrismaCatalogRepository,
+  PrismaPriceRecommendationRepository,
+  PrismaProductCostRepository,
+  PrismaUnitOfWork,
+} from "@carilaba/db";
+import {
+  AppError,
+  createAgentRunResponseDtoSchema,
+  DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING,
+  DEFAULT_GEMINI_BILLING_PROJECT,
+  formatUtcBillingMonthStart,
+  GEMINI_CONSENT_POLICY_VERSION,
+  GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+  listAgentRunEventsResponseDtoSchema,
+  PINNED_GEMINI_MODEL_ID,
+  updateGeminiConsentResponseDtoSchema,
+  type ActorContext,
+  type AgentGeminiGatewayPort,
+  type GeminiModelGenerateRequest,
+  type GeminiModelTurnResponse,
+} from "@carilaba/domain";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createAgentRunEventsGetHandler } from "@/app/api/agent/runs/[id]/events/handler";
+import { createAgentRunsPostHandler } from "@/app/api/agent/runs/handler";
+import { createConsentPostHandler } from "@/app/api/consent/handler";
+import { createAgentDependencies } from "@/lib/agent/agent-dependencies";
+import { DeferredAgentRunScheduler } from "@/lib/agent/scheduler";
+import type { AuthRequestDependencies } from "@/lib/auth/actor-resolver";
+import type { AuthService, ResolvedSessionResult } from "@/lib/auth/auth-service";
+import { SESSION_COOKIE_NAME } from "@/lib/auth/session-cookie";
+import { CatalogService } from "@/lib/catalog/catalog-service";
+import type { FullCatalogRouteDependencies } from "@/lib/catalog/dependencies";
+import { ProductCostService } from "@/lib/catalog/product-cost-service";
+import { createConsentDependencies } from "@/lib/consent/gemini-consent-service";
+import { PriceRecommendationService } from "@/lib/recommendations/price-recommendation-service";
+import { hashToken } from "@/lib/security/tokens";
+
+import { seedDemoAuthWorkspaces } from "../../packages/db/src/seeds/demo-auth";
+import { seedDemoCatalogFixtures } from "../../packages/db/src/seeds/demo-catalog";
+
+const RUN_PG_TESTS = process.env.RUN_PG_INTEGRATION_TESTS === "true";
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? "";
+const ORIGIN = "http://localhost:3000";
+const SESSION_TOKEN_A = "a".repeat(64);
+const SESSION_TOKEN_B = "b".repeat(64);
+const SESSION_TOKEN_STAFF = "s".repeat(64);
+const CSRF_TOKEN = "c".repeat(64);
+const CSRF_HASH = hashToken(CSRF_TOKEN);
+
+function assertSafeTestDatabaseUrl(url: string): void {
+  if (!url.includes("carilaba_test")) {
+    throw new Error(
+      "Refusing to run destructive live PostgreSQL integration tests unless TEST_DATABASE_URL targets carilaba_test.",
+    );
+  }
+}
+
+/**
+ * Full 26-table FK-safe cleanup matching `ON DELETE RESTRICT` across all Prisma models
+ * (`tests/integration/core-07-agent-postgres.integration.test.ts`).
+ */
+async function cleanTestDatabase(prisma: ReturnType<typeof createPrismaClient>): Promise<void> {
+  await prisma.geminiBudgetLedger.deleteMany();
+  await prisma.geminiBudgetPeriod.deleteMany();
+  await prisma.idempotencyRecord.deleteMany();
+  await prisma.rateLimit.deleteMany();
+  await prisma.auditLog.deleteMany();
+  await prisma.outboxEvent.deleteMany();
+  await prisma.listingReservation.deleteMany();
+  await prisma.executionAttempt.deleteMany();
+  await prisma.execution.deleteMany();
+  await prisma.approvalItem.deleteMany();
+  await prisma.approval.deleteMany();
+  await prisma.proposalItem.deleteMany();
+  await prisma.proposal.deleteMany();
+  await prisma.priceRecommendation.deleteMany();
+  await prisma.agentEvent.deleteMany();
+  await prisma.agentRun.deleteMany();
+  await prisma.listingSalesStat.deleteMany();
+  await prisma.marketplaceListing.deleteMany();
+  await prisma.productCost.deleteMany();
+  await prisma.product.deleteMany();
+  await prisma.marketplaceConnection.deleteMany();
+  await prisma.loginRateLimit.deleteMany();
+  await prisma.session.deleteMany();
+  await prisma.workspaceMember.deleteMany();
+  await prisma.workspace.deleteMany();
+  await prisma.user.deleteMany();
+}
+
+function makeAuthDeps(actorsByToken: ReadonlyMap<string, ActorContext>): AuthRequestDependencies {
+  const now = new Date("2026-12-21T08:00:00.000Z");
+
+  const authService = {
+    resolveSession: vi.fn(async (rawToken: string | null) => {
+      const actor = rawToken ? actorsByToken.get(rawToken) : undefined;
+      if (!actor) {
+        throw new AppError({ code: "UNAUTHENTICATED", message: "Sesi tidak valid." });
+      }
+      const resolved: ResolvedSessionResult = {
+        actor,
+        csrfToken: CSRF_TOKEN,
+        session: {
+          id: actor.sessionId,
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          tokenHash: hashToken(rawToken!),
+          csrfTokenHash: CSRF_HASH,
+          idleExpiresAt: new Date(now.getTime() + 7 * 86_400_000),
+          expiresAt: new Date(now.getTime() + 30 * 86_400_000),
+          revokedAt: null,
+          lastSeenAt: now,
+          createdAt: now,
+        },
+      };
+      return resolved;
+    }),
+    touchSessionIfDue: vi.fn().mockResolvedValue(undefined),
+  } as unknown as AuthService;
+
+  return {
+    authService,
+    config: {
+      sessionSecret: "test-session-secret-32-chars-minimum!!",
+      allowedOrigins: [ORIGIN],
+      secureCookie: false,
+      trustedProxyHops: 0,
+    },
+  };
+}
+
+const describePg = RUN_PG_TESTS && TEST_DATABASE_URL ? describe : describe.skip;
+
+describePg(
+  "CORE-08 Live PostgreSQL 16 Consent, Budget Ledger, Tool Reads & AGENT Mode Integration (carilaba_test)",
+  () => {
+    let prisma: ReturnType<typeof createPrismaClient>;
+    let originalDatabaseUrl: string | undefined;
+
+    beforeAll(async () => {
+      assertSafeTestDatabaseUrl(TEST_DATABASE_URL);
+      originalDatabaseUrl = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = TEST_DATABASE_URL;
+      prisma = createPrismaClient(TEST_DATABASE_URL);
+      await prisma.$connect();
+    });
+
+    beforeEach(async () => {
+      await cleanTestDatabase(prisma);
+    });
+
+    afterAll(async () => {
+      if (prisma) {
+        await cleanTestDatabase(prisma);
+        await prisma.$disconnect();
+      }
+      if (originalDatabaseUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = originalDatabaseUrl;
+      }
+    });
+
+    async function seedActorsAndCatalog(options?: {
+      readonly geminiGateway?: AgentGeminiGatewayPort | null;
+      readonly now?: () => Date;
+    }) {
+      await seedDemoAuthWorkspaces();
+      const catalog = await seedDemoCatalogFixtures(prisma);
+
+      const memberA = await prisma.workspaceMember.findFirstOrThrow({
+        where: { workspaceId: catalog.workspaceAId },
+        include: { user: true, workspace: true },
+      });
+      const memberB = await prisma.workspaceMember.findFirstOrThrow({
+        where: { workspaceId: catalog.workspaceBId },
+        include: { user: true, workspace: true },
+      });
+
+      const actorA: ActorContext = {
+        userId: memberA.userId,
+        userEmail: memberA.user.email,
+        workspaceId: memberA.workspaceId,
+        workspaceName: memberA.workspace.name,
+        isDemoWorkspace: memberA.workspace.isDemo,
+        resetEpoch: memberA.workspace.resetEpoch,
+        resetState: memberA.workspace.resetState,
+        sessionId: "70000000-0000-4000-8000-000000000001",
+        role: "OWNER",
+        geminiConsentAt: null,
+        geminiConsentRevokedAt: null,
+        geminiConsentPolicyVersion: null,
+      };
+
+      const actorB: ActorContext = {
+        userId: memberB.userId,
+        userEmail: memberB.user.email,
+        workspaceId: memberB.workspaceId,
+        workspaceName: memberB.workspace.name,
+        isDemoWorkspace: memberB.workspace.isDemo,
+        resetEpoch: memberB.workspace.resetEpoch,
+        resetState: memberB.workspace.resetState,
+        sessionId: "70000000-0000-4000-8000-000000000002",
+        role: "OWNER",
+        geminiConsentAt: null,
+        geminiConsentRevokedAt: null,
+        geminiConsentPolicyVersion: null,
+      };
+
+      // Non-Owner actor to verify assertOwnerRole() RBAC rejection before DB mutation
+      const actorStaff: ActorContext = {
+        userId: "70000000-0000-4000-8000-000000000099",
+        userEmail: "staff-a@demo.carilaba.local",
+        workspaceId: memberA.workspaceId,
+        workspaceName: memberA.workspace.name,
+        isDemoWorkspace: memberA.workspace.isDemo,
+        resetEpoch: memberA.workspace.resetEpoch,
+        resetState: memberA.workspace.resetState,
+        sessionId: "70000000-0000-4000-8000-000000000003",
+        role: "STAFF",
+        geminiConsentAt: null,
+        geminiConsentRevokedAt: null,
+        geminiConsentPolicyVersion: null,
+      };
+
+      const auth = makeAuthDeps(
+        new Map([
+          [SESSION_TOKEN_A, actorA],
+          [SESSION_TOKEN_B, actorB],
+          [SESSION_TOKEN_STAFF, actorStaff],
+        ]),
+      );
+
+      const catalogRepo = new PrismaCatalogRepository(prisma);
+      const auditLogRepo = new PrismaAuditLogRepository(prisma);
+      const unitOfWork = new PrismaUnitOfWork(prisma);
+      const productCostRepo = new PrismaProductCostRepository(prisma);
+      const recommendationRepo = new PrismaPriceRecommendationRepository(prisma);
+
+      const catalogDeps: FullCatalogRouteDependencies = {
+        auth,
+        catalogService: new CatalogService({
+          catalogRepo,
+          simulatorFaultPersistence: catalogRepo,
+          auditLogRepo,
+          unitOfWork,
+          catalogSyncPort: null,
+          simulatorFaultControlPort: null,
+        }),
+        productCostService: new ProductCostService({
+          productCostRepo,
+          auditLogRepo,
+          unitOfWork,
+        }),
+        recommendationService: new PriceRecommendationService({
+          recommendationRepo,
+          auditLogRepo,
+          unitOfWork,
+          providerConstraintPort: null,
+        }),
+      };
+
+      const nowFn = options?.now ?? (() => new Date("2026-12-21T08:00:00.000Z"));
+      const consentDeps = createConsentDependencies({ prisma, auth, now: nowFn });
+      const scheduler = new DeferredAgentRunScheduler();
+      const agentDeps = createAgentDependencies({
+        prisma,
+        auth,
+        catalogDeps,
+        scheduler,
+        proposalCreationPort: null,
+        geminiGateway: options?.geminiGateway ?? null,
+        now: nowFn,
+      });
+
+      return {
+        catalog,
+        actorA,
+        actorB,
+        actorStaff,
+        scheduler,
+        consentPostHandler: createConsentPostHandler(() => consentDeps),
+        agentRunsPostHandler: createAgentRunsPostHandler(() => agentDeps),
+        agentRunEventsGetHandler: createAgentRunEventsGetHandler(() => agentDeps),
+      };
+    }
+
+    it("1) handles live HTTP POST /api/consent grant & revoke atomically with audit_logs and enforces CSRF/Origin/Owner RBAC", async () => {
+      let currentTime = new Date("2026-12-21T08:00:00.000Z");
+      const { actorA, consentPostHandler } = await seedActorsAndCatalog({
+        now: () => currentTime,
+      });
+
+      // Missing CSRF token -> 403
+      const noCsrfRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(noCsrfRes.status).toBe(403);
+
+      // Invalid Origin -> 403
+      const badOriginRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://evil.example.com",
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(badOriginRes.status).toBe(403);
+
+      // Non-Owner STAFF -> 403
+      const staffRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_STAFF}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(staffRes.status).toBe(403);
+
+      // Owner grants consent -> 200 + workspace_members + GEMINI_CONSENT_GRANTED audit
+      const grantRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(grantRes.status).toBe(200);
+      const parsedGrant = updateGeminiConsentResponseDtoSchema.parse(await grantRes.json());
+      expect(parsedGrant.geminiConsent.granted).toBe(true);
+      expect(parsedGrant.geminiConsent.policyVersion).toBe(GEMINI_CONSENT_POLICY_VERSION);
+
+      const memberAfterGrant = await prisma.workspaceMember.findUniqueOrThrow({
+        where: { workspaceId_userId: { workspaceId: actorA.workspaceId, userId: actorA.userId } },
+      });
+      expect(memberAfterGrant.geminiConsentAt).not.toBeNull();
+      expect(memberAfterGrant.geminiConsentRevokedAt).toBeNull();
+
+      // Advance clock and revoke consent -> 200 + GEMINI_CONSENT_REVOKED audit
+      currentTime = new Date("2026-12-21T08:05:00.000Z");
+      const revokeRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: false }),
+        }),
+      );
+      expect(revokeRes.status).toBe(200);
+      const parsedRevoke = updateGeminiConsentResponseDtoSchema.parse(await revokeRes.json());
+      expect(parsedRevoke.geminiConsent.granted).toBe(false);
+      expect(parsedRevoke.geminiConsent.revokedAt).not.toBeNull();
+
+      const audits = await prisma.auditLog.findMany({
+        where: { workspaceId: actorA.workspaceId },
+        orderBy: { createdAt: "asc" },
+      });
+      expect(audits.map((a) => a.event)).toEqual([
+        "GEMINI_CONSENT_GRANTED",
+        "GEMINI_CONSENT_REVOKED",
+      ]);
+    });
+
+    it("2) enforces serialized FOR UPDATE concurrent budget cap, HOLD retention, SETTLE accounting, and 40->41 UTC daily cap", async () => {
+      const { actorA } = await seedActorsAndCatalog();
+      const ledger = new PrismaAgentBudgetLedgerRepository(prisma);
+      const now = new Date("2026-12-21T08:00:00.000Z");
+      const billingMonth = formatUtcBillingMonthStart(now);
+
+      const run = await prisma.agentRun.create({
+        data: {
+          workspaceId: actorA.workspaceId,
+          userId: actorA.userId,
+          mode: "AGENT",
+          status: "RUNNING",
+          modelId: PINNED_GEMINI_MODEL_ID,
+          promptVersion: "agent-gemini-v1",
+        },
+      });
+
+      // Concurrent 2 reserves against a 3,000 micro-USD cap where each asks 2,000 -> exactly 1 wins, 1 BUDGET_LIMIT
+      const results = await Promise.allSettled([
+        ledger.reserveCallBudget({
+          billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+          billingMonth,
+          monthlyLimitMicroUsd: 3_000n,
+          earlyWarningMicroUsd: GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+          workspaceId: actorA.workspaceId,
+          agentRunId: run.id,
+          modelId: PINNED_GEMINI_MODEL_ID,
+          pricingVersion: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING.pricingVersion,
+          estimatedInputTokens: 1000,
+          maxOutputTokens: 800,
+          reserveMicroUsd: 2_000n,
+          idempotencyKey: "pg-test-res-1",
+          now,
+        }),
+        ledger.reserveCallBudget({
+          billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+          billingMonth,
+          monthlyLimitMicroUsd: 3_000n,
+          earlyWarningMicroUsd: GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+          workspaceId: actorA.workspaceId,
+          agentRunId: run.id,
+          modelId: PINNED_GEMINI_MODEL_ID,
+          pricingVersion: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING.pricingVersion,
+          estimatedInputTokens: 1000,
+          maxOutputTokens: 800,
+          reserveMicroUsd: 2_000n,
+          idempotencyKey: "pg-test-res-2",
+          now,
+        }),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]?.reason).toBeInstanceOf(AppError);
+      expect((rejected[0]?.reason as AppError).code).toBe("BUDGET_LIMIT");
+
+      const winnerKey = results[0]?.status === "fulfilled" ? "pg-test-res-1" : "pg-test-res-2";
+
+      // HOLD retains reservedMicroUsd === 2_000n (unknown usage is NOT zero)
+      await ledger.holdCallBudgetOnUnknownUsage({
+        billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+        billingMonth,
+        workspaceId: actorA.workspaceId,
+        agentRunId: run.id,
+        modelId: PINNED_GEMINI_MODEL_ID,
+        pricingVersion: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING.pricingVersion,
+        heldMicroUsd: 2_000n,
+        reason: "TIMEOUT",
+        reserveIdempotencyKey: winnerKey,
+        holdIdempotencyKey: "pg-test-hold-1",
+        now,
+      });
+
+      const periodAfterHold = await prisma.geminiBudgetPeriod.findFirstOrThrow({
+        where: { billingProject: DEFAULT_GEMINI_BILLING_PROJECT, billingMonth },
+      });
+      expect(periodAfterHold.reservedMicroUsd).toBe(2_000n);
+      expect(periodAfterHold.actualMicroUsd).toBe(0n);
+
+      // Reserve remaining 1,000 micro-USD and SETTLE 800 micro-USD -> reserved stays 2_000n, actual becomes 800n
+      await ledger.reserveCallBudget({
+        billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+        billingMonth,
+        monthlyLimitMicroUsd: 3_000n,
+        earlyWarningMicroUsd: GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+        workspaceId: actorA.workspaceId,
+        agentRunId: run.id,
+        modelId: PINNED_GEMINI_MODEL_ID,
+        pricingVersion: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING.pricingVersion,
+        estimatedInputTokens: 400,
+        maxOutputTokens: 400,
+        reserveMicroUsd: 1_000n,
+        idempotencyKey: "pg-test-res-3",
+        now,
+      });
+
+      const settled = await ledger.settleCallBudget({
+        billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+        billingMonth,
+        monthlyLimitMicroUsd: 3_000n,
+        earlyWarningMicroUsd: GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+        workspaceId: actorA.workspaceId,
+        agentRunId: run.id,
+        modelId: PINNED_GEMINI_MODEL_ID,
+        pricingVersion: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING.pricingVersion,
+        reservedMicroUsd: 1_000n,
+        actualMicroUsd: 800n,
+        actualInputTokens: 350,
+        actualOutputTokens: 250,
+        thoughtsTokens: 0,
+        providerRequestId: "resp-pg-1",
+        reserveIdempotencyKey: "pg-test-res-3",
+        settleIdempotencyKey: "pg-test-settle-3",
+        now,
+      });
+      expect(settled.actualMicroUsd).toBe(800n);
+      expect(settled.releasedMicroUsd).toBe(200n);
+      expect(settled.committedAfterSettleMicroUsd).toBe(2_800n);
+
+      const periodAfterSettle = await prisma.geminiBudgetPeriod.findFirstOrThrow({
+        where: { billingProject: DEFAULT_GEMINI_BILLING_PROJECT, billingMonth },
+      });
+      expect(periodAfterSettle.reservedMicroUsd).toBe(2_000n);
+      expect(periodAfterSettle.actualMicroUsd).toBe(800n);
+
+      // Daily cap on rate_limits: 40 allowed, 41st blocked
+      for (let i = 0; i < 40; i += 1) {
+        const slot = await ledger.consumeDailyPaidRunSlot({
+          billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+          dailyCap: 40,
+          now,
+        });
+        expect(slot.allowed).toBe(true);
+      }
+      const slot41 = await ledger.consumeDailyPaidRunSlot({
+        billingProject: DEFAULT_GEMINI_BILLING_PROJECT,
+        dailyCap: 40,
+        now,
+      });
+      expect(slot41.allowed).toBe(false);
+      expect(slot41.count).toBe(40);
+    });
+
+    it("3) enforces tenant isolation, null != 0 sales semantics, cost completeness, proposal view, and cursor pagination in PrismaAgentToolReadRepository", async () => {
+      const { catalog, actorA, actorB } = await seedActorsAndCatalog();
+      const repo = new PrismaAgentToolReadRepository(prisma);
+      const now = new Date("2026-12-21T08:00:00.000Z");
+
+      // Sales summary: remove sales stats for listingA2 so null !== "0" is proven
+      await prisma.listingSalesStat.deleteMany({
+        where: { workspaceId: catalog.workspaceAId, listingId: catalog.listingA2Id },
+      });
+      const salesA = await repo.getSalesSummary(catalog.workspaceAId, { period: "30d" });
+      const itemA2 = salesA.items.find((i) => i.listingId === catalog.listingA2Id);
+      expect(itemA2).toBeDefined();
+      expect(itemA2?.unitsSold).toBeNull();
+      expect(salesA.items.every((i) => i.listingId !== catalog.listingB1Id)).toBe(true);
+
+      // Cost config: COMPLETE for productA1, INCOMPLETE for productA2, cross-tenant null for productB1
+      const costA1 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA1Id);
+      expect(costA1?.costCompleteness).toBe("COMPLETE");
+      const costA2 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA2Id);
+      expect(costA2?.costCompleteness).toBe("INCOMPLETE");
+      const crossCost = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productB1Id);
+      expect(crossCost).toBeNull();
+
+      // Proposal view: create a Workspace B proposal -> Workspace A gets null, Workspace B sees it
+      const proposalB = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceBId,
+          proposalGroupId: "80000000-0000-4000-8000-000000000001",
+          createdBy: actorB.userId,
+          status: "PENDING",
+          version: 1,
+          source: "AGENT",
+          expiresAt: new Date(now.getTime() + 15 * 60_000),
+          resetEpoch: 0n,
+        },
+      });
+      expect(await repo.getProposalStatusView(catalog.workspaceAId, proposalB.id, now)).toBeNull();
+      const ownProposalB = await repo.getProposalStatusView(
+        catalog.workspaceBId,
+        proposalB.id,
+        now,
+      );
+      expect(ownProposalB?.proposalId).toBe(proposalB.id);
+      expect(ownProposalB?.status).toBe("PENDING");
+
+      // Sanitized activity: seed 3 Workspace A logs + 1 Workspace B log -> cursor pagination & cross-tenant cursor rejection
+      const logA1 = await prisma.auditLog.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          actorType: "USER",
+          actorId: actorA.userId,
+          event: "AGENT_RUN_STARTED",
+          entityType: "agent_run",
+          entityId: "11111111-1111-4111-8111-111111111111",
+          payloadRedacted: {},
+          resetEpoch: 0n,
+          createdAt: new Date("2026-12-21T07:00:00.000Z"),
+        },
+      });
+      const logA2 = await prisma.auditLog.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          actorType: "USER",
+          actorId: actorA.userId,
+          event: "AGENT_RUN_COMPLETED",
+          entityType: "agent_run",
+          entityId: "11111111-1111-4111-8111-111111111111",
+          payloadRedacted: {},
+          resetEpoch: 0n,
+          createdAt: new Date("2026-12-21T07:01:00.000Z"),
+        },
+      });
+      const logB = await prisma.auditLog.create({
+        data: {
+          workspaceId: catalog.workspaceBId,
+          actorType: "USER",
+          actorId: actorB.userId,
+          event: "GEMINI_CONSENT_GRANTED",
+          entityType: "workspace_member",
+          entityId: actorB.userId,
+          payloadRedacted: {},
+          resetEpoch: 0n,
+          createdAt: new Date("2026-12-21T07:02:00.000Z"),
+        },
+      });
+
+      const page1 = await repo.listSanitizedActivity(catalog.workspaceAId, { limit: 1 });
+      expect(page1.items).toHaveLength(1);
+      expect(page1.items[0]?.id).toBe(logA2.id);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBe(logA2.id);
+
+      const page2 = await repo.listSanitizedActivity(catalog.workspaceAId, {
+        limit: 5,
+        cursor: page1.nextCursor ?? undefined,
+      });
+      expect(page2.items.map((i) => i.id)).toContain(logA1.id);
+      expect(page2.items.every((i) => i.id !== logB.id)).toBe(true);
+
+      await expect(
+        repo.listSanitizedActivity(catalog.workspaceAId, { limit: 5, cursor: logB.id }),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    });
+
+    it("4) executes live POST /api/agent/runs (mode=AGENT) with PostgreSQL ledger & stops turn 2 immediately on mid-run consent revocation (CF07)", async () => {
+      let currentTime = new Date("2026-12-21T08:00:00.000Z");
+      let gatewayTurnCount = 0;
+
+      // Gateway mock whose turn 1 requests `get_products` and turn 2 returns grounded text.
+      // For the second run, we revoke consent via HTTP POST /api/consent inside turn 1 callback!
+      let onTurn1Complete: (() => Promise<void>) | null = null;
+
+      const geminiGateway: AgentGeminiGatewayPort = {
+        providerId: "gemini",
+        modelId: PINNED_GEMINI_MODEL_ID,
+        pricing: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING,
+        isCircuitOpen: () => false,
+        generateTurn: vi.fn(
+          async (_req: GeminiModelGenerateRequest): Promise<GeminiModelTurnResponse> => {
+            gatewayTurnCount += 1;
+            const hasToolResponse = _req.contents.some(
+              (c) => c.role === "user" && c.parts.some((p) => p.kind === "function_response"),
+            );
+            if (!hasToolResponse) {
+              if (onTurn1Complete) {
+                await onTurn1Complete();
+              }
+              return {
+                modelId: PINNED_GEMINI_MODEL_ID,
+                finishReason: "STOP",
+                parts: [
+                  {
+                    kind: "function_call",
+                    callId: "call-1",
+                    name: "get_products",
+                    args: { limit: 10 },
+                    thoughtSignature: "sig-turn-1",
+                  },
+                ],
+                usage: {
+                  inputTokens: 420,
+                  outputTokens: 60,
+                  thoughtsTokens: 10,
+                  totalBillableOutputTokens: 70,
+                  providerRequestId: `req-turn1-${gatewayTurnCount}`,
+                },
+              };
+            }
+            return {
+              modelId: PINNED_GEMINI_MODEL_ID,
+              finishReason: "STOP",
+              parts: [
+                {
+                  kind: "text",
+                  text: "Ringkasan katalog aktif berhasil diambil dari backend. Tidak ada perubahan harga yang dieksekusi.",
+                },
+              ],
+              usage: {
+                inputTokens: 610,
+                outputTokens: 55,
+                thoughtsTokens: 0,
+                totalBillableOutputTokens: 55,
+                providerRequestId: `req-turn2-${gatewayTurnCount}`,
+              },
+            };
+          },
+        ),
+      };
+
+      const {
+        actorA,
+        scheduler,
+        consentPostHandler,
+        agentRunsPostHandler,
+        agentRunEventsGetHandler,
+      } = await seedActorsAndCatalog({
+        geminiGateway,
+        now: () => currentTime,
+      });
+
+      // Step A: Grant consent via live HTTP POST /api/consent
+      const grantRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(grantRes.status).toBe(200);
+
+      // Step B: Full 2-turn AGENT run -> COMPLETED + RESERVE/SETTLE rows persisted in PostgreSQL
+      const run1Post = await agentRunsPostHandler(
+        new Request(`${ORIGIN}/api/agent/runs`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({
+            message: "Tolong tampilkan ringkasan produk aktif saya saat ini",
+            mode: "AGENT",
+          }),
+        }),
+      );
+      expect(run1Post.status).toBe(202);
+      const run1Payload = createAgentRunResponseDtoSchema.parse(await run1Post.json());
+      expect(run1Payload.status).toBe("QUEUED");
+
+      await scheduler.drain();
+
+      const persistedRun1 = await prisma.agentRun.findUniqueOrThrow({
+        where: { id: run1Payload.runId },
+      });
+      expect(persistedRun1.mode).toBe("AGENT");
+      expect(persistedRun1.modelId).toBe(PINNED_GEMINI_MODEL_ID);
+
+      const run1EventsRes = await agentRunEventsGetHandler(
+        new Request(`${ORIGIN}/api/agent/runs/${run1Payload.runId}/events`, {
+          method: "GET",
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+          },
+        }),
+        { params: Promise.resolve({ id: run1Payload.runId }) },
+      );
+      expect(run1EventsRes.status).toBe(200);
+      const run1Events = listAgentRunEventsResponseDtoSchema.parse(await run1EventsRes.json());
+      expect(run1Events.status).toBe("COMPLETED");
+      expect(
+        run1Events.events.some(
+          (e) =>
+            e.type === "progress" &&
+            e.payload.type === "progress" &&
+            e.payload.toolName === "get_products",
+        ),
+      ).toBe(true);
+      expect(run1Events.events.some((e) => e.type === "response_summary")).toBe(true);
+
+      const ledgerRowsRun1 = await prisma.geminiBudgetLedger.findMany({
+        where: { agentRunId: run1Payload.runId },
+        orderBy: { createdAt: "asc" },
+      });
+      expect(ledgerRowsRun1.filter((r) => r.entryType === "RESERVE")).toHaveLength(2);
+      expect(ledgerRowsRun1.filter((r) => r.entryType === "SETTLE")).toHaveLength(2);
+
+      // Step C (CF07): Mid-run consent revocation after Turn 1 -> Turn 2 MUST halt with CONSENT_REQUIRED
+      const callsBeforeRun2 = gatewayTurnCount;
+      onTurn1Complete = async () => {
+        currentTime = new Date("2026-12-21T08:00:05.000Z");
+        const revokeRes = await consentPostHandler(
+          new Request(`${ORIGIN}/api/consent`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              origin: ORIGIN,
+              cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+              "x-csrf-token": CSRF_TOKEN,
+            },
+            body: JSON.stringify({ gemini: false }),
+          }),
+        );
+        expect(revokeRes.status).toBe(200);
+      };
+
+      const run2Post = await agentRunsPostHandler(
+        new Request(`${ORIGIN}/api/agent/runs`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({
+            message: "Bandingkan produk aktif dan jelaskan ringkasannya",
+            mode: "AGENT",
+          }),
+        }),
+      );
+      expect(run2Post.status).toBe(202);
+      const run2Payload = createAgentRunResponseDtoSchema.parse(await run2Post.json());
+
+      await scheduler.drain();
+
+      // Gateway was called ONLY once for Run 2 (turn 2 blocked before outbound call!)
+      expect(gatewayTurnCount).toBe(callsBeforeRun2 + 1);
+
+      const run2EventsRes = await agentRunEventsGetHandler(
+        new Request(`${ORIGIN}/api/agent/runs/${run2Payload.runId}/events`, {
+          method: "GET",
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+          },
+        }),
+        { params: Promise.resolve({ id: run2Payload.runId }) },
+      );
+      expect(run2EventsRes.status).toBe(200);
+      const run2Events = listAgentRunEventsResponseDtoSchema.parse(await run2EventsRes.json());
+      expect(run2Events.status).toBe("FAILED");
+      const errorEvent = run2Events.events.find((e) => e.type === "error");
+      expect(errorEvent).toBeDefined();
+      expect(JSON.stringify(errorEvent?.payload)).toContain("CONSENT_REQUIRED");
+
+      // Cross-tenant isolation: Workspace B cannot read Workspace A's AGENT run events
+      const crossTenantEvents = await agentRunEventsGetHandler(
+        new Request(`${ORIGIN}/api/agent/runs/${run1Payload.runId}/events`, {
+          method: "GET",
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_B}`,
+          },
+        }),
+        { params: Promise.resolve({ id: run1Payload.runId }) },
+      );
+      expect(crossTenantEvents.status).toBe(404);
+      expect(actorA.workspaceId).not.toBe(
+        (await prisma.workspace.findFirstOrThrow({ where: { name: { contains: "Beta" } } })).id,
+      );
+    });
+  },
+);
