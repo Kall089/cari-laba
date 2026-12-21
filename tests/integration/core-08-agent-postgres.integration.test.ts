@@ -573,6 +573,8 @@ describePg(
           source: "AGENT",
           expiresAt: new Date(now.getTime() + 15 * 60_000),
           resetEpoch: 0n,
+          createdAt: now,
+          updatedAt: now,
         },
       });
       expect(await repo.getProposalStatusView(catalog.workspaceAId, proposalB.id, now)).toBeNull();
