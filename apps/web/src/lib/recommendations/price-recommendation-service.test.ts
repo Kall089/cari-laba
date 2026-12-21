@@ -56,6 +56,7 @@ function makeListingContext(
     cogs?: bigint | null;
     units?: string | null;
     externalListingId?: string;
+    capabilities?: readonly ("LIST_PRODUCTS" | "GET_PRICE" | "UPDATE_PRICE")[];
   } = {},
 ): RecommendationListingContext {
   return {
@@ -90,7 +91,7 @@ function makeListingContext(
       isSimulator: true,
       status: "CONNECTED",
       feeRate: parseDecimalRate("0.19"),
-      capabilities: ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
+      capabilities: overrides.capabilities ?? ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
     },
     latestCost: {
       id: "61000000-0000-4000-8000-000000000001",
@@ -415,5 +416,180 @@ describe("CORE-06 CP-05 — PriceRecommendationService Application Integration &
     }
     expect(crossErr).toBeInstanceOf(AppError);
     expect((crossErr as AppError).code).toBe("NOT_FOUND");
+  });
+
+  it("CP06-F02: enforces assertOwnerRole and assertWorkspaceActiveForMutation on checkRecommendationFreshness mutations while preserving read-only checks", async () => {
+    const { service, contexts, recommendationRepo, stored } = createServiceHarness({
+      adapter: null,
+    });
+    const gen = await service.generateRecommendations(
+      makeActor(),
+      {
+        listingIds: [LISTING_A],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      { correlationId: "90000000-0000-4000-8000-000000000020" },
+    );
+    const recId = gen.items[0]?.outcome === "READY" ? gen.items[0].recommendation.id : "";
+    expect(recId).not.toBe("");
+
+    // Drift price so freshness check detects stale
+    contexts.set(LISTING_A, makeListingContext(LISTING_A, { price: 105_000n }));
+
+    // 1. Non-Owner rejected with 403 FORBIDDEN and ZERO mutations
+    await expect(
+      service.checkRecommendationFreshness(
+        makeActor({ role: "VIEWER" as ActorContext["role"] }),
+        recId,
+        { markStaleIfOutdated: true },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+    expect(recommendationRepo.markRecommendationStatus).not.toHaveBeenCalled();
+
+    // 2. RESETTING workspace rejects status mutation with 409 RESET_BUSY and ZERO mutations
+    await expect(
+      service.checkRecommendationFreshness(makeActor({ resetState: "RESETTING" }), recId, {
+        markStaleIfOutdated: true,
+      }),
+    ).rejects.toMatchObject({ code: "RESET_BUSY", statusCode: 409 });
+    expect(recommendationRepo.markRecommendationStatus).not.toHaveBeenCalled();
+
+    // 3. RESET_FAILED workspace rejects status mutation with 503 RESET_FAILED and ZERO mutations
+    await expect(
+      service.checkRecommendationFreshness(makeActor({ resetState: "RESET_FAILED" }), recId, {
+        markStaleIfOutdated: true,
+      }),
+    ).rejects.toMatchObject({ code: "RESET_FAILED", statusCode: 503 });
+    expect(recommendationRepo.markRecommendationStatus).not.toHaveBeenCalled();
+
+    // 4. Read-only check (markStaleIfOutdated false/omitted) succeeds without mutating persistence
+    const readOnlyAssessment = await service.checkRecommendationFreshness(
+      makeActor({ resetState: "RESETTING" }),
+      recId,
+    );
+    expect(readOnlyAssessment.isStale).toBe(true);
+    expect(recommendationRepo.markRecommendationStatus).not.toHaveBeenCalled();
+    expect(stored.get(recId)?.status).toBe("READY");
+
+    // 5. Owner in ACTIVE workspace with markStaleIfOutdated: true mutates READY -> STALE
+    const mutatingAssessment = await service.checkRecommendationFreshness(makeActor(), recId, {
+      markStaleIfOutdated: true,
+    });
+    expect(mutatingAssessment.isStale).toBe(true);
+    expect(recommendationRepo.markRecommendationStatus).toHaveBeenCalledTimes(1);
+    expect(stored.get(recId)?.status).toBe("STALE");
+  });
+
+  it("CP06-F03 & F04 & F05: fails closed when requireProviderConstraints=true and GET_PRICE is missing (preserving mixed batch), retains risk provenance, and rejects inverted adapter bounds", async () => {
+    const getPriceSpy = vi.fn().mockResolvedValue({
+      externalListingId: "EXT-KAOS-A",
+      externalVariantId: null,
+      price: "100000",
+      currencyCode: "IDR",
+      minPrice: "1000",
+      maxPrice: "100000000",
+      priceStep: "1000",
+      status: "ACTIVE",
+      resetEpoch: 0,
+      observedAt: NOW,
+      providerRequestId: "sim-req-mixed",
+    });
+    const adapter: MarketplaceAdapter = {
+      getCapabilities: () => ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
+      listProducts: vi.fn(),
+      getPrice: getPriceSpy,
+      updatePrice: vi.fn(),
+    };
+
+    const mixedContexts = new Map<string, RecommendationListingContext>([
+      [
+        LISTING_A,
+        makeListingContext(LISTING_A, {
+          units: "30",
+          capabilities: ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
+        }),
+      ],
+      [
+        LISTING_B,
+        makeListingContext(LISTING_B, {
+          units: "20",
+          capabilities: ["LIST_PRODUCTS", "UPDATE_PRICE"], // missing GET_PRICE!
+        }),
+      ],
+    ]);
+
+    const { service, stored } = createServiceHarness({ contexts: mixedContexts, adapter });
+    const res = await service.generateRecommendations(
+      makeActor(),
+      {
+        listingIds: [LISTING_A, LISTING_B],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      {
+        correlationId: "90000000-0000-4000-8000-000000000021",
+        requireProviderConstraints: true,
+      },
+    );
+
+    // Listing A (with GET_PRICE) -> READY + persisted with full risk provenance
+    expect(res.summary.readyCount).toBe(1);
+    expect(res.summary.rejectedCount).toBe(1);
+    expect(stored.size).toBe(1);
+    expect(res.items[0]?.outcome).toBe("READY");
+    if (res.items[0]?.outcome === "READY") {
+      const assumptions = res.items[0].recommendation.assumptions;
+      expect(assumptions["breakEvenDropRate"]).toBe("0.393204");
+      expect(assumptions["currentMonthlyContributionIdr"]).toBe("300000");
+      expect(assumptions["targetMonthlyContributionIdr"]).toBe("494400");
+      expect(assumptions["volumeObservedAt"]).toBe(NOW.toISOString());
+    }
+
+    // Listing B (missing GET_PRICE while requireProviderConstraints=true) -> per-listing 422 CAPABILITY_UNAVAILABLE
+    expect(res.items[1]?.outcome).toBe("REJECTED");
+    if (res.items[1]?.outcome === "REJECTED") {
+      expect(res.items[1].errorCode).toBe("CAPABILITY_UNAVAILABLE");
+      expect(res.items[1].statusCode).toBe(422);
+    }
+
+    // Inverted provider bounds from adapter (minPrice > maxPrice) fail closed as 422 CAPABILITY_UNAVAILABLE
+    const invertedAdapter: MarketplaceAdapter = {
+      getCapabilities: () => ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
+      listProducts: vi.fn(),
+      getPrice: vi.fn().mockResolvedValue({
+        externalListingId: "EXT-KAOS-A",
+        externalVariantId: null,
+        price: "100000",
+        currencyCode: "IDR",
+        minPrice: "200000",
+        maxPrice: "100000",
+        priceStep: "1000",
+        status: "ACTIVE",
+        resetEpoch: 0,
+        observedAt: NOW,
+        providerRequestId: "sim-req-inverted",
+      }),
+      updatePrice: vi.fn(),
+    };
+    const invertedHarness = createServiceHarness({ adapter: invertedAdapter });
+    const invRes = await invertedHarness.service.generateRecommendations(
+      makeActor(),
+      {
+        listingIds: [LISTING_A],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      {
+        correlationId: "90000000-0000-4000-8000-000000000022",
+        requireProviderConstraints: true,
+      },
+    );
+    expect(invRes.summary.readyCount).toBe(0);
+    expect(invRes.items[0]?.outcome).toBe("REJECTED");
+    if (invRes.items[0]?.outcome === "REJECTED") {
+      expect(invRes.items[0].errorCode).toBe("CAPABILITY_UNAVAILABLE");
+      expect(invRes.items[0].statusCode).toBe(422);
+    }
   });
 });

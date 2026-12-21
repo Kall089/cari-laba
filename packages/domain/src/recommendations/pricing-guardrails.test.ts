@@ -30,10 +30,11 @@ function makeContext(
     packaging?: bigint | null;
     completeness?: "COMPLETE" | "ESTIMATED" | "INCOMPLETE";
     feeRate?: string | null;
-    freshness?: "FRESH" | "STALE" | "UNKNOWN";
+    freshness?: "FRESH" | "STALE" | "UNKNOWN" | "CONFLICT";
     capabilities?: readonly ("LIST_PRODUCTS" | "GET_PRICE" | "UPDATE_PRICE")[];
     connectionStatus?: "CONNECTED" | "DISCONNECTED" | "ERROR";
     providerConstraints?: RecommendationListingContext["providerConstraints"];
+    latestMonthlySalesStat?: RecommendationListingContext["latestMonthlySalesStat"];
   } = {},
 ): RecommendationListingContext {
   const ws = overrides.workspaceId ?? WS_A;
@@ -96,7 +97,7 @@ function makeContext(
       createdBy: "10000000-0000-4000-8000-000000000001",
       createdAt: NOW,
     },
-    latestMonthlySalesStat: null,
+    latestMonthlySalesStat: overrides.latestMonthlySalesStat ?? null,
     providerConstraints: overrides.providerConstraints,
   };
 }
@@ -513,5 +514,317 @@ describe("CORE-06 CP-02 â€” Pricing Modes & Guardrails (A01, A04, A05, A06, V01â
     });
     expect(epochChanged.isStale).toBe(true);
     expect(epochChanged.reasons).toContain("workspace_reset_epoch_changed");
+  });
+
+  it("CP06-F01: enforces FRESH allowlist across FRESH, STALE, UNKNOWN, and CONFLICT in both generation and staleness", () => {
+    const pricing = parseRecommendationPricingInput({
+      mode: "TARGET_MARGIN",
+      targetMargin: "0.15",
+    });
+
+    // FRESH is accepted
+    const freshRec = evaluateListingPriceRecommendation({
+      workspaceId: WS_A,
+      context: makeContext({ freshness: "FRESH" }),
+      pricing,
+      provenance: { source: "OWNER_FORM" },
+      workspaceResetEpoch: 0n,
+    });
+    expect(freshRec.targetPrice).toBe(108_000n);
+
+    // STALE, UNKNOWN, and CONFLICT MUST all be rejected with 422 STALE_DATA
+    for (const nonFresh of ["STALE", "UNKNOWN", "CONFLICT"] as const) {
+      const err = captureAppError(() =>
+        evaluateListingPriceRecommendation({
+          workspaceId: WS_A,
+          context: makeContext({ freshness: nonFresh }),
+          pricing,
+          provenance: { source: "OWNER_FORM" },
+          workspaceResetEpoch: 0n,
+        }),
+      );
+      expect(err.code).toBe("STALE_DATA");
+      expect(err.statusCode).toBe(422);
+    }
+
+    // Persisted READY recommendation MUST become stale when listing freshness changes to STALE, UNKNOWN, or CONFLICT
+    const persisted: PersistedPriceRecommendationRecord = {
+      id: "70000000-0000-4000-8000-000000000009",
+      workspaceId: WS_A,
+      listingId: LISTING_A,
+      productId: PROD_A,
+      agentRunId: null,
+      mode: "TARGET_MARGIN",
+      targetMarginPct: parseDecimalRate("0.15"),
+      explicitPrice: null,
+      relativePricePct: null,
+      expectedPrice: 100_000n,
+      targetPrice: 108_000n,
+      feeRate: parseDecimalRate("0.19"),
+      unitCost: 71_000n,
+      currentContribution: 10_000n,
+      targetContribution: 16_480n,
+      currentMargin: parseDecimalRate("0.10"),
+      targetMargin: parseDecimalRate("0.152593"),
+      monthlyUnitsScaled: null,
+      monthlyDelta: null,
+      costVersion: 1,
+      snapshotVersion: 1,
+      costCompleteness: "COMPLETE",
+      currencyCode: "IDR",
+      assumptions: {},
+      riskScenarios: [],
+      inputProvenance: { resetEpoch: "0" },
+      status: "READY",
+      expiresAt: null,
+      createdAt: NOW,
+    };
+
+    for (const nonFresh of ["STALE", "UNKNOWN", "CONFLICT"] as const) {
+      const assessment = evaluateRecommendationStaleness({
+        recommendation: persisted,
+        currentContext: makeContext({ freshness: nonFresh }),
+        currentWorkspaceResetEpoch: 0n,
+        now: NOW,
+      });
+      expect(assessment.isStale).toBe(true);
+      expect(assessment.reasons).toContain("listing_freshness_not_fresh");
+    }
+  });
+
+  it("CP06-F04: retains breakEvenDropRate, monthly contributions, and volumeObservedAt in assumptions JSONB (or null when unavailable)", () => {
+    const withSales = evaluateListingPriceRecommendation({
+      workspaceId: WS_A,
+      context: makeContext({
+        latestMonthlySalesStat: {
+          id: "90000000-0000-4000-8000-000000000001",
+          workspaceId: WS_A,
+          listingId: LISTING_A,
+          periodStart: "2026-11-01",
+          periodEnd: "2026-11-30",
+          periodType: "MONTH",
+          unitsScaled: 30_000n,
+          source: "PROVIDER_SYNC",
+          sourceReference: "sync-2026-11",
+          observedAt: NOW,
+          isEstimated: false,
+        },
+      }),
+      pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+      provenance: { source: "OWNER_FORM" },
+      workspaceResetEpoch: 0n,
+    });
+
+    // Must be JSON-serializable (no raw BigInt) with exact decimal-string representations
+    expect(() => JSON.stringify(withSales.assumptions)).not.toThrow();
+    expect(withSales.assumptions["breakEvenDropRate"]).toBe("0.393204");
+    expect(withSales.assumptions["currentMonthlyContributionIdr"]).toBe("300000");
+    expect(withSales.assumptions["targetMonthlyContributionIdr"]).toBe("494400");
+    expect(withSales.assumptions["volumeObservedAt"]).toBe(NOW.toISOString());
+    expect(typeof withSales.assumptions["riskDisclaimer"]).toBe("string");
+
+    // Missing volume preserves explicit null (never fabricates "0")
+    const withoutSales = evaluateListingPriceRecommendation({
+      workspaceId: WS_A,
+      context: makeContext({ latestMonthlySalesStat: null }),
+      pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+      provenance: { source: "OWNER_FORM" },
+      workspaceResetEpoch: 0n,
+    });
+    expect(() => JSON.stringify(withoutSales.assumptions)).not.toThrow();
+    expect(withoutSales.assumptions["breakEvenDropRate"]).toBeNull();
+    expect(withoutSales.assumptions["currentMonthlyContributionIdr"]).toBeNull();
+    expect(withoutSales.assumptions["targetMonthlyContributionIdr"]).toBeNull();
+    expect(withoutSales.assumptions["volumeObservedAt"]).toBeNull();
+  });
+
+  it("CP06-F05: validates provider bounds (min==max, min>max, zero/negative min/max/step, optional step) and flags invalid constraints in staleness", () => {
+    const explicit108k = parseRecommendationPricingInput({
+      mode: "EXPLICIT_PRICE",
+      explicitPrice: "108000",
+    });
+
+    // Valid bounds with optional null step
+    expect(
+      evaluateListingPriceRecommendation({
+        workspaceId: WS_A,
+        context: makeContext({
+          providerConstraints: {
+            minPrice: 1_000n,
+            maxPrice: 1_000_000n,
+            priceStep: null,
+            currencyCode: "IDR",
+            observedAt: NOW,
+            source: "EXPLICIT_CONSTRAINT",
+          },
+        }),
+        pricing: explicit108k,
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      }).targetPrice,
+    ).toBe(108_000n);
+
+    // Valid exact single-point bound: min === max === targetPrice
+    expect(
+      evaluateListingPriceRecommendation({
+        workspaceId: WS_A,
+        context: makeContext({
+          providerConstraints: {
+            minPrice: 108_000n,
+            maxPrice: 108_000n,
+            priceStep: 1_000n,
+            currencyCode: "IDR",
+            observedAt: NOW,
+            source: "EXPLICIT_CONSTRAINT",
+          },
+        }),
+        pricing: explicit108k,
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      }).targetPrice,
+    ).toBe(108_000n);
+
+    // Malformed / contradictory provider constraints MUST fail closed with 422 CAPABILITY_UNAVAILABLE
+    const invalidCases: readonly RecommendationListingContext["providerConstraints"][] = [
+      {
+        minPrice: 200_000n,
+        maxPrice: 100_000n,
+        priceStep: 1_000n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: 0n,
+        maxPrice: 1_000_000n,
+        priceStep: 1_000n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: -1_000n,
+        maxPrice: 1_000_000n,
+        priceStep: 1_000n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: 1_000n,
+        maxPrice: 0n,
+        priceStep: 1_000n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: 1_000n,
+        maxPrice: -500n,
+        priceStep: 1_000n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: 1_000n,
+        maxPrice: 1_000_000n,
+        priceStep: 0n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+      {
+        minPrice: 1_000n,
+        maxPrice: 1_000_000n,
+        priceStep: -100n,
+        currencyCode: "IDR",
+        observedAt: NOW,
+        source: "EXPLICIT_CONSTRAINT",
+      },
+    ];
+
+    for (const badConstraints of invalidCases) {
+      const err = captureAppError(() =>
+        evaluateListingPriceRecommendation({
+          workspaceId: WS_A,
+          context: makeContext({ providerConstraints: badConstraints }),
+          pricing: explicit108k,
+          provenance: { source: "OWNER_FORM" },
+          workspaceResetEpoch: 0n,
+        }),
+      );
+      expect(err.code).toBe("CAPABILITY_UNAVAILABLE");
+      expect(err.statusCode).toBe(422);
+    }
+
+    // Staleness evaluation MUST NOT silently skip invalid step or invalid bounds
+    const persisted: PersistedPriceRecommendationRecord = {
+      id: "70000000-0000-4000-8000-000000000010",
+      workspaceId: WS_A,
+      listingId: LISTING_A,
+      productId: PROD_A,
+      agentRunId: null,
+      mode: "TARGET_MARGIN",
+      targetMarginPct: parseDecimalRate("0.15"),
+      explicitPrice: null,
+      relativePricePct: null,
+      expectedPrice: 100_000n,
+      targetPrice: 108_000n,
+      feeRate: parseDecimalRate("0.19"),
+      unitCost: 71_000n,
+      currentContribution: 10_000n,
+      targetContribution: 16_480n,
+      currentMargin: parseDecimalRate("0.10"),
+      targetMargin: parseDecimalRate("0.152593"),
+      monthlyUnitsScaled: null,
+      monthlyDelta: null,
+      costVersion: 1,
+      snapshotVersion: 1,
+      costCompleteness: "COMPLETE",
+      currencyCode: "IDR",
+      assumptions: {},
+      riskScenarios: [],
+      inputProvenance: { resetEpoch: "0" },
+      status: "READY",
+      expiresAt: null,
+      createdAt: NOW,
+    };
+
+    const invalidStepStale = evaluateRecommendationStaleness({
+      recommendation: persisted,
+      currentContext: makeContext({
+        providerConstraints: {
+          minPrice: 1_000n,
+          maxPrice: 1_000_000n,
+          priceStep: 0n,
+          currencyCode: "IDR",
+          observedAt: NOW,
+          source: "EXPLICIT_CONSTRAINT",
+        },
+      }),
+      currentWorkspaceResetEpoch: 0n,
+      now: NOW,
+    });
+    expect(invalidStepStale.isStale).toBe(true);
+    expect(invalidStepStale.reasons).toContain("provider_price_step_invalid");
+
+    const invertedBoundsStale = evaluateRecommendationStaleness({
+      recommendation: persisted,
+      currentContext: makeContext({
+        providerConstraints: {
+          minPrice: 200_000n,
+          maxPrice: 100_000n,
+          priceStep: 1_000n,
+          currencyCode: "IDR",
+          observedAt: NOW,
+          source: "EXPLICIT_CONSTRAINT",
+        },
+      }),
+      currentWorkspaceResetEpoch: 0n,
+      now: NOW,
+    });
+    expect(invertedBoundsStale.isStale).toBe(true);
+    expect(invertedBoundsStale.reasons).toContain("provider_price_bounds_invalid");
   });
 });

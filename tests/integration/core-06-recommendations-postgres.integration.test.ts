@@ -212,6 +212,10 @@ describePg(
       expect(recA1.riskScenarios).toHaveLength(3);
       expect(recA1.expiresAt).toBeNull();
       expect(recA1.status).toBe("READY");
+      expect(recA1.assumptions["breakEvenDropRate"]).toBe("0.393204");
+      expect(recA1.assumptions["currentMonthlyContributionIdr"]).toBe("300000");
+      expect(recA1.assumptions["targetMonthlyContributionIdr"]).toBe("494400");
+      expect(recA1.assumptions["volumeObservedAt"]).toBe("2026-12-01T00:00:00.000Z");
 
       // Listing A2: missing sales stats -> monthlyUnitsScaled = null & monthlyDelta = null (never 0!)
       const recA2 = saved.find((r) => r.listingId === catalog.listingA2Id)!;
@@ -220,6 +224,10 @@ describePg(
       expect(recA2.monthlyDelta).toBeNull();
       expect(recA2.riskScenarios).toHaveLength(0);
       expect(recA2.expiresAt).toBeNull();
+      expect(recA2.assumptions["breakEvenDropRate"]).toBeNull();
+      expect(recA2.assumptions["currentMonthlyContributionIdr"]).toBeNull();
+      expect(recA2.assumptions["targetMonthlyContributionIdr"]).toBeNull();
+      expect(recA2.assumptions["volumeObservedAt"]).toBeNull();
 
       // Also persist EXPLICIT_PRICE and RELATIVE_PRICE cleanly in PG
       const explicitEval = evaluateBatchPriceRecommendations({

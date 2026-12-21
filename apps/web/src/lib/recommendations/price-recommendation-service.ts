@@ -169,9 +169,23 @@ export class PriceRecommendationService {
       if (
         this.providerConstraintPort !== null &&
         ctx.connection.status === "CONNECTED" &&
-        ctx.connection.capabilities.includes("GET_PRICE") &&
         ctx.listing.status === "ACTIVE"
       ) {
+        if (!ctx.connection.capabilities.includes("GET_PRICE")) {
+          if (options.requireProviderConstraints) {
+            adapterRejections.set(listingId, {
+              errorCode: "CAPABILITY_UNAVAILABLE",
+              statusCode: 422,
+              message:
+                "Koneksi marketplace tidak mendukung capability pembacaan harga (GET_PRICE) yang diwajibkan untuk validasi batasan provider.",
+              details: [{ field: "connection.capabilities", issue: "get_price_unsupported" }],
+            });
+          } else {
+            enrichedContexts.set(listingId, ctx);
+          }
+          continue;
+        }
+
         try {
           const constraints = await this.providerConstraintPort.getListingPriceConstraints(
             {
@@ -367,6 +381,11 @@ export class PriceRecommendationService {
     recommendationId: string,
     options: { readonly correlationId?: string; readonly markStaleIfOutdated?: boolean } = {},
   ): Promise<RecommendationStalenessAssessment> {
+    assertOwnerRole(actor);
+    if (options.markStaleIfOutdated) {
+      assertWorkspaceActiveForMutation(actor);
+    }
+
     const recommendation = await this.recommendationRepo.findRecommendationById(
       actor.workspaceId,
       recommendationId,

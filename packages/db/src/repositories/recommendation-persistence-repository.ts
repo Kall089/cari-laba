@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
+  AppError,
   formatDecimalRate,
   parseCanonicalProvider,
   parseDecimalRate,
@@ -84,13 +85,34 @@ function formatDateOnlyUtc(value: Date | string): string {
   return value.toISOString().slice(0, 10);
 }
 
-function parsePgNumericUnits(raw: Prisma.Decimal | string | number): bigint {
-  const str = typeof raw === "string" ? raw : raw.toString();
-  // Trim trailing whitespace and normalize trailing fractional zeros safely
-  const cleaned = str.trim();
-  const [intPart = "0", fracPart = ""] = cleaned.split(".");
-  const normalized = fracPart.length > 0 ? `${intPart}.${fracPart.slice(0, 3)}` : intPart;
-  return parseSalesUnitsToScaled(normalized, "units");
+export function parsePgNumericUnits(raw: Prisma.Decimal | string): bigint {
+  if (typeof raw === "string") {
+    return parseSalesUnitsToScaled(raw.trim(), "units");
+  }
+
+  if (Prisma.Decimal.isDecimal(raw)) {
+    if (!raw.isFinite()) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "Nilai volume units harus berupa angka desimal terbatas yang valid.",
+        details: [{ field: "units", issue: "invalid_volume_units" }],
+      });
+    }
+    if (raw.decimalPlaces() > VOLUME_UNITS_SCALE) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "Nilai volume units melebihi presisi maksimal 3 angka di belakang koma.",
+        details: [{ field: "units", issue: "invalid_volume_precision" }],
+      });
+    }
+    return parseSalesUnitsToScaled(raw.toFixed(VOLUME_UNITS_SCALE), "units");
+  }
+
+  throw new AppError({
+    code: "VALIDATION_ERROR",
+    message: "Nilai volume units tidak memiliki tipe NUMERIC(18,3) yang valid.",
+    details: [{ field: "units", issue: "invalid_volume_units" }],
+  });
 }
 
 function isEstimatedSalesSource(source: string): boolean {

@@ -7,7 +7,10 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import { PrismaUnitOfWork } from "../unit-of-work";
-import { PrismaPriceRecommendationRepository } from "./recommendation-persistence-repository";
+import {
+  parsePgNumericUnits,
+  PrismaPriceRecommendationRepository,
+} from "./recommendation-persistence-repository";
 
 const WS_A = "20000000-0000-4000-8000-000000000001";
 const PROD_A = "40000000-0000-4000-8000-000000000001";
@@ -219,5 +222,28 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
         status: "STALE",
       },
     });
+  });
+
+  it("CP06-F06: parses Prisma.Decimal and string NUMERIC(18,3) volumes safely via toFixed(3) without silent truncation or float drift", () => {
+    expect(parsePgNumericUnits(new Prisma.Decimal("0"))).toBe(0n);
+    expect(parsePgNumericUnits(new Prisma.Decimal("0.125"))).toBe(125n);
+    expect(parsePgNumericUnits(new Prisma.Decimal("1.000"))).toBe(1_000n);
+    expect(parsePgNumericUnits(new Prisma.Decimal("123.456"))).toBe(123_456n);
+    expect(parsePgNumericUnits(new Prisma.Decimal("123456.789"))).toBe(123_456_789n);
+    expect(parsePgNumericUnits("123456.789")).toBe(123_456_789n);
+    expect(parsePgNumericUnits("0")).toBe(0n);
+
+    // Negative values rejected
+    expect(() => parsePgNumericUnits(new Prisma.Decimal("-0.125"))).toThrow();
+    expect(() => parsePgNumericUnits("-1.000")).toThrow();
+
+    // Values exceeding NUMERIC(18,3) integer range (>= 10^15) rejected
+    expect(() => parsePgNumericUnits(new Prisma.Decimal("1000000000000000.000"))).toThrow();
+    expect(() => parsePgNumericUnits("1000000000000000")).toThrow();
+
+    // Unexpected > 3 decimal precision MUST be rejected (never silently sliced/rounded!)
+    expect(() => parsePgNumericUnits(new Prisma.Decimal("1.2345"))).toThrow();
+    expect(() => parsePgNumericUnits("1.2345")).toThrow();
+    expect(() => parsePgNumericUnits(new Prisma.Decimal("0.0001"))).toThrow();
   });
 });

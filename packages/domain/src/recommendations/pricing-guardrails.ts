@@ -130,6 +130,43 @@ function assertProviderPriceConstraints(
     });
   }
 
+  if (constraints.minPrice !== null && constraints.minPrice <= 0n) {
+    throw new AppError({
+      code: "CAPABILITY_UNAVAILABLE",
+      message: "Konfigurasi batas harga minimum provider tidak valid.",
+      details: [{ field: "providerConstraints.minPrice", issue: "invalid_provider_min_price" }],
+    });
+  }
+
+  if (constraints.maxPrice !== null && constraints.maxPrice <= 0n) {
+    throw new AppError({
+      code: "CAPABILITY_UNAVAILABLE",
+      message: "Konfigurasi batas harga maksimum provider tidak valid.",
+      details: [{ field: "providerConstraints.maxPrice", issue: "invalid_provider_max_price" }],
+    });
+  }
+
+  if (
+    constraints.minPrice !== null &&
+    constraints.maxPrice !== null &&
+    constraints.minPrice > constraints.maxPrice
+  ) {
+    throw new AppError({
+      code: "CAPABILITY_UNAVAILABLE",
+      message:
+        "Konfigurasi batas harga provider tidak valid (batas minimum melebihi batas maksimum).",
+      details: [{ field: "providerConstraints", issue: "inverted_provider_price_bounds" }],
+    });
+  }
+
+  if (constraints.priceStep !== null && constraints.priceStep <= 0n) {
+    throw new AppError({
+      code: "CAPABILITY_UNAVAILABLE",
+      message: "Konfigurasi price step provider tidak valid.",
+      details: [{ field: "providerConstraints.priceStep", issue: "invalid_provider_price_step" }],
+    });
+  }
+
   if (constraints.minPrice !== null && targetPrice < constraints.minPrice) {
     throw new AppError({
       code: "PRICE_OUT_OF_RANGE",
@@ -146,22 +183,13 @@ function assertProviderPriceConstraints(
     });
   }
 
-  if (constraints.priceStep !== null) {
-    if (constraints.priceStep <= 0n) {
-      throw new AppError({
-        code: "CAPABILITY_UNAVAILABLE",
-        message: "Konfigurasi price step provider tidak valid.",
-        details: [{ field: "providerConstraints.priceStep", issue: "invalid_provider_price_step" }],
-      });
-    }
-    if (targetPrice % constraints.priceStep !== 0n) {
-      throw new AppError({
-        code: "PRICE_OUT_OF_RANGE",
-        message:
-          "Harga usulan tidak sesuai kelipatan (price step) yang diwajibkan provider marketplace. Sistem tidak membulatkan nominal eksplisit secara diam-diam.",
-        details: [{ field: "targetPrice", issue: "provider_price_step_mismatch" }],
-      });
-    }
+  if (constraints.priceStep !== null && targetPrice % constraints.priceStep !== 0n) {
+    throw new AppError({
+      code: "PRICE_OUT_OF_RANGE",
+      message:
+        "Harga usulan tidak sesuai kelipatan (price step) yang diwajibkan provider marketplace. Sistem tidak membulatkan nominal eksplisit secara diam-diam.",
+      details: [{ field: "targetPrice", issue: "provider_price_step_mismatch" }],
+    });
   }
 }
 
@@ -227,11 +255,11 @@ export function evaluateListingPriceRecommendation(
     });
   }
 
-  if (listing.freshness === "STALE" || listing.freshness === "UNKNOWN") {
+  if (listing.freshness !== "FRESH") {
     throw new AppError({
       code: "STALE_DATA",
       message:
-        "Snapshot data listing sudah usang atau belum diketahui kesegarannya. Lakukan sinkronisasi terlebih dahulu.",
+        "Snapshot data listing tidak dalam status FRESH (usang, belum diketahui, atau konflik). Lakukan sinkronisasi terlebih dahulu.",
       details: [{ field: "listing.freshness", issue: "listing_snapshot_not_fresh" }],
     });
   }
@@ -420,11 +448,27 @@ export function evaluateListingPriceRecommendation(
           volumePeriodStart: risk.periodStart,
           volumePeriodEnd: risk.periodEnd,
           volumeSource: risk.volumeSource,
+          volumeObservedAt: risk.volumeObservedAt,
           isEstimatedVolume: risk.isEstimatedVolume,
+          currentMonthlyContributionIdr:
+            risk.currentMonthlyContribution !== null
+              ? formatIdrToString(risk.currentMonthlyContribution)
+              : null,
+          targetMonthlyContributionIdr:
+            risk.targetMonthlyContribution !== null
+              ? formatIdrToString(risk.targetMonthlyContribution)
+              : null,
+          breakEvenDropRate:
+            risk.breakEvenDropRate !== null ? formatDecimalRate(risk.breakEvenDropRate) : null,
           riskDisclaimer: risk.disclaimer,
         }
       : {
           volumeUnavailableReason: risk.unavailableReason,
+          volumeObservedAt: null,
+          currentMonthlyContributionIdr: null,
+          targetMonthlyContributionIdr: null,
+          breakEvenDropRate: null,
+          riskDisclaimer: risk.disclaimer,
         }),
   };
 
@@ -640,7 +684,7 @@ export function evaluateRecommendationStaleness(input: {
     reasons.push("listing_not_active");
   }
 
-  if (listing.freshness === "STALE" || listing.freshness === "UNKNOWN") {
+  if (listing.freshness !== "FRESH") {
     reasons.push("listing_freshness_not_fresh");
   }
 
@@ -673,14 +717,32 @@ export function evaluateRecommendationStaleness(input: {
     if (providerConstraints.currencyCode !== recommendation.currencyCode) {
       reasons.push("provider_currency_changed");
     }
+    if (providerConstraints.minPrice !== null && providerConstraints.minPrice <= 0n) {
+      reasons.push("provider_min_price_invalid");
+    }
+    if (providerConstraints.maxPrice !== null && providerConstraints.maxPrice <= 0n) {
+      reasons.push("provider_max_price_invalid");
+    }
     if (
       providerConstraints.minPrice !== null &&
+      providerConstraints.maxPrice !== null &&
+      providerConstraints.minPrice > providerConstraints.maxPrice
+    ) {
+      reasons.push("provider_price_bounds_invalid");
+    }
+    if (providerConstraints.priceStep !== null && providerConstraints.priceStep <= 0n) {
+      reasons.push("provider_price_step_invalid");
+    }
+    if (
+      providerConstraints.minPrice !== null &&
+      providerConstraints.minPrice > 0n &&
       recommendation.targetPrice < providerConstraints.minPrice
     ) {
       reasons.push("provider_min_price_violated");
     }
     if (
       providerConstraints.maxPrice !== null &&
+      providerConstraints.maxPrice > 0n &&
       recommendation.targetPrice > providerConstraints.maxPrice
     ) {
       reasons.push("provider_max_price_violated");
