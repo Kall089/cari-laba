@@ -1,0 +1,659 @@
+import { z } from "zod";
+
+import type { ActorContext } from "../auth/actor-context";
+import type { ConnectionDto, ProductCatalogItemDto } from "../catalog/catalog-contracts";
+import {
+  agentModeSchema,
+  agentRunStatusSchema,
+  PROPOSAL_STATUSES,
+  type AgentMode,
+  type AgentRunStatus,
+  type PricingMode,
+  type ProposalStatus,
+} from "../enums/domain-enums";
+import { AppError, ERROR_STATUS_MAP, type ErrorCode } from "../errors/app-error";
+import { unitIntervalDecimalRateStringSchema } from "../money/decimal-rate";
+import type { TransactionScope } from "../ports/repositories";
+import {
+  MAX_RECOMMENDATION_LISTINGS,
+  MIN_RECOMMENDATION_LISTINGS,
+  recommendationPricingInputSchema,
+  type CreatePriceRecommendationsRequest,
+  type PersistedPriceRecommendationRecord,
+  type RecommendationListingContext,
+} from "../recommendations/recommendation-contracts";
+import type { AggregatedMonthlyImpact } from "../recommendations/risk-analysis";
+
+/**
+ * CORE-07 Canonical Agent Contracts (`ADR-008`, `DG-CORE-07-A`..`DG-CORE-07-E`).
+ *
+ * Enforces:
+ * - Canonical 5-type `AgentEvent` discriminated union with `schemaVersion: 1`.
+ * - Strict request/query/response schemas (`.strict()`) rejecting forged tenant/actor fields.
+ * - Reuses CORE-06 `recommendationPricingInputSchema` (3-mode discriminated union) for structured
+ *   guided `margin_review` requests.
+ * - Zero ORM, Next.js, Redis, or Gemini SDK imports.
+ */
+
+export const AGENT_EVENT_SCHEMA_VERSION = 1 as const;
+
+export const AGENT_EVENT_TYPES = [
+  "progress",
+  "response_summary",
+  "clarification",
+  "proposal_ref",
+  "error",
+] as const;
+
+export type AgentEventType = (typeof AGENT_EVENT_TYPES)[number];
+
+/** Exact 8 MVP tool names defined in `AI_TOOL_CONTRACTS.md` and `AGENTS.md §7`. */
+export const MVP_TOOL_NAMES = [
+  "get_products",
+  "get_sales_summary",
+  "get_cost_config",
+  "calculate_margins",
+  "recommend_price",
+  "propose_price_change",
+  "get_proposal_status",
+  "get_activity",
+] as const;
+
+export type MvpToolName = (typeof MVP_TOOL_NAMES)[number];
+
+export const AGENT_PROGRESS_STAGES = ["plan", "tool", "validate", "propose"] as const;
+export type AgentProgressStage = (typeof AGENT_PROGRESS_STAGES)[number];
+
+export const AGENT_PROGRESS_STATUSES = ["running", "done", "failed"] as const;
+export type AgentProgressStatus = (typeof AGENT_PROGRESS_STATUSES)[number];
+
+export const AGENT_SUMMARY_TEMPLATE_IDS = [
+  "greet",
+  "offtopic",
+  "margin_list",
+  "recommendation_ready",
+  "proposal_ready",
+  "no_data",
+  "safe_refusal",
+  "fallback_offer",
+] as const;
+
+export type AgentSummaryTemplateId = (typeof AGENT_SUMMARY_TEMPLATE_IDS)[number];
+
+export const AGENT_CLARIFICATION_KINDS = [
+  "scope",
+  "product",
+  "listing",
+  "variant",
+  "connection",
+  "pricing_parameter",
+  "intent",
+] as const;
+
+export type AgentClarificationKind = (typeof AGENT_CLARIFICATION_KINDS)[number];
+
+export const MARGIN_REVIEW_ACTIONS = ["ANALYSIS_ONLY", "RECOMMEND", "PROPOSE"] as const;
+export type MarginReviewAction = (typeof MARGIN_REVIEW_ACTIONS)[number];
+
+/**
+ * Explicit guided-workflow configuration defaults for `margin_review` ONLY (`ADR-008`, `DG-CORE-07-B`).
+ * These are workflow-level preset defaults and MUST NEVER be treated as universal financial defaults.
+ */
+export const MARGIN_REVIEW_WORKFLOW_DEFAULTS = Object.freeze({
+  workflowConfigId: "margin_review_v1",
+  maxMarginPct: "0.10",
+  targetMarginPct: "0.15",
+});
+
+/** Operational limits for `POST /api/agent/runs` and run execution (`AI_AGENT_SPEC.md`, `ADR-008`). */
+export const AGENT_RUN_RATE_LIMIT_MAX_REQUESTS = 15;
+export const AGENT_RUN_RATE_LIMIT_WINDOW_MS = 60_000;
+export const AGENT_RUN_MAX_CONCURRENT_ACTIVE = 2;
+export const AGENT_RUN_EXECUTION_BUDGET_MS = 30_000;
+export const AGENT_RUN_STALE_ACTIVE_THRESHOLD_MS = 60_000;
+export const DEFAULT_AGENT_EVENTS_PAGE_LIMIT = 50;
+export const MAX_AGENT_EVENTS_PAGE_LIMIT = 100;
+export const FIXED_WORKFLOW_PROMPT_VERSION = "fixed-margin-review-v1";
+
+const ALL_ERROR_CODES = Object.keys(ERROR_STATUS_MAP) as [ErrorCode, ...ErrorCode[]];
+const errorCodeSchema = z.enum(ALL_ERROR_CODES);
+
+const NON_NEGATIVE_BIGINT_STRING_PATTERN = /^(?:0|[1-9]\d{0,18})$/;
+
+export const agentProgressEventPayloadSchema = z
+  .object({
+    type: z.literal("progress"),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    stage: z.enum(AGENT_PROGRESS_STAGES),
+    toolName: z.enum(MVP_TOOL_NAMES).nullable().optional(),
+    status: z.enum(AGENT_PROGRESS_STATUSES),
+    message: z.string().trim().min(1).max(500),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.stage === "tool" && !val.toolName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["toolName"],
+        message: "Event progress bertahap 'tool' wajib menyertakan toolName allowlisted.",
+      });
+    }
+    if (val.stage !== "tool" && val.toolName !== undefined && val.toolName !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["toolName"],
+        message: "toolName hanya boleh diisi ketika stage adalah 'tool'.",
+      });
+    }
+  });
+
+export type AgentProgressEventPayload = z.infer<typeof agentProgressEventPayloadSchema>;
+
+export const agentResponseSummaryEventPayloadSchema = z
+  .object({
+    type: z.literal("response_summary"),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    templateId: z.enum(AGENT_SUMMARY_TEMPLATE_IDS),
+    title: z.string().trim().min(1).max(200),
+    body: z.string().trim().min(1).max(4000),
+    facts: z.record(z.string().min(1).max(80), z.unknown()),
+    disclaimers: z.array(z.string().trim().min(1).max(500)).max(10),
+  })
+  .strict();
+
+export type AgentResponseSummaryEventPayload = z.infer<
+  typeof agentResponseSummaryEventPayloadSchema
+>;
+
+export const agentClarificationOptionSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    label: z.string().trim().min(1).max(240),
+    description: z.string().trim().min(1).max(300).optional(),
+    kind: z.enum(AGENT_CLARIFICATION_KINDS),
+  })
+  .strict();
+
+export type AgentClarificationOption = z.infer<typeof agentClarificationOptionSchema>;
+
+export const agentClarificationEventPayloadSchema = z
+  .object({
+    type: z.literal("clarification"),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    kind: z.enum(AGENT_CLARIFICATION_KINDS),
+    question: z.string().trim().min(1).max(1000),
+    options: z.array(agentClarificationOptionSchema).max(20),
+    requiresReplyToRunId: z.string().uuid(),
+    resetEpoch: z.string().regex(NON_NEGATIVE_BIGINT_STRING_PATTERN),
+  })
+  .strict();
+
+export type AgentClarificationEventPayload = z.infer<typeof agentClarificationEventPayloadSchema>;
+
+export const agentProposalRefEventPayloadSchema = z
+  .object({
+    type: z.literal("proposal_ref"),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    proposalId: z.string().uuid(),
+    version: z.number().int().min(1),
+    itemCount: z.number().int().min(MIN_RECOMMENDATION_LISTINGS).max(MAX_RECOMMENDATION_LISTINGS),
+    expiresAt: z.string().datetime({ offset: true }),
+    status: z.enum(PROPOSAL_STATUSES),
+  })
+  .strict();
+
+export type AgentProposalRefEventPayload = z.infer<typeof agentProposalRefEventPayloadSchema>;
+
+export const agentErrorEventPayloadSchema = z
+  .object({
+    type: z.literal("error"),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    code: errorCodeSchema,
+    message: z.string().trim().min(1).max(500),
+    retryable: z.boolean(),
+    fallbackAvailable: z.boolean(),
+  })
+  .strict();
+
+export type AgentErrorEventPayload = z.infer<typeof agentErrorEventPayloadSchema>;
+
+export const agentEventPayloadSchema = z.discriminatedUnion("type", [
+  agentProgressEventPayloadSchema,
+  agentResponseSummaryEventPayloadSchema,
+  agentClarificationEventPayloadSchema,
+  agentProposalRefEventPayloadSchema,
+  agentErrorEventPayloadSchema,
+]);
+
+export type AgentEventPayload = z.infer<typeof agentEventPayloadSchema>;
+
+/**
+ * Validates and narrows an `AgentEvent` payload against the canonical 5-type contract
+ * (`schemaVersion: 1`) and asserts exact alignment with the persisted event `type`.
+ */
+export function validateAgentEventPayload(
+  expectedType: AgentEventType,
+  rawPayload: unknown,
+): AgentEventPayload {
+  const parsed = agentEventPayloadSchema.safeParse(rawPayload);
+  if (!parsed.success) {
+    throw new AppError({
+      code: "INTERNAL_ERROR",
+      message: "Payload AgentEvent tidak sesuai kontrak kanonik.",
+    });
+  }
+  if (parsed.data.type !== expectedType) {
+    throw new AppError({
+      code: "INTERNAL_ERROR",
+      message: "Tipe AgentEvent tidak konsisten dengan payload.",
+    });
+  }
+  return parsed.data;
+}
+
+export const marginReviewWorkflowInputSchema = z
+  .object({
+    type: z.literal("margin_review"),
+    action: z.enum(MARGIN_REVIEW_ACTIONS).default("ANALYSIS_ONLY"),
+    /** Upper margin filter threshold in [0, 1) as decimal string (e.g. "0.10" for 10%). */
+    maxMarginPct: unitIntervalDecimalRateStringSchema.optional(),
+    /** Target contribution margin in [0, 1) as decimal string (e.g. "0.15" for 15%). */
+    targetMarginPct: unitIntervalDecimalRateStringSchema.optional(),
+    /** Reuses CORE-06 3-mode discriminated union pricing input. */
+    pricing: recommendationPricingInputSchema.optional(),
+    connectionId: z.string().uuid("connectionId harus berupa UUID valid.").optional(),
+    productId: z.string().uuid("productId harus berupa UUID valid.").optional(),
+    listingIds: z
+      .array(z.string().uuid("Setiap listingId harus berupa UUID valid."))
+      .min(MIN_RECOMMENDATION_LISTINGS, "Minimal 1 listingId jika disediakan.")
+      .max(MAX_RECOMMENDATION_LISTINGS, "Maksimal 10 listingId per permintaan.")
+      .optional(),
+    replyToRunId: z.string().uuid("replyToRunId harus berupa UUID valid.").optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.listingIds !== undefined) {
+      if (new Set(val.listingIds).size !== val.listingIds.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["listingIds"],
+          message: "Daftar listingIds tidak boleh mengandung duplikat.",
+        });
+      }
+    }
+
+    if (val.action === "ANALYSIS_ONLY" && val.pricing !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["pricing"],
+        message: "Parameter pricing tidak diizinkan untuk action ANALYSIS_ONLY.",
+      });
+    }
+
+    if (val.pricing !== undefined && val.targetMarginPct !== undefined) {
+      if (
+        val.pricing.mode !== "TARGET_MARGIN" ||
+        val.pricing.targetMargin !== val.targetMarginPct
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["pricing"],
+          message: "Parameter pricing bertentangan dengan targetMarginPct.",
+        });
+      }
+    }
+  });
+
+export type MarginReviewWorkflowInput = z.infer<typeof marginReviewWorkflowInputSchema>;
+
+export const agentWorkflowInputSchema = z.discriminatedUnion("type", [
+  marginReviewWorkflowInputSchema,
+]);
+
+export type AgentWorkflowInput = z.infer<typeof agentWorkflowInputSchema>;
+
+export const createAgentRunRequestSchema = z
+  .object({
+    message: z
+      .string()
+      .trim()
+      .min(1, "Pesan tidak boleh kosong.")
+      .max(4000, "Pesan maksimal 4000 karakter."),
+    mode: agentModeSchema,
+    workflow: agentWorkflowInputSchema.optional(),
+  })
+  .strict();
+
+export type CreateAgentRunRequest = z.infer<typeof createAgentRunRequestSchema>;
+
+export const agentRunIdParamSchema = z.string().uuid("runId harus berupa UUID valid.");
+
+const NON_NEGATIVE_INT_QUERY_PATTERN = /^(?:0|[1-9]\d{0,9})$/;
+const POSITIVE_INT_QUERY_PATTERN = /^[1-9]\d{0,9}$/;
+
+export const listAgentRunEventsQuerySchema = z
+  .object({
+    after: z
+      .string()
+      .regex(NON_NEGATIVE_INT_QUERY_PATTERN, "Parameter after harus berupa bilangan bulat >= 0.")
+      .optional(),
+    limit: z
+      .string()
+      .regex(POSITIVE_INT_QUERY_PATTERN, "Parameter limit harus berupa bilangan bulat 1..100.")
+      .optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.limit !== undefined) {
+      const parsedLimit = Number.parseInt(val.limit, 10);
+      if (
+        !Number.isSafeInteger(parsedLimit) ||
+        parsedLimit < 1 ||
+        parsedLimit > MAX_AGENT_EVENTS_PAGE_LIMIT
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["limit"],
+          message: `Parameter limit harus berada di antara 1 dan ${MAX_AGENT_EVENTS_PAGE_LIMIT}.`,
+        });
+      }
+    }
+    if (val.after !== undefined) {
+      const parsedAfter = Number.parseInt(val.after, 10);
+      if (!Number.isSafeInteger(parsedAfter) || parsedAfter < 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["after"],
+          message: "Parameter after melebihi rentang integer yang aman.",
+        });
+      }
+    }
+  })
+  .transform((val) => ({
+    after: val.after !== undefined ? Number.parseInt(val.after, 10) : 0,
+    limit:
+      val.limit !== undefined ? Number.parseInt(val.limit, 10) : DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
+  }));
+
+export type ListAgentRunEventsQuery = z.infer<typeof listAgentRunEventsQuerySchema>;
+
+export const createAgentRunResponseDtoSchema = z
+  .object({
+    runId: z.string().uuid(),
+    status: agentRunStatusSchema,
+  })
+  .strict();
+
+export type CreateAgentRunResponseDto = z.infer<typeof createAgentRunResponseDtoSchema>;
+
+export const agentEventDtoSchema = z
+  .object({
+    eventId: z.string().uuid(),
+    runId: z.string().uuid(),
+    seq: z.number().int().min(1),
+    type: z.enum(AGENT_EVENT_TYPES),
+    schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
+    payload: agentEventPayloadSchema,
+    createdAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export type AgentEventDto = z.infer<typeof agentEventDtoSchema>;
+
+export const listAgentRunEventsResponseDtoSchema = z
+  .object({
+    runId: z.string().uuid(),
+    status: agentRunStatusSchema,
+    events: z.array(agentEventDtoSchema),
+    nextSeq: z.number().int().min(0),
+    hasMore: z.boolean(),
+  })
+  .strict();
+
+export type ListAgentRunEventsResponseDto = z.infer<typeof listAgentRunEventsResponseDtoSchema>;
+
+export function isTerminalAgentRunStatus(status: AgentRunStatus): boolean {
+  return status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
+}
+
+/**
+ * Concurrency cap applies strictly to active executing/queued runs (`QUEUED | RUNNING`).
+ * `WAITING_CLARIFICATION` runs are paused waiting for user input and MUST NOT consume
+ * concurrent active execution slots (`ADR-008`, `AI_AGENT_SPEC.md`).
+ */
+export function isActiveAgentRunStatus(status: AgentRunStatus): boolean {
+  return status === "QUEUED" || status === "RUNNING";
+}
+
+export interface AgentRunDetailsRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly userId: string | null;
+  readonly mode: AgentMode;
+  readonly status: AgentRunStatus;
+  readonly modelId: string | null;
+  readonly promptVersion: string | null;
+  readonly sanitizedContext: Readonly<Record<string, unknown>> | null;
+  readonly toolCalls: number;
+  readonly errorCode: string | null;
+  readonly startedAt: Date;
+  readonly endedAt: Date | null;
+}
+
+export interface AgentEventDetailsRecord {
+  readonly eventId: string;
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly seq: number;
+  readonly type: AgentEventType;
+  readonly schemaVersion: typeof AGENT_EVENT_SCHEMA_VERSION;
+  readonly payload: AgentEventPayload;
+  readonly createdAt: Date;
+}
+
+export interface BoundedAgentEventsSlice {
+  readonly events: readonly AgentEventDetailsRecord[];
+  readonly nextSeq: number;
+  readonly hasMore: boolean;
+}
+
+export interface CreateAgentRunPersistenceInput {
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly mode: AgentMode;
+  readonly promptVersion: string;
+  readonly sanitizedContext: Readonly<Record<string, unknown>>;
+  readonly initialProgressEvent: AgentProgressEventPayload;
+  readonly replyToRunId?: string;
+  readonly expectedResetEpoch: bigint;
+  readonly now: Date;
+}
+
+export interface CreateAgentRunPersistenceResult {
+  readonly run: AgentRunDetailsRecord;
+  readonly initialEvent: AgentEventDetailsRecord;
+  readonly supersededRunId: string | null;
+}
+
+export interface TransitionAgentRunStatusInput {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly fromStatuses: readonly AgentRunStatus[];
+  readonly toStatus: AgentRunStatus;
+  readonly endedAt?: Date | null;
+  readonly errorCode?: string | null;
+  readonly toolCalls?: number;
+  readonly sanitizedContext?: Readonly<Record<string, unknown>>;
+}
+
+export interface AgentRunPersistencePort {
+  createRunWithInitialEvent(
+    input: CreateAgentRunPersistenceInput,
+    tx?: TransactionScope,
+  ): Promise<CreateAgentRunPersistenceResult>;
+
+  findRunById(
+    workspaceId: string,
+    runId: string,
+    tx?: TransactionScope,
+  ): Promise<AgentRunDetailsRecord | null>;
+
+  /** Atomically transitions `QUEUED -> RUNNING` via CAS. Returns `false` if already claimed. */
+  claimQueuedRun(
+    workspaceId: string,
+    runId: string,
+    startedAt: Date,
+    tx?: TransactionScope,
+  ): Promise<boolean>;
+
+  transitionRunStatus(
+    input: TransitionAgentRunStatusInput,
+    tx?: TransactionScope,
+  ): Promise<boolean>;
+
+  /**
+   * Serializes per-run sequence allocation via `SELECT ... FOR UPDATE` on `agent_runs`
+   * and inserts a Zod-validated `AgentEvent` with monotonic `seq = COALESCE(MAX(seq), 0) + 1`.
+   */
+  appendEvent(
+    workspaceId: string,
+    runId: string,
+    payload: AgentEventPayload,
+    tx?: TransactionScope,
+  ): Promise<AgentEventDetailsRecord>;
+
+  listEventsAfterSeq(
+    workspaceId: string,
+    runId: string,
+    afterSeq: number,
+    limit: number,
+    tx?: TransactionScope,
+  ): Promise<BoundedAgentEventsSlice>;
+
+  /**
+   * Fails stale `QUEUED | RUNNING` runs older than `staleThresholdMs` (recovery for non-durable
+   * runtime crashes) and returns the remaining active `QUEUED | RUNNING` run count for `(workspaceId, userId)`.
+   * Explicitly excludes `WAITING_CLARIFICATION`.
+   */
+  reapStaleActiveRunsAndCount(
+    workspaceId: string,
+    userId: string,
+    now: Date,
+    staleThresholdMs: number,
+    tx?: TransactionScope,
+  ): Promise<{
+    readonly reapedRunIds: readonly string[];
+    readonly activeCount: number;
+  }>;
+}
+
+export interface AgentRateLimitConsumeInput {
+  readonly key: string;
+  readonly limit: number;
+  readonly windowMs: number;
+  readonly now: Date;
+}
+
+export interface AgentRateLimitConsumeResult {
+  readonly allowed: boolean;
+  readonly count: number;
+  readonly limit: number;
+  readonly retryAfterSeconds: number;
+  readonly expiresAt: Date;
+}
+
+export interface AgentRateLimiterPort {
+  consumeFixedWindow(input: AgentRateLimitConsumeInput): Promise<AgentRateLimitConsumeResult>;
+}
+
+/**
+ * Optional Proposal creation port (`DG-CORE-07-C`).
+ * Bound to `null` in CORE-07 before CORE-09 implements `ProposalService`.
+ */
+export interface ProposalCreationPort {
+  createDraftProposalFromRecommendations(
+    actor: ActorContext,
+    input: {
+      readonly agentRunId: string;
+      readonly recommendationIds: readonly string[];
+      readonly correlationId: string;
+    },
+  ): Promise<{
+    readonly proposalId: string;
+    readonly version: number;
+    readonly itemCount: number;
+    readonly expiresAt: Date;
+    readonly status: ProposalStatus;
+  }>;
+}
+
+/**
+ * Post-`202` async execution scheduler (`DG-CORE-07-E`).
+ * Kept framework-agnostic so `packages/agent` has zero `next/server` imports.
+ */
+export interface AgentRunScheduler {
+  schedule(task: () => Promise<void>): void;
+}
+
+export interface AgentCatalogReadPort {
+  listCatalogProducts(
+    actor: ActorContext,
+    filter: {
+      readonly search?: string;
+      readonly connectionId?: string;
+      readonly limit?: number;
+    },
+  ): Promise<readonly ProductCatalogItemDto[]>;
+
+  listConnections(actor: ActorContext): Promise<readonly ConnectionDto[]>;
+
+  loadListingContexts(
+    workspaceId: string,
+    listingIds: readonly string[],
+  ): Promise<ReadonlyMap<string, RecommendationListingContext>>;
+}
+
+export type AgentRecommendationItemOutcome =
+  | {
+      readonly listingId: string;
+      readonly outcome: "READY";
+      readonly recommendation: PersistedPriceRecommendationRecord;
+      readonly targetAlreadyMet: boolean;
+    }
+  | {
+      readonly listingId: string;
+      readonly outcome: "REJECTED";
+      readonly errorCode: string;
+      readonly statusCode: number;
+      readonly message: string;
+      readonly details?: readonly { readonly field: string; readonly issue: string }[];
+    };
+
+export interface AgentRecommendationBatchResult {
+  readonly workspaceId: string;
+  readonly mode: PricingMode;
+  readonly items: readonly AgentRecommendationItemOutcome[];
+  readonly summary: {
+    readonly requestedCount: number;
+    readonly readyCount: number;
+    readonly rejectedCount: number;
+    readonly aggregatedMonthlyImpact: AggregatedMonthlyImpact;
+  };
+  readonly correlationId: string;
+}
+
+export interface AgentRecommendationPort {
+  generateRecommendations(
+    actor: ActorContext,
+    request: CreatePriceRecommendationsRequest,
+    options: { readonly correlationId: string },
+  ): Promise<AgentRecommendationBatchResult>;
+}
+
+/**
+ * Placeholder interface for CORE-08 Gemini integration.
+ * MUST remain `null` in CORE-07; zero `@google/genai` or LLM calls are permitted in CORE-07.
+ */
+export interface AgentGeminiGatewayPort {
+  readonly providerId: "gemini";
+}

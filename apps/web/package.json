@@ -10,6 +10,7 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
+    "@carilaba/agent": "0.1.0",
     "@carilaba/db": "0.1.0",
     "@carilaba/domain": "0.1.0",
     "@carilaba/integrations": "0.1.0",
