@@ -1,0 +1,672 @@
+import {
+  AGENT_EVENT_SCHEMA_VERSION,
+  AGENT_RUN_EXECUTION_BUDGET_MS,
+  AGENT_RUN_MAX_CONCURRENT_ACTIVE,
+  AGENT_RUN_RATE_LIMIT_MAX_REQUESTS,
+  AGENT_RUN_RATE_LIMIT_WINDOW_MS,
+  AGENT_RUN_STALE_ACTIVE_THRESHOLD_MS,
+  agentRunIdParamSchema,
+  AppError,
+  assertOwnerRole,
+  assertWorkspaceActiveForMutation,
+  createAgentRunRequestSchema,
+  DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
+  FIXED_WORKFLOW_PROMPT_VERSION,
+  fromZodError,
+  isGeminiConsentActive,
+  MAX_AGENT_EVENTS_PAGE_LIMIT,
+  toAppError,
+  type ActorContext,
+  type AgentCatalogReadPort,
+  type AgentGeminiGatewayPort,
+  type AgentRateLimiterPort,
+  type AgentRecommendationPort,
+  type AgentRunPersistencePort,
+  type AgentRunScheduler,
+  type AuditLogRepository,
+  type CreateAgentRunRequest,
+  type CreateAgentRunResponseDto,
+  type ListAgentRunEventsQuery,
+  type ListAgentRunEventsResponseDto,
+  type MvpToolName,
+  type ProposalCreationPort,
+  type UnitOfWork,
+} from "@carilaba/domain";
+
+import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
+import { executeFixedWorkflow } from "./workflows/margin-review";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_ERROR_EVENT_MESSAGE_LENGTH = 500;
+
+function toNullableUuid(value: string): string | null {
+  return UUID_PATTERN.test(value) ? value : null;
+}
+
+function clampErrorEventMessage(raw: string): string {
+  const normalized = raw.replace(/[\r\n\t]+/g, " ").trim();
+  if (normalized.length === 0) {
+    return "Terjadi kesalahan saat memproses permintaan Agent.";
+  }
+  if (normalized.length <= MAX_ERROR_EVENT_MESSAGE_LENGTH) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_ERROR_EVENT_MESSAGE_LENGTH - 3).trimEnd()}...`;
+}
+
+export interface AgentRunManagerDependencies {
+  readonly runRepo: AgentRunPersistencePort;
+  readonly rateLimiter: AgentRateLimiterPort;
+  readonly auditLogRepo: AuditLogRepository;
+  readonly unitOfWork: UnitOfWork;
+  readonly catalogPort: AgentCatalogReadPort;
+  readonly recommendationPort: AgentRecommendationPort;
+  /**
+   * Optional CORE-09 Proposal creation port (`DG-CORE-07-C`).
+   * MUST be `null` in CORE-07 before CORE-09 implements `ProposalService`.
+   */
+  readonly proposalCreationPort: ProposalCreationPort | null;
+  /**
+   * Placeholder CORE-08 Gemini gateway (`DG-CORE-07-D`).
+   * MUST be `null` in CORE-07; zero Gemini calls are made in CORE-07.
+   */
+  readonly geminiGateway: AgentGeminiGatewayPort | null;
+  readonly scheduler: AgentRunScheduler;
+  readonly now?: () => Date;
+  readonly executionBudgetMs?: number;
+  readonly staleActiveThresholdMs?: number;
+}
+
+/**
+ * CORE-07 Agent Run Lifecycle Manager (`T-CORE-07-AI`, `ADR-008`, hardened in `CP-06`).
+ *
+ * Guarantees:
+ * - Zero Next.js, Prisma, Redis, or Gemini SDK dependencies.
+ * - Workspace/Owner identity derived strictly from server `ActorContext`.
+ * - Mode Resolution Gate D: `AGENT` without consent -> `403 CONSENT_REQUIRED`;
+ *   `AGENT` with consent when `geminiGateway === null` -> `503 MODEL_UNAVAILABLE` (0 runs created).
+ * - Atomic PostgreSQL rate limiter (`15 req/min/user`, fail-closed) -> `429 RATE_LIMITED` + `Retry-After`.
+ * - Atomic per-user concurrency guard (max 2 active `QUEUED|RUNNING` runs across workspaces,
+ *   excluding `WAITING_CLARIFICATION`) + race-safe stale-run recovery (`>60s`) inside ONE transaction.
+ * - Live workspace `resetState` / `resetEpoch` revalidation before business execution (`CP06-F06`).
+ * - Cooperative `AbortController` + PostgreSQL `agent_runs` `FOR UPDATE` transactional fencing
+ *   so timed-out/failed runs cannot commit late recommendations (`CP06-F05`).
+ * - Atomic `failRunWithErrorEvent` + strict CAS return checking so terminal runs never receive
+ *   duplicate error events or misleading audit logs (`CP06-F02`, `CP06-F03`).
+ */
+export class AgentRunManager {
+  private readonly runRepo: AgentRunPersistencePort;
+  private readonly rateLimiter: AgentRateLimiterPort;
+  private readonly auditLogRepo: AuditLogRepository;
+  private readonly unitOfWork: UnitOfWork;
+  private readonly catalogPort: AgentCatalogReadPort;
+  private readonly recommendationPort: AgentRecommendationPort;
+  private readonly proposalCreationPort: ProposalCreationPort | null;
+  private readonly geminiGateway: AgentGeminiGatewayPort | null;
+  private readonly scheduler: AgentRunScheduler;
+  private readonly now: () => Date;
+  private readonly executionBudgetMs: number;
+  private readonly staleActiveThresholdMs: number;
+
+  constructor(deps: AgentRunManagerDependencies) {
+    this.runRepo = deps.runRepo;
+    this.rateLimiter = deps.rateLimiter;
+    this.auditLogRepo = deps.auditLogRepo;
+    this.unitOfWork = deps.unitOfWork;
+    this.catalogPort = deps.catalogPort;
+    this.recommendationPort = deps.recommendationPort;
+    this.proposalCreationPort = deps.proposalCreationPort;
+    this.geminiGateway = deps.geminiGateway;
+    this.scheduler = deps.scheduler;
+    this.now = deps.now ?? (() => new Date());
+    this.executionBudgetMs = deps.executionBudgetMs ?? AGENT_RUN_EXECUTION_BUDGET_MS;
+    this.staleActiveThresholdMs =
+      deps.staleActiveThresholdMs ?? AGENT_RUN_STALE_ACTIVE_THRESHOLD_MS;
+  }
+
+  private async verifyLiveWorkspaceForExecution(actor: ActorContext): Promise<void> {
+    let liveState;
+    try {
+      liveState = await this.runRepo.readLiveWorkspaceResetState(actor.workspaceId);
+    } catch {
+      throw new AppError({
+        code: "INTERNAL_ERROR",
+        message: "Gagal memverifikasi status workspace sebelum eksekusi Agent.",
+      });
+    }
+
+    if (!liveState) {
+      throw new AppError({
+        code: "NOT_FOUND",
+        message: "Workspace tidak ditemukan atau tidak lagi tersedia.",
+      });
+    }
+
+    if (liveState.resetState === "RESETTING") {
+      throw new AppError({
+        code: "RESET_BUSY",
+        message: "Workspace sedang dalam proses reset. Eksekusi Agent dihentikan.",
+      });
+    }
+
+    if (liveState.resetState === "RESET_FAILED") {
+      throw new AppError({
+        code: "RESET_FAILED",
+        message: "Workspace diblokir karena reset sebelumnya belum selesai.",
+      });
+    }
+
+    if (liveState.resetEpoch !== actor.resetEpoch) {
+      throw new AppError({
+        code: "RESET_EPOCH_MISMATCH",
+        message: "Data workspace telah di-reset sejak permintaan dikirim. Mulai permintaan baru.",
+      });
+    }
+  }
+
+  public async startRun(
+    actor: ActorContext,
+    rawRequest: unknown,
+    options: { readonly correlationId: string },
+  ): Promise<CreateAgentRunResponseDto> {
+    assertOwnerRole(actor);
+    assertWorkspaceActiveForMutation(actor);
+
+    const parsedBody = createAgentRunRequestSchema.safeParse(rawRequest);
+    if (!parsedBody.success) {
+      throw fromZodError(parsedBody.error, "Permintaan Agent tidak valid.");
+    }
+    const request = parsedBody.data;
+
+    // Mode Resolution Gate D (`ADR-008`): reject AGENT fail-closed BEFORE creating any run.
+    if (request.mode === "AGENT") {
+      if (!isGeminiConsentActive(actor)) {
+        throw new AppError({
+          code: "CONSENT_REQUIRED",
+          message:
+            "Persetujuan penggunaan AI (Gemini) belum diberikan atau telah dicabut. Aktifkan persetujuan terlebih dahulu atau gunakan mode Terpandu (FIXED).",
+        });
+      }
+      if (this.geminiGateway === null) {
+        throw new AppError({
+          code: "MODEL_UNAVAILABLE",
+          message:
+            "Mode AI (Gemini) belum tersedia pada fase ini. Gunakan mode Terpandu (FIXED) untuk menjalankan analisis deterministik.",
+        });
+      }
+      throw new AppError({
+        code: "MODEL_UNAVAILABLE",
+        message: "Mode AI (Gemini) belum diaktifkan pada fase CORE-07.",
+      });
+    }
+
+    const now = this.now();
+
+    // Atomic PostgreSQL fixed-window rate limiter (15 req/min/user, fail-closed).
+    const rateLimitResult = await this.rateLimiter.consumeFixedWindow({
+      key: `agent:runs:user:${actor.userId}`,
+      limit: AGENT_RUN_RATE_LIMIT_MAX_REQUESTS,
+      windowMs: AGENT_RUN_RATE_LIMIT_WINDOW_MS,
+      now,
+    });
+    if (!rateLimitResult.allowed) {
+      throw new AppError({
+        code: "RATE_LIMITED",
+        message: "Batas permintaan Agent (15 per menit) telah tercapai. Silakan coba lagi nanti.",
+        retryAfter: rateLimitResult.retryAfterSeconds,
+      });
+    }
+
+    const sanitizedContext: Record<string, unknown> = {
+      resetEpoch: actor.resetEpoch.toString(10),
+      workflowType: request.workflow?.type ?? "local_router",
+      correlationId: options.correlationId,
+      ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
+    };
+
+    // CP06-F01: Stale reaping, global per-user active cap (max 2), live workspace check,
+    // replyToRunId supersede, and QUEUED run + seq=1 event execute in ONE serialized transaction.
+    const created = await this.unitOfWork.runInTransaction(async (tx) => {
+      const run = await this.runRepo.createRunWithInitialEvent(
+        {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          mode: "FIXED",
+          userMessage: sanitizeUserMessageForStorage(request.message),
+          promptVersion: FIXED_WORKFLOW_PROMPT_VERSION,
+          sanitizedContext,
+          initialProgressEvent: {
+            type: "progress",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            stage: "plan",
+            status: "running",
+            message: "Permintaan diterima dan masuk antrean alur terpandu.",
+          },
+          replyToRunId: request.workflow?.replyToRunId,
+          expectedResetEpoch: actor.resetEpoch,
+          maxActiveRunsPerUser: AGENT_RUN_MAX_CONCURRENT_ACTIVE,
+          staleActiveThresholdMs: this.staleActiveThresholdMs,
+          now,
+        },
+        tx,
+      );
+
+      await this.auditLogRepo.append(
+        {
+          workspaceId: actor.workspaceId,
+          actorType: "USER",
+          actorId: actor.userId,
+          event: "AGENT_RUN_STARTED",
+          entityType: "agent_run",
+          entityId: run.run.id,
+          proposalId: null,
+          executionId: null,
+          version: null,
+          payloadRedacted: {
+            mode: "FIXED",
+            workflowType: request.workflow?.type ?? "local_router",
+            action: request.workflow?.action ?? null,
+            supersededRunId: run.supersededRunId,
+            reapedStaleRunCount: run.reapedRunIds.length,
+          },
+          correlationId: toNullableUuid(options.correlationId),
+          resetEpoch: actor.resetEpoch,
+        },
+        tx,
+      );
+
+      return run;
+    });
+
+    // Post-commit best-effort async dispatch (`DG-CORE-07-E`).
+    let responseStatus = created.run.status;
+    try {
+      this.scheduler.schedule(async () => {
+        await this.executeQueuedRun(
+          actor,
+          created.run.id,
+          request,
+          options.correlationId,
+          sanitizedContext,
+        );
+      });
+    } catch {
+      const failTime = this.now();
+      const safeEnd =
+        failTime.getTime() < created.run.startedAt.getTime() ? created.run.startedAt : failTime;
+      const failResult = await this.runRepo
+        .failRunWithErrorEvent({
+          workspaceId: actor.workspaceId,
+          runId: created.run.id,
+          fromStatuses: ["QUEUED", "RUNNING"],
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: "INTERNAL_ERROR",
+            message: "Gagal menjadwalkan eksekusi Agent. Silakan coba lagi.",
+            retryable: true,
+            fallbackAvailable: true,
+          },
+          endedAt: safeEnd,
+          errorCode: "INTERNAL_ERROR",
+        })
+        .catch(() => ({ transitioned: false }));
+
+      if (failResult.transitioned) {
+        responseStatus = "FAILED";
+        await this.auditLogRepo
+          .append({
+            workspaceId: actor.workspaceId,
+            actorType: "SYSTEM",
+            actorId: actor.userId,
+            event: "AGENT_RUN_FAILED",
+            entityType: "agent_run",
+            entityId: created.run.id,
+            proposalId: null,
+            executionId: null,
+            version: null,
+            payloadRedacted: {
+              mode: "FIXED",
+              errorCode: "INTERNAL_ERROR",
+              toolCallCount: 0,
+              failurePhase: "SCHEDULER_DISPATCH",
+            },
+            correlationId: toNullableUuid(options.correlationId),
+            resetEpoch: actor.resetEpoch,
+          })
+          .catch(() => undefined);
+      } else {
+        const currentRun = await this.runRepo
+          .findRunById(actor.workspaceId, created.run.id)
+          .catch(() => null);
+        if (currentRun) {
+          responseStatus = currentRun.status;
+        }
+      }
+    }
+
+    return {
+      runId: created.run.id,
+      status: responseStatus,
+    };
+  }
+
+  public async executeQueuedRun(
+    actor: ActorContext,
+    runId: string,
+    request: CreateAgentRunRequest,
+    correlationId: string,
+    initialSanitizedContext: Readonly<Record<string, unknown>> = {
+      resetEpoch: actor.resetEpoch.toString(10),
+      workflowType: request.workflow?.type ?? "local_router",
+      correlationId,
+      ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
+    },
+  ): Promise<void> {
+    const startedAt = this.now();
+    const claimed = await this.runRepo.claimQueuedRun(actor.workspaceId, runId, startedAt);
+    if (!claimed) {
+      return;
+    }
+
+    const toolCallRecords: Array<{
+      readonly toolName: MvpToolName;
+      readonly status: "done" | "failed";
+      readonly at: string;
+    }> = [];
+
+    const deadlineMs = startedAt.getTime() + this.executionBudgetMs;
+    const abortController = new AbortController();
+    let timerHandle: ReturnType<typeof setTimeout> | null = null;
+    let finalized = false;
+    let executionTimedOut = false;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerHandle = setTimeout(() => {
+        executionTimedOut = true;
+        abortController.abort();
+        reject(
+          new AppError({
+            code: "INTERNAL_ERROR",
+            message: "Batas waktu eksekusi Agent (30 detik) terlampaui.",
+          }),
+        );
+      }, this.executionBudgetMs);
+    });
+
+    const checkDeadline = (): void => {
+      if (abortController.signal.aborted || this.now().getTime() > deadlineMs) {
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
+        throw new AppError({
+          code: "INTERNAL_ERROR",
+          message: "Batas waktu eksekusi Agent (30 detik) terlampaui.",
+        });
+      }
+    };
+
+    try {
+      // CP06-F06: Revalidate authoritative workspace reset state & epoch before any business work.
+      await Promise.race([this.verifyLiveWorkspaceForExecution(actor), timeoutPromise]);
+      checkDeadline();
+
+      const outcome = await Promise.race([
+        executeFixedWorkflow({
+          actor,
+          runId,
+          request,
+          correlationId,
+          catalogPort: this.catalogPort,
+          recommendationPort: this.recommendationPort,
+          proposalCreationPort: this.proposalCreationPort,
+          emitEvent: async (payload) => {
+            checkDeadline();
+            await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
+          },
+          recordToolCall: (toolName, status) => {
+            toolCallRecords.push({
+              toolName,
+              status,
+              at: this.now().toISOString(),
+            });
+          },
+          checkDeadline,
+          signal: abortController.signal,
+          verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
+        }),
+        timeoutPromise,
+      ]);
+
+      const finishedAt = this.now();
+      const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
+
+      let transitioned: boolean;
+      if (outcome.finalStatus === "WAITING_CLARIFICATION") {
+        // CP06-F07: Preserve prior sanitizedContext and pin trusted resetEpoch separately.
+        const mergedContext: Record<string, unknown> = {
+          ...initialSanitizedContext,
+          ...(outcome.clarificationContext ?? {}),
+          resetEpoch: actor.resetEpoch.toString(10),
+        };
+        transitioned = await this.runRepo.transitionRunStatus({
+          workspaceId: actor.workspaceId,
+          runId,
+          fromStatuses: ["RUNNING"],
+          toStatus: "WAITING_CLARIFICATION",
+          endedAt: null,
+          toolCallRecords,
+          sanitizedContext: mergedContext,
+        });
+      } else {
+        transitioned = await this.runRepo.transitionRunStatus({
+          workspaceId: actor.workspaceId,
+          runId,
+          fromStatuses: ["RUNNING"],
+          toStatus: "COMPLETED",
+          endedAt: safeEndedAt,
+          toolCallRecords,
+        });
+      }
+
+      finalized = true;
+
+      // CP06-F03: Emit completion audit log ONLY when CAS actually won the lifecycle transition.
+      if (transitioned) {
+        await this.auditLogRepo
+          .append({
+            workspaceId: actor.workspaceId,
+            actorType: "SYSTEM",
+            actorId: actor.userId,
+            event:
+              outcome.finalStatus === "WAITING_CLARIFICATION"
+                ? "AGENT_RUN_WAITING_CLARIFICATION"
+                : "AGENT_RUN_COMPLETED",
+            entityType: "agent_run",
+            entityId: runId,
+            proposalId: null,
+            executionId: null,
+            version: null,
+            payloadRedacted: {
+              mode: "FIXED",
+              finalStatus: outcome.finalStatus,
+              toolCallCount: toolCallRecords.length,
+            },
+            correlationId: toNullableUuid(correlationId),
+            resetEpoch: actor.resetEpoch,
+          })
+          .catch(() => undefined);
+      }
+    } catch (error) {
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
+      const appError = toAppError(error);
+      const finishedAt = this.now();
+      const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
+
+      if (executionTimedOut) {
+        const completedWithPersistedRecommendations = await this.runRepo
+          .completeTimedOutRunWithPersistedRecommendations({
+            workspaceId: actor.workspaceId,
+            runId,
+            fromStatuses: ["RUNNING"],
+            endedAt: safeEndedAt,
+            toolCallRecords,
+          })
+          .catch(() => false);
+
+        if (completedWithPersistedRecommendations) {
+          finalized = true;
+          await this.auditLogRepo
+            .append({
+              workspaceId: actor.workspaceId,
+              actorType: "SYSTEM",
+              actorId: actor.userId,
+              event: "AGENT_RUN_COMPLETED",
+              entityType: "agent_run",
+              entityId: runId,
+              proposalId: null,
+              executionId: null,
+              version: null,
+              payloadRedacted: {
+                mode: "FIXED",
+                finalStatus: "COMPLETED",
+                completionReason: "PERSISTED_RECOMMENDATIONS_AFTER_TIMEOUT",
+                toolCallCount: toolCallRecords.length,
+              },
+              correlationId: toNullableUuid(correlationId),
+              resetEpoch: actor.resetEpoch,
+            })
+            .catch(() => undefined);
+          return;
+        }
+      }
+
+      // CP06-F02 + CP06-F03: Atomic check-non-terminal + append clamped error + FAILED transition.
+      // Never emits duplicate error events or misleading audit logs if run was already terminal.
+      const failResult = await this.runRepo
+        .failRunWithErrorEvent({
+          workspaceId: actor.workspaceId,
+          runId,
+          fromStatuses: ["QUEUED", "RUNNING"],
+          errorEvent: {
+            type: "error",
+            schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+            code: appError.code,
+            message: clampErrorEventMessage(appError.message),
+            retryable: appError.statusCode >= 500 || appError.code === "RATE_LIMITED",
+            fallbackAvailable: true,
+          },
+          endedAt: safeEndedAt,
+          errorCode: appError.code,
+          toolCallRecords,
+        })
+        .catch(() => ({ transitioned: false }));
+
+      finalized = true;
+
+      if (failResult.transitioned) {
+        await this.auditLogRepo
+          .append({
+            workspaceId: actor.workspaceId,
+            actorType: "SYSTEM",
+            actorId: actor.userId,
+            event: "AGENT_RUN_FAILED",
+            entityType: "agent_run",
+            entityId: runId,
+            proposalId: null,
+            executionId: null,
+            version: null,
+            payloadRedacted: {
+              mode: "FIXED",
+              errorCode: appError.code,
+              toolCallCount: toolCallRecords.length,
+            },
+            correlationId: toNullableUuid(correlationId),
+            resetEpoch: actor.resetEpoch,
+          })
+          .catch(() => undefined);
+      }
+    } finally {
+      if (timerHandle !== null) {
+        clearTimeout(timerHandle);
+      }
+      if (!finalized) {
+        const fallbackEnd = this.now();
+        const safeEndedAt = fallbackEnd.getTime() < startedAt.getTime() ? startedAt : fallbackEnd;
+        await this.runRepo
+          .failRunWithErrorEvent({
+            workspaceId: actor.workspaceId,
+            runId,
+            fromStatuses: ["QUEUED", "RUNNING"],
+            errorEvent: {
+              type: "error",
+              schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+              code: "INTERNAL_ERROR",
+              message: "Eksekusi Agent dihentikan secara tidak terduga.",
+              retryable: true,
+              fallbackAvailable: true,
+            },
+            endedAt: safeEndedAt,
+            errorCode: "INTERNAL_ERROR",
+            toolCallRecords,
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  public async pollRunEvents(
+    actor: ActorContext,
+    rawRunId: string,
+    query: ListAgentRunEventsQuery,
+  ): Promise<ListAgentRunEventsResponseDto> {
+    assertOwnerRole(actor);
+
+    const parsedRunId = agentRunIdParamSchema.safeParse(rawRunId);
+    if (!parsedRunId.success) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "ID Agent run tidak valid.",
+        details: [{ field: "id", issue: "invalid_uuid" }],
+      });
+    }
+
+    const run = await this.runRepo.findRunById(actor.workspaceId, parsedRunId.data);
+    if (!run) {
+      throw new AppError({
+        code: "NOT_FOUND",
+        message: "Agent run tidak ditemukan.",
+      });
+    }
+
+    const safeAfter = Number.isSafeInteger(query.after) && query.after >= 0 ? query.after : 0;
+    const safeLimit =
+      Number.isSafeInteger(query.limit) && query.limit >= 1
+        ? Math.min(query.limit, MAX_AGENT_EVENTS_PAGE_LIMIT)
+        : DEFAULT_AGENT_EVENTS_PAGE_LIMIT;
+
+    const slice = await this.runRepo.listEventsPageAfterSeq(
+      actor.workspaceId,
+      run.id,
+      safeAfter,
+      safeLimit,
+    );
+
+    return {
+      runId: run.id,
+      status: run.status,
+      events: slice.events.map((evt) => ({
+        eventId: evt.eventId,
+        runId: evt.runId,
+        seq: evt.seq,
+        type: evt.type,
+        schemaVersion: evt.schemaVersion,
+        payload: evt.payload,
+        createdAt: evt.createdAt.toISOString(),
+      })),
+      nextSeq: slice.nextSeq,
+      hasMore: slice.hasMore,
+    };
+  }
+}

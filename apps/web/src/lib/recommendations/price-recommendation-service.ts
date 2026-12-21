@@ -50,6 +50,8 @@ export interface GeneratePriceRecommendationsOptions {
    * fabricating provider constraints, while wired runtimes automatically validate live constraints.
    */
   readonly requireProviderConstraints?: boolean;
+  /** Cooperative cancellation signal checked before provider calls and DB commit (`CP06-F05`). */
+  readonly signal?: AbortSignal;
 }
 
 export type PersistedListingRecommendationItem =
@@ -148,6 +150,17 @@ export class PriceRecommendationService {
       request.listingIds,
     );
 
+    const assertNotAborted = (): void => {
+      if (options.signal?.aborted) {
+        throw new AppError({
+          code: "INTERNAL_ERROR",
+          message: "Batas waktu eksekusi rekomendasi terlampaui sebelum penyimpanan.",
+        });
+      }
+    };
+
+    assertNotAborted();
+
     // Enrich loaded active contexts with read-only provider price constraints when adapter is wired
     const enrichedContexts = new Map<string, RecommendationListingContext>();
     const adapterRejections = new Map<
@@ -171,6 +184,7 @@ export class PriceRecommendationService {
         ctx.connection.status === "CONNECTED" &&
         ctx.listing.status === "ACTIVE"
       ) {
+        assertNotAborted();
         if (!ctx.connection.capabilities.includes("GET_PRICE")) {
           if (options.requireProviderConstraints) {
             adapterRejections.set(listingId, {
@@ -275,6 +289,8 @@ export class PriceRecommendationService {
         });
       }
     }
+
+    assertNotAborted();
 
     const persistedRecords = await this.unitOfWork.runInTransaction(async (tx) => {
       const saved =

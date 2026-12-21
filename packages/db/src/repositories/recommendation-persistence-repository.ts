@@ -433,6 +433,40 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
     const created: PersistedPriceRecommendationRecord[] = [];
 
     try {
+      // CP06-F05 Transactional execution fencing: when recommendations belong to an AgentRun,
+      // lock the referenced `agent_runs` row FOR UPDATE and require `status = 'RUNNING'` inside
+      // the same transaction so timed-out/failed runs can never commit late recommendations.
+      const fencedRuns = new Map<
+        string,
+        { readonly workspaceId: string; readonly runId: string }
+      >();
+      for (const input of inputs) {
+        if (input.agentRunId !== null) {
+          fencedRuns.set(`${input.workspaceId}:${input.agentRunId}`, {
+            workspaceId: input.workspaceId,
+            runId: input.agentRunId,
+          });
+        }
+      }
+
+      for (const fence of fencedRuns.values()) {
+        const rows = await client.$queryRaw<Array<{ readonly status: string }>>`
+          SELECT status::text AS status
+          FROM agent_runs
+          WHERE workspace_id = ${fence.workspaceId}::uuid
+            AND id = ${fence.runId}::uuid
+          FOR UPDATE
+        `;
+        const runRow = rows[0];
+        if (!runRow || runRow.status !== "RUNNING") {
+          throw new AppError({
+            code: "VERSION_CONFLICT",
+            message:
+              "Agent run sudah tidak berada dalam status aktif (RUNNING); penyimpanan rekomendasi dibatalkan.",
+          });
+        }
+      }
+
       for (const input of inputs) {
         const row = await client.priceRecommendation.create({
           data: {
