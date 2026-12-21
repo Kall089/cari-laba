@@ -581,7 +581,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
             userId: input.userId,
             mode: input.mode,
             userMessage: input.userMessage ?? null,
-            modelId: null,
+            modelId: input.modelId ?? null,
             promptVersion: input.promptVersion,
             sanitizedContext: input.sanitizedContext as Prisma.InputJsonValue,
             toolCalls: [],

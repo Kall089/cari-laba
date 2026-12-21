@@ -31,3 +31,8 @@ export {
   PrismaIdempotencyRepository,
   PrismaRateLimitRepository,
 } from "./repositories/governance-repositories";
+export {
+  PrismaAgentBudgetLedgerRepository,
+  PrismaAgentToolReadRepository,
+  PrismaGeminiConsentRepository,
+} from "./repositories/agent-mode-repositories";

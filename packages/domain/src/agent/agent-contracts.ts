@@ -519,6 +519,7 @@ export interface CreateAgentRunPersistenceInput {
   readonly workspaceId: string;
   readonly userId: string;
   readonly mode: AgentMode;
+  readonly modelId?: string | null;
   readonly userMessage?: string | null;
   readonly promptVersion: string;
   readonly sanitizedContext: Readonly<Record<string, unknown>>;
@@ -810,9 +811,85 @@ export interface AgentRecommendationPort {
 }
 
 /**
- * Placeholder interface for CORE-08 Gemini integration.
- * MUST remain `null` in CORE-07; zero `@google/genai` or LLM calls are permitted in CORE-07.
+ * Framework-agnostic Gemini Model Gateway port (`CORE-08`, `ADR-009`, `DG-CORE-08-D`).
+ * Bound to `null` when Gemini is unconfigured (`GEMINI_API_KEY` absent), failing closed with
+ * `503 MODEL_UNAVAILABLE` (`ADR-008` `DG-CORE-07-D`).
  */
+export interface GeminiFunctionDeclaration {
+  readonly name: MvpToolName;
+  readonly description: string;
+  readonly parametersJsonSchema: Readonly<Record<string, unknown>>;
+}
+
+export type GeminiTurnPart =
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "function_call";
+      readonly callId?: string;
+      readonly name: string;
+      readonly args: unknown;
+      /**
+       * Opaque provider signature (`thoughtSignature`) echoed back verbatim on multi-turn
+       * Gemini function-calling responses when present; never interpreted as business data.
+       */
+      readonly thoughtSignature?: string;
+    }
+  | {
+      readonly kind: "function_response";
+      readonly callId?: string;
+      readonly name: MvpToolName;
+      readonly response: Readonly<Record<string, unknown>>;
+    };
+
+export interface GeminiConversationContent {
+  readonly role: "user" | "model";
+  readonly parts: readonly GeminiTurnPart[];
+}
+
+export interface GeminiPricingSnapshotConfig {
+  readonly pricingVersion: string;
+  readonly provider: "google-gemini";
+  readonly modelId: string;
+  readonly inputPricePerMillionMicroUsd: bigint;
+  readonly outputPricePerMillionMicroUsd: bigint;
+  readonly status: "APPROVED" | "DRAFT" | "RETIRED";
+}
+
+export interface GeminiModelGenerateRequest {
+  readonly modelId: string;
+  readonly systemInstruction: string;
+  readonly contents: readonly GeminiConversationContent[];
+  readonly tools: readonly GeminiFunctionDeclaration[];
+  readonly maxOutputTokens: number;
+  readonly temperature: 0;
+}
+
+export interface GeminiUsageReport {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly thoughtsTokens: number;
+  readonly totalBillableOutputTokens: number;
+  readonly providerRequestId: string | null;
+}
+
+export interface GeminiModelTurnResponse {
+  readonly modelId: string;
+  readonly finishReason: string | null;
+  readonly parts: readonly GeminiTurnPart[];
+  readonly usage: GeminiUsageReport;
+}
+
 export interface AgentGeminiGatewayPort {
   readonly providerId: "gemini";
+  readonly modelId: string;
+  readonly pricing: GeminiPricingSnapshotConfig;
+  isCircuitOpen?(): boolean;
+  countInputTokens?(
+    request: GeminiModelGenerateRequest,
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<number | null>;
+  generateTurn(
+    request: GeminiModelGenerateRequest,
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<GeminiModelTurnResponse>;
 }
