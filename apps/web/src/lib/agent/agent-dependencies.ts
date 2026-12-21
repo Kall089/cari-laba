@@ -39,6 +39,7 @@ import {
   getDefaultCatalogDependencies,
   type FullCatalogRouteDependencies,
 } from "@/lib/catalog/dependencies";
+import { createProposalDependencies } from "@/lib/proposals/dependencies";
 
 import { NextAfterAgentRunScheduler } from "./scheduler";
 
@@ -52,7 +53,7 @@ export interface CreateAgentDependenciesOptions {
   readonly auth?: AuthRequestDependencies;
   readonly catalogDeps?: FullCatalogRouteDependencies;
   readonly scheduler?: AgentRunScheduler;
-  /** Bound to `null` before CORE-09 implements `ProposalService` (`DG-CORE-07-C` / `DG-CORE-08-C`). */
+  /** Wired to CORE-09 `ProposalService` by default (`ADR-010`). Tests may explicitly pass `null`. */
   readonly proposalCreationPort?: ProposalCreationPort | null;
   /** Optional override for tests; when omitted, constructed from `GEMINI_API_KEY` or `null` if unset. */
   readonly geminiGateway?: AgentGeminiGatewayPort | null;
@@ -243,7 +244,14 @@ export function createAgentDependencies(
     unitOfWork,
     catalogPort,
     recommendationPort,
-    proposalCreationPort: options.proposalCreationPort ?? null,
+    proposalCreationPort:
+      options.proposalCreationPort !== undefined
+        ? options.proposalCreationPort
+        : createProposalDependencies({
+            prisma,
+            auth,
+            ...(options.now ? { now: options.now } : {}),
+          }).proposalService,
     geminiGateway: resolvedGateway,
     consentPort: consentRepo,
     budgetLedgerPort: budgetLedgerRepo,
