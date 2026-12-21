@@ -477,6 +477,51 @@ describe("CP-03 deterministic margin_review workflow", () => {
     }
   });
 
+  it("CP12-F01: discloses an incomplete catalog when the read cap is reached without matches", async () => {
+    const { recommendationPort } = makePorts();
+    let pageNumber = 0;
+    const catalogPort: AgentCatalogReadPort = {
+      listConnections: vi.fn().mockResolvedValue([]),
+      listCatalogProducts: vi.fn().mockResolvedValue([]),
+      listCatalogProductsPage: vi.fn(async () => {
+        pageNumber += 1;
+        return {
+          items: [],
+          nextCursor: `page-${pageNumber}`,
+          hasMore: true,
+        };
+      }),
+      loadListingContexts: vi.fn().mockResolvedValue(new Map()),
+    };
+    const events: AgentEventPayload[] = [];
+
+    const outcome = await executeFixedWorkflow({
+      actor: ACTOR,
+      runId: RUN_ID,
+      request: { message: "Cek margin produk", mode: "FIXED" },
+      correlationId: "corr-catalog-truncated-no-match",
+      catalogPort,
+      recommendationPort,
+      proposalCreationPort: null,
+      emitEvent: async (event) => {
+        events.push(event);
+      },
+      recordToolCall: () => {},
+      checkDeadline: () => {},
+    });
+
+    expect(outcome.finalStatus).toBe("COMPLETED");
+    expect(catalogPort.listCatalogProductsPage).toHaveBeenCalledTimes(20);
+    const summary = events.find((event) => event.type === "response_summary");
+    expect(summary?.type).toBe("response_summary");
+    if (summary?.type === "response_summary") {
+      expect(summary.facts.catalogTruncated).toBe(true);
+      expect(summary.title).toContain("Belum Lengkap");
+      expect(summary.body).toContain("hasil bersifat parsial");
+      expect(summary.body).toContain("bagian katalog yang diperiksa");
+    }
+  });
+
   it("CP08-F01 + CP08-F02: follows cursor pagination beyond 100 products, expands hasMoreListings (>10 variants), rejects repeated cursors, and excludes ARCHIVED/INACTIVE/UNMAPPED entities", async () => {
     const { recommendationPort } = makePorts();
     const PROD_P2_ID = "e1111111-1111-4111-8111-111111111111";

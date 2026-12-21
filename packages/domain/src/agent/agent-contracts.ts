@@ -256,6 +256,23 @@ export function validateAgentEventPayload(
   return parsed.data;
 }
 
+/**
+ * Truthful fallback summary when a recommendation transaction commits before its Agent run times
+ * out. The recommendation rows remain available for review, while the missing full analysis is
+ * disclosed explicitly and no numeric claim is made without its original workflow summary.
+ */
+export function createPersistedRecommendationTimeoutSummaryEvent(): AgentResponseSummaryEventPayload {
+  return {
+    type: "response_summary",
+    schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+    templateId: "recommendation_ready",
+    title: "Rekomendasi Tersimpan",
+    body: "Batas waktu tercapai setelah rekomendasi berhasil disimpan. Rekomendasi tetap tersedia untuk ditinjau, tetapi ringkasan analisis belum selesai.",
+    facts: { persistedRecommendations: true, analysisSummaryComplete: false },
+    disclaimers: ["Ringkasan hasil Agent tidak lengkap karena batas waktu eksekusi."],
+  };
+}
+
 export const marginReviewWorkflowInputSchema = z
   .object({
     type: z.literal("margin_review"),
@@ -546,6 +563,14 @@ export interface FailAgentRunWithErrorInput {
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
 }
 
+export interface CompleteTimedOutAgentRunInput {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly fromStatuses: readonly AgentRunStatus[];
+  readonly endedAt: Date;
+  readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+}
+
 export interface LiveWorkspaceResetSnapshot {
   readonly resetState: WorkspaceResetState;
   readonly resetEpoch: bigint;
@@ -595,6 +620,15 @@ export interface AgentRunPersistencePort {
     input: FailAgentRunWithErrorInput,
     tx?: TransactionScope,
   ): Promise<{ readonly transitioned: boolean }>;
+
+  /**
+   * Atomically completes a timed-out run with a truthful fallback summary if its recommendation
+   * rows already committed. Returns false when no recommendation side effect committed.
+   */
+  completeTimedOutRunWithPersistedRecommendations(
+    input: CompleteTimedOutAgentRunInput,
+    tx?: TransactionScope,
+  ): Promise<boolean>;
 
   /**
    * Serializes per-run sequence allocation via `SELECT ... FOR UPDATE` on `agent_runs`

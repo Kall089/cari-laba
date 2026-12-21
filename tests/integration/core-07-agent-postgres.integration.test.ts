@@ -8,12 +8,17 @@ import {
   PrismaRateLimitRepository,
   PrismaUnitOfWork,
 } from "@carilaba/db";
+import { AgentRunManager } from "@carilaba/agent";
 import {
   AGENT_EVENT_SCHEMA_VERSION,
   AppError,
   createAgentRunResponseDtoSchema,
   listAgentRunEventsResponseDtoSchema,
   type ActorContext,
+  type AgentCatalogReadPort,
+  type AgentRecommendationPort,
+  type AuditLogRepository,
+  type UnitOfWork,
 } from "@carilaba/domain";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -916,6 +921,244 @@ describePg(
       expect(
         await prisma.priceRecommendation.count({ where: { agentRunId: postJson.runId } }),
       ).toBe(0);
+    });
+
+    it("CP09-F01 reproduction: a recommendation commit racing timeout must not leave a FAILED run with persisted recommendations", async () => {
+      const { actorA, catalog, catalogDeps } = await seedActorsAndCatalog();
+      const now = new Date("2026-12-21T08:00:00.000Z");
+      const created = await runRepo.createRunWithInitialEvent({
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        promptVersion: "fixed-margin-review-v1",
+        sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+        initialProgressEvent: {
+          type: "progress",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          stage: "plan",
+          status: "running",
+          message: "Start recommendation timeout race",
+        },
+        expectedResetEpoch: actorA.resetEpoch,
+        now,
+      });
+      expect(await runRepo.claimQueuedRun(actorA.workspaceId, created.run.id, now)).toBe(true);
+
+      let releaseCommit!: () => void;
+      let announcePersistenceReady!: () => void;
+      const commitBarrier = new Promise<void>((resolve) => {
+        releaseCommit = resolve;
+      });
+      const persistenceReady = new Promise<void>((resolve) => {
+        announcePersistenceReady = resolve;
+      });
+      const baseUnitOfWork = new PrismaUnitOfWork(prisma);
+      const gatedUnitOfWork: UnitOfWork = {
+        runInTransaction: (work) =>
+          baseUnitOfWork.runInTransaction(async (tx) => {
+            const result = await work(tx);
+            announcePersistenceReady();
+            await commitBarrier;
+            return result;
+          }),
+      };
+      const recommendationRepo = new PrismaPriceRecommendationRepository(prisma);
+      const gatedRecommendationService = new PriceRecommendationService({
+        recommendationRepo,
+        auditLogRepo: new PrismaAuditLogRepository(prisma),
+        unitOfWork: gatedUnitOfWork,
+        providerConstraintPort: null,
+      });
+
+      const persistPromise = gatedRecommendationService.generateRecommendations(
+        actorA,
+        {
+          listingIds: [catalog.listingA1Id],
+          pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+          provenance: { source: "FIXED_WORKFLOW", workflowConfigId: "margin_review_v1" },
+          agentRunId: created.run.id,
+        },
+        { correlationId: "corr-timeout-persist-race" },
+      );
+      await persistenceReady;
+
+      let timeoutTransitionSettled = false;
+      const timeoutTransition = runRepo
+        .completeTimedOutRunWithPersistedRecommendations({
+          workspaceId: actorA.workspaceId,
+          runId: created.run.id,
+          fromStatuses: ["RUNNING"],
+          endedAt: now,
+        })
+        .then((completed) => {
+          timeoutTransitionSettled = true;
+          return completed;
+        });
+
+      try {
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(timeoutTransitionSettled).toBe(false);
+      } finally {
+        releaseCommit();
+      }
+      await persistPromise;
+      expect(await timeoutTransition).toBe(true);
+
+      const finalRun = await runRepo.findRunById(actorA.workspaceId, created.run.id);
+      const persistedCount = await prisma.priceRecommendation.count({
+        where: { workspaceId: actorA.workspaceId, agentRunId: created.run.id },
+      });
+      expect(persistedCount).toBe(1);
+      expect(finalRun?.status).toBe("COMPLETED");
+      const events = await prisma.agentEvent.findMany({
+        where: { workspaceId: actorA.workspaceId, runId: created.run.id },
+        orderBy: { seq: "asc" },
+      });
+      expect(events.map((event) => event.seq)).toEqual([1, 2]);
+      expect(events[1]?.type).toBe("response_summary");
+      expect(events[1]?.payload).toMatchObject({
+        templateId: "recommendation_ready",
+        facts: { persistedRecommendations: true, analysisSummaryComplete: false },
+      });
+
+      const staleStartedAt = new Date(now.getTime() - 10 * 60_000);
+      const staleRun = await runRepo.createRunWithInitialEvent({
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        promptVersion: "fixed-margin-review-v1",
+        sanitizedContext: { resetEpoch: actorA.resetEpoch.toString(10) },
+        initialProgressEvent: {
+          type: "progress",
+          schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+          stage: "plan",
+          status: "running",
+          message: "Stale run after persisted recommendation",
+        },
+        expectedResetEpoch: actorA.resetEpoch,
+        now: staleStartedAt,
+      });
+      expect(
+        await runRepo.claimQueuedRun(actorA.workspaceId, staleRun.run.id, staleStartedAt),
+      ).toBe(true);
+      await catalogDeps.recommendationService.generateRecommendations(
+        actorA,
+        {
+          listingIds: [catalog.listingA1Id],
+          pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
+          provenance: { source: "FIXED_WORKFLOW", workflowConfigId: "margin_review_v1" },
+          agentRunId: staleRun.run.id,
+        },
+        { correlationId: "corr-stale-persisted-recommendation" },
+      );
+      const recovery = await runRepo.reapStaleActiveRunsAndCount(
+        actorA.workspaceId,
+        actorA.userId,
+        now,
+        60_000,
+      );
+      expect(recovery.reapedRunIds).toContain(staleRun.run.id);
+      const recoveredStaleRun = await runRepo.findRunById(actorA.workspaceId, staleRun.run.id);
+      expect(recoveredStaleRun?.status).toBe("COMPLETED");
+      const staleEvents = await prisma.agentEvent.findMany({
+        where: { workspaceId: actorA.workspaceId, runId: staleRun.run.id },
+        orderBy: { seq: "asc" },
+      });
+      expect(staleEvents.at(-1)?.type).toBe("response_summary");
+    });
+
+    it("CP11-F01: rolls back the accepted run and initial event when its start audit cannot be written", async () => {
+      const { actorA } = await seedActorsAndCatalog();
+      const auditLogRepo: AuditLogRepository = {
+        append: vi.fn(async () => {
+          throw new Error("audit store unavailable");
+        }),
+        listByWorkspace: vi.fn(),
+      };
+      const catalogPort: AgentCatalogReadPort = {
+        listConnections: vi.fn(async () => []),
+        listCatalogProducts: vi.fn(async () => []),
+        loadListingContexts: vi.fn(async () => new Map()),
+      };
+      const recommendationPort: AgentRecommendationPort = {
+        generateRecommendations: vi.fn(),
+      };
+      const schedule = vi.fn();
+      const manager = new AgentRunManager({
+        runRepo,
+        rateLimiter: new PrismaRateLimitRepository(prisma),
+        auditLogRepo,
+        unitOfWork: new PrismaUnitOfWork(prisma),
+        catalogPort,
+        recommendationPort,
+        proposalCreationPort: null,
+        geminiGateway: null,
+        scheduler: { schedule },
+      });
+
+      await expect(
+        manager.startRun(
+          actorA,
+          { message: "Halo", mode: "FIXED" },
+          { correlationId: "corr-audit-write-failure" },
+        ),
+      ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+
+      expect(
+        await prisma.agentRun.count({
+          where: { workspaceId: actorA.workspaceId, userId: actorA.userId },
+        }),
+      ).toBe(0);
+      expect(await prisma.agentEvent.count({ where: { workspaceId: actorA.workspaceId } })).toBe(0);
+      expect(schedule).not.toHaveBeenCalled();
+    });
+
+    it("CP11-F01: reports the persisted terminal status when post-commit scheduling fails", async () => {
+      const { actorA } = await seedActorsAndCatalog();
+      const schedule = vi.fn(() => {
+        throw new Error("request context unavailable");
+      });
+      const manager = new AgentRunManager({
+        runRepo,
+        rateLimiter: new PrismaRateLimitRepository(prisma),
+        auditLogRepo: new PrismaAuditLogRepository(prisma),
+        unitOfWork: new PrismaUnitOfWork(prisma),
+        catalogPort: {
+          listConnections: vi.fn(async () => []),
+          listCatalogProducts: vi.fn(async () => []),
+          loadListingContexts: vi.fn(async () => new Map()),
+        },
+        recommendationPort: { generateRecommendations: vi.fn() },
+        proposalCreationPort: null,
+        geminiGateway: null,
+        scheduler: { schedule },
+      });
+
+      const response = await manager.startRun(
+        actorA,
+        { message: "Halo", mode: "FIXED" },
+        { correlationId: "corr-scheduler-failure" },
+      );
+      const persistedRun = await runRepo.findRunById(actorA.workspaceId, response.runId);
+      const persistedEvents = await prisma.agentEvent.findMany({
+        where: { workspaceId: actorA.workspaceId, runId: response.runId },
+        orderBy: { seq: "asc" },
+      });
+      const persistedAuditEvents = await prisma.auditLog.findMany({
+        where: { workspaceId: actorA.workspaceId, entityId: response.runId },
+        orderBy: { createdAt: "asc" },
+      });
+
+      expect(schedule).toHaveBeenCalledOnce();
+      expect(persistedRun?.status).toBe("FAILED");
+      expect(response.status).toBe("FAILED");
+      expect(persistedEvents.map((event) => event.seq)).toEqual([1, 2]);
+      expect(persistedEvents[1]?.type).toBe("error");
+      expect(persistedAuditEvents.map((event) => event.event)).toEqual([
+        "AGENT_RUN_STARTED",
+        "AGENT_RUN_FAILED",
+      ]);
     });
   },
 );

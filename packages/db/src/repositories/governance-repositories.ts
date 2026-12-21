@@ -3,6 +3,7 @@ import {
   AGENT_EVENT_SCHEMA_VERSION,
   AGENT_EVENT_TYPES,
   AppError,
+  createPersistedRecommendationTimeoutSummaryEvent,
   DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
   isAppError,
   isTerminalAgentRunStatus,
@@ -27,6 +28,7 @@ import {
   type BudgetPeriodRecord,
   type CreateAgentRunPersistenceInput,
   type CreateAgentRunPersistenceResult,
+  type CompleteTimedOutAgentRunInput,
   type CursorPageRequest,
   type CursorPageResult,
   type FailAgentRunWithErrorInput,
@@ -389,6 +391,18 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     const reapedRunIds: string[] = [];
     for (const stale of staleRows) {
       const safeEndedAt = now.getTime() < stale.started_at.getTime() ? stale.started_at : now;
+
+      const completedWithPersistedRecommendations =
+        await this.completeTimedOutRunWithPersistedRecommendationsWithClient(client, {
+          workspaceId: stale.workspace_id,
+          runId: stale.id,
+          fromStatuses: ["QUEUED", "RUNNING"],
+          endedAt: safeEndedAt,
+        });
+      if (completedWithPersistedRecommendations) {
+        reapedRunIds.push(stale.id);
+        continue;
+      }
 
       // Append error event FIRST while locked row is still non-terminal (`CP06-F02`),
       // then CAS transition with explicit `startedAt <= cutoff` predicate (`CP06-F04`).
@@ -761,6 +775,88 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
 
         return { transitioned: true };
       });
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  private async completeTimedOutRunWithPersistedRecommendationsWithClient(
+    client: PrismaClientOrTransaction,
+    input: CompleteTimedOutAgentRunInput,
+  ): Promise<boolean> {
+    const locked = await client.$queryRaw<LockedRunStatusRow[]>`
+      SELECT id, status::text AS status, started_at
+      FROM agent_runs
+      WHERE workspace_id = ${input.workspaceId}::uuid
+        AND id = ${input.runId}::uuid
+      FOR UPDATE
+    `;
+    const row = locked[0];
+    if (!row || !input.fromStatuses.includes(row.status as AgentRunStatus)) {
+      return false;
+    }
+
+    const recommendationCount = await client.priceRecommendation.count({
+      where: {
+        workspaceId: input.workspaceId,
+        agentRunId: input.runId,
+      },
+    });
+    if (recommendationCount === 0) {
+      return false;
+    }
+
+    const safeEndedAt =
+      row.started_at && input.endedAt.getTime() < row.started_at.getTime()
+        ? row.started_at
+        : input.endedAt;
+    await this.appendEventWithClient(
+      client,
+      input.workspaceId,
+      input.runId,
+      validateAgentEventPayload(
+        "response_summary",
+        createPersistedRecommendationTimeoutSummaryEvent(),
+      ),
+      safeEndedAt,
+    );
+
+    const data: Prisma.AgentRunUpdateManyMutationInput = {
+      status: "COMPLETED",
+      endedAt: safeEndedAt,
+      errorCode: null,
+    };
+    if (input.toolCallRecords !== undefined) {
+      data.toolCalls = input.toolCallRecords as unknown as Prisma.InputJsonValue;
+    }
+    const updated = await client.agentRun.updateMany({
+      where: {
+        workspaceId: input.workspaceId,
+        id: input.runId,
+        status: row.status as AgentRunStatus,
+      },
+      data,
+    });
+    if (updated.count !== 1) {
+      throw new AppError({
+        code: "VERSION_CONFLICT",
+        message: "Gagal menyelesaikan Agent run yang telah menyimpan rekomendasi.",
+      });
+    }
+    return true;
+  }
+
+  public async completeTimedOutRunWithPersistedRecommendations(
+    input: CompleteTimedOutAgentRunInput,
+    tx?: TransactionScope,
+  ): Promise<boolean> {
+    try {
+      return await this.runWithTx(tx, (client) =>
+        this.completeTimedOutRunWithPersistedRecommendationsWithClient(client, input),
+      );
     } catch (error) {
       if (isAppError(error)) {
         throw error;

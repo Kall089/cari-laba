@@ -5,6 +5,7 @@ import {
   PrismaAuditLogRepository,
   PrismaPriceRecommendationRepository,
   PrismaRateLimitRepository,
+  PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
 import type {
@@ -63,6 +64,7 @@ export function createAgentDependencies(
   const rateLimiter = new PrismaRateLimitRepository(prisma);
   const auditLogRepo = new PrismaAuditLogRepository(prisma);
   const recommendationRepo = new PrismaPriceRecommendationRepository(prisma);
+  const unitOfWork = new PrismaUnitOfWork(prisma);
 
   const catalogPort: AgentCatalogReadPort = {
     listCatalogProductsPage: async (actor, filter) => {
@@ -170,6 +172,7 @@ export function createAgentDependencies(
     runRepo,
     rateLimiter,
     auditLogRepo,
+    unitOfWork,
     catalogPort,
     recommendationPort,
     proposalCreationPort: options.proposalCreationPort ?? null,

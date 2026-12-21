@@ -15,6 +15,7 @@ import {
   type AgentRunDetailsRecord,
   type AgentRunPersistencePort,
   type AuditLogRepository,
+  type UnitOfWork,
 } from "@carilaba/domain";
 import { describe, expect, it, vi } from "vitest";
 
@@ -151,6 +152,7 @@ function makeHarness(options?: {
       eventsByRun.set(`${input.workspaceId}:${runId}`, [initialEvent]);
       return { run, initialEvent, supersededRunId: null, reapedRunIds: [] };
     }),
+    completeTimedOutRunWithPersistedRecommendations: vi.fn(async () => false),
     findRunById: vi.fn(async (wsId, id) => runs.get(`${wsId}:${id}`) ?? null),
     readLiveWorkspaceResetState: vi.fn(async () => ({
       resetState: "ACTIVE" as const,
@@ -265,10 +267,14 @@ function makeHarness(options?: {
   };
 
   const scheduler = new DeferredAgentRunScheduler();
+  const unitOfWork: UnitOfWork = {
+    runInTransaction: vi.fn(async (work) => work({ brand: "TransactionScope" })),
+  };
   const runManager = new AgentRunManager({
     runRepo,
     rateLimiter,
     auditLogRepo,
+    unitOfWork,
     catalogPort,
     recommendationPort,
     proposalCreationPort: null,

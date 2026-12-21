@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   AppError,
+  createPersistedRecommendationTimeoutSummaryEvent,
   type ActorContext,
   type AgentCatalogReadPort,
   type AgentEventDetailsRecord,
@@ -12,6 +13,7 @@ import {
   type AgentRunScheduler,
   type AuditLogRepository,
   type LiveWorkspaceResetSnapshot,
+  type UnitOfWork,
 } from "@carilaba/domain";
 
 import { AgentRunManager } from "./run-manager";
@@ -44,6 +46,9 @@ function makeInMemoryHarness(options?: {
   catalogError?: Error;
   liveWorkspaceState?: LiveWorkspaceResetSnapshot | null;
   liveWorkspaceError?: Error;
+  liveWorkspaceGate?: Promise<void>;
+  startAuditError?: Error;
+  completeTimeoutWithPersistedRecommendations?: boolean;
   forceTransitionFalse?: boolean;
   executionBudgetMs?: number;
   catalogDelayMs?: number;
@@ -52,6 +57,21 @@ function makeInMemoryHarness(options?: {
   const auditEvents: Array<{ event: string; payloadRedacted: Record<string, unknown> }> = [];
   let storedRun: AgentRunDetailsRecord | null = null;
   const tasks: Array<() => Promise<void>> = [];
+  const unitOfWork: UnitOfWork = {
+    runInTransaction: vi.fn(async (work) => {
+      const previousRun = storedRun;
+      const previousEventCount = events.length;
+      const previousAuditCount = auditEvents.length;
+      try {
+        return await work({ brand: "TransactionScope" });
+      } catch (error) {
+        storedRun = previousRun;
+        events.splice(previousEventCount);
+        auditEvents.splice(previousAuditCount);
+        throw error;
+      }
+    }),
+  };
 
   const runRepo: AgentRunPersistencePort = {
     createRunWithInitialEvent: vi.fn(async (input) => {
@@ -97,10 +117,38 @@ function makeInMemoryHarness(options?: {
         reapedRunIds: [],
       };
     }),
+    completeTimedOutRunWithPersistedRecommendations: vi.fn(async (input) => {
+      if (
+        !options?.completeTimeoutWithPersistedRecommendations ||
+        !storedRun ||
+        !input.fromStatuses.includes(storedRun.status)
+      ) {
+        return false;
+      }
+      const nextSeq = events.length + 1;
+      events.push({
+        eventId: `66666666-6666-4666-8666-${String(nextSeq).padStart(12, "0")}`,
+        workspaceId: input.workspaceId,
+        runId: input.runId,
+        seq: nextSeq,
+        type: "response_summary",
+        schemaVersion: 1,
+        payload: createPersistedRecommendationTimeoutSummaryEvent(),
+        createdAt: input.endedAt,
+      });
+      storedRun = {
+        ...storedRun,
+        status: "COMPLETED",
+        endedAt: input.endedAt,
+        errorCode: null,
+      };
+      return true;
+    }),
     findRunById: vi.fn(async (wsId, id) =>
       storedRun && storedRun.workspaceId === wsId && storedRun.id === id ? storedRun : null,
     ),
     readLiveWorkspaceResetState: vi.fn(async () => {
+      await options?.liveWorkspaceGate;
       if (options?.liveWorkspaceError) {
         throw options.liveWorkspaceError;
       }
@@ -228,6 +276,9 @@ function makeInMemoryHarness(options?: {
 
   const auditLogRepo: AuditLogRepository = {
     append: vi.fn(async (entry) => {
+      if (entry.event === "AGENT_RUN_STARTED" && options?.startAuditError) {
+        throw options.startAuditError;
+      }
       auditEvents.push({
         event: entry.event,
         payloadRedacted: entry.payloadRedacted as Record<string, unknown>,
@@ -251,7 +302,12 @@ function makeInMemoryHarness(options?: {
       }
       return [];
     }),
-    listCatalogProducts: vi.fn(async () => []),
+    listCatalogProducts: vi.fn(async () => {
+      if (options?.catalogDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.catalogDelayMs));
+      }
+      return [];
+    }),
     loadListingContexts: vi.fn(async () => new Map()),
   };
 
@@ -269,6 +325,7 @@ function makeInMemoryHarness(options?: {
     runRepo,
     rateLimiter,
     auditLogRepo,
+    unitOfWork,
     catalogPort,
     recommendationPort,
     proposalCreationPort: null,
@@ -282,6 +339,7 @@ function makeInMemoryHarness(options?: {
     manager,
     runRepo,
     rateLimiter,
+    unitOfWork,
     catalogPort,
     events,
     auditEvents,
@@ -291,6 +349,7 @@ function makeInMemoryHarness(options?: {
         await tasks.shift()!();
       }
     },
+    getScheduledTaskCount: () => tasks.length,
   };
 }
 
@@ -366,6 +425,22 @@ describe("CP-04 + CP-06 AgentRunManager lifecycle, Gate D/E, CAS & live workspac
     await errHarness.drain();
     expect(errHarness.getRun()?.status).toBe("FAILED");
     expect(errHarness.events.filter((e) => e.type === "error")).toHaveLength(1);
+  });
+
+  it("CP11-F01: rolls back run creation when the start audit fails before scheduling", async () => {
+    const h = makeInMemoryHarness({ startAuditError: new Error("audit store unavailable") });
+
+    await expect(
+      h.manager.startRun(
+        makeActor(),
+        { message: "Halo", mode: "FIXED" },
+        { correlationId: "corr-audit-failure" },
+      ),
+    ).rejects.toThrow("audit store unavailable");
+
+    expect(h.getRun()).toBeNull();
+    expect(h.events).toHaveLength(0);
+    expect(h.getScheduledTaskCount()).toBe(0);
   });
 
   it("blocks run creation during RESETTING (409 RESET_BUSY) and RESET_FAILED (503 RESET_FAILED)", async () => {
@@ -486,6 +561,68 @@ describe("CP-04 + CP-06 AgentRunManager lifecycle, Gate D/E, CAS & live workspac
     expect(h.getRun()?.status).toBe("FAILED");
     expect(h.getRun()?.errorCode).toBe("INTERNAL_ERROR");
     expect(h.events.filter((e) => e.type === "error")).toHaveLength(1);
+  });
+
+  it("CP09-F01: reports a completed partial result when recommendations committed before timeout", async () => {
+    const h = makeInMemoryHarness({
+      executionBudgetMs: 25,
+      catalogDelayMs: 120,
+      completeTimeoutWithPersistedRecommendations: true,
+    });
+    await h.manager.startRun(
+      makeActor(),
+      { message: "Cek margin produk", mode: "FIXED" },
+      { correlationId: "corr-persisted-timeout" },
+    );
+
+    await h.drain();
+
+    expect(h.getRun()?.status).toBe("COMPLETED");
+    expect(h.events.filter((event) => event.type === "error")).toHaveLength(0);
+    const summary = h.events.find((event) => event.type === "response_summary");
+    expect(summary?.payload.type).toBe("response_summary");
+    if (summary?.payload.type === "response_summary") {
+      expect(summary.payload.facts).toMatchObject({
+        persistedRecommendations: true,
+        analysisSummaryComplete: false,
+      });
+    }
+    expect(h.auditEvents.map((event) => event.event)).toContain("AGENT_RUN_COMPLETED");
+  });
+
+  it("CP09-F02: includes a blocked live-workspace preflight in the execution budget", async () => {
+    vi.useFakeTimers();
+    let releasePreflight!: () => void;
+    const liveWorkspaceGate = new Promise<void>((resolve) => {
+      releasePreflight = resolve;
+    });
+    const h = makeInMemoryHarness({ executionBudgetMs: 25, liveWorkspaceGate });
+
+    try {
+      await h.manager.startRun(
+        makeActor(),
+        { message: "Cek margin produk", mode: "FIXED" },
+        { correlationId: "corr-preflight-timeout" },
+      );
+
+      let settled = false;
+      const drain = h.drain().finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.runRepo.readLiveWorkspaceResetState).toHaveBeenCalledOnce();
+
+      await vi.advanceTimersByTimeAsync(26);
+      expect(settled).toBe(true);
+      releasePreflight();
+      await drain;
+      expect(h.getRun()?.status).toBe("FAILED");
+      expect(h.catalogPort.listConnections).not.toHaveBeenCalled();
+    } finally {
+      releasePreflight();
+      vi.useRealTimers();
+    }
   });
 
   it("CP08-F08: clamps oversized error event messages to <= 500 characters safely", async () => {

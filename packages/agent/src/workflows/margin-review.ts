@@ -590,11 +590,25 @@ export async function executeFixedWorkflow(
 
   if (candidateListingIds.length === 0) {
     const registry = new TrustedNumberRegistry();
+    const coverageIncomplete = catalogTruncated || nestedListingsTruncatedCount > 0;
+    const coverageNote = buildSkipDisclosureNote({
+      incompleteCount: 0,
+      missingFeeCount: 0,
+      missingPriceCount: 0,
+      inactiveCount: 0,
+      catalogTruncated,
+      nestedListingsTruncatedCount,
+      registry,
+    });
     await ctx.emitEvent(
       buildGroundedResponseSummary({
         templateId: "no_data",
-        title: "Tidak Ada Listing Aktif dalam Cakupan",
-        body: "Tidak ditemukan listing marketplace aktif yang cocok dengan cakupan permintaan Anda. Pastikan koneksi toko telah disinkronkan atau periksa kembali filter produk.",
+        title: coverageIncomplete
+          ? "Cakupan Katalog Belum Lengkap"
+          : "Tidak Ada Listing Aktif dalam Cakupan",
+        body: coverageIncomplete
+          ? `Belum ditemukan listing marketplace aktif yang cocok pada bagian katalog yang diperiksa. Hasil bersifat parsial dan belum memastikan seluruh cakupan.${coverageNote}`
+          : "Tidak ditemukan listing marketplace aktif yang cocok dengan cakupan permintaan Anda. Pastikan koneksi toko telah disinkronkan atau periksa kembali filter produk.",
         facts: {
           evaluatedCount: 0,
           lowMarginCount: 0,
