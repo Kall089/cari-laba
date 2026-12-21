@@ -1,0 +1,954 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================================================
+// CORE-01 Enums (Immutable in 20261220000000_core_01_auth_workspace)
+// ============================================================================
+
+enum UserAccountStatus {
+  ACTIVE
+  DISABLED
+
+  @@map("user_account_status")
+}
+
+enum WorkspaceResetState {
+  ACTIVE
+  RESETTING
+  RESET_FAILED
+
+  @@map("workspace_reset_state")
+}
+
+enum WorkspaceMemberRole {
+  OWNER
+
+  @@map("workspace_member_role")
+}
+
+// ============================================================================
+// CORE-02 MVP Inti Enums (DATABASE_SCHEMA.md §5.1, ADR-004, DG-2.3)
+// ============================================================================
+
+enum ConnectionStatus {
+  CONNECTED
+  REAUTH_REQUIRED
+  DISCONNECTED
+  ERROR
+
+  @@map("connection_status")
+}
+
+enum ProductStatus {
+  ACTIVE
+  ARCHIVED
+
+  @@map("product_status")
+}
+
+enum ListingStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+  UNMAPPED
+
+  @@map("listing_status")
+}
+
+enum DataFreshness {
+  FRESH
+  STALE
+  UNKNOWN
+  CONFLICT
+
+  @@map("data_freshness")
+}
+
+enum CostCompleteness {
+  COMPLETE
+  ESTIMATED
+  INCOMPLETE
+
+  @@map("cost_completeness")
+}
+
+enum PricingMode {
+  TARGET_MARGIN
+  EXPLICIT_PRICE
+  RELATIVE_PRICE
+
+  @@map("pricing_mode")
+}
+
+enum RecommendationStatus {
+  READY
+  STALE
+  EXPIRED
+  REJECTED
+
+  @@map("recommendation_status")
+}
+
+enum ProposalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  SUPERSEDED
+
+  @@map("proposal_status")
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
+
+  @@map("approval_decision")
+}
+
+enum ExecutionStatus {
+  QUEUED
+  EXECUTING
+  UNKNOWN
+  UNVERIFIED
+  VERIFIED
+  FAILED
+  STALE
+  EXPIRED
+
+  @@map("execution_status")
+}
+
+enum ExecutionAttemptStatus {
+  STARTED
+  PROVIDER_ACCEPTED
+  VERIFIED
+  FAILED
+  STALE
+  UNKNOWN
+  UNVERIFIED
+  EXPIRED
+
+  @@map("execution_attempt_status")
+}
+
+enum ExecutionTriggerType {
+  INITIAL
+  MANUAL_RETRY
+  RECOVERY
+
+  @@map("execution_trigger_type")
+}
+
+enum ListingReservationHolderType {
+  PROPOSAL
+  EXECUTION
+
+  @@map("listing_reservation_holder_type")
+}
+
+enum ListingReservationReason {
+  PENDING_PROPOSAL
+  EXECUTION_ACTIVE
+  FAILED_RETRYABLE
+  UNKNOWN_RECONCILING
+  UNVERIFIED_QUARANTINE
+
+  @@map("listing_reservation_reason")
+}
+
+enum ListingReservationReleaseReason {
+  VERIFIED
+  REJECTED
+  EXPIRED
+  SUPERSEDED
+  NOT_SELECTED
+  STALE
+  ABANDONED
+  RETRY_EXHAUSTED
+  RECONCILED
+  RESET_DEMO
+
+  @@map("listing_reservation_release_reason")
+}
+
+enum AgentMode {
+  FIXED
+  AGENT
+
+  @@map("agent_mode")
+}
+
+enum AgentRunStatus {
+  QUEUED
+  RUNNING
+  WAITING_CLARIFICATION
+  COMPLETED
+  FAILED
+  CANCELLED
+
+  @@map("agent_run_status")
+}
+
+enum OutboxStatus {
+  PENDING
+  PUBLISHED
+  FAILED
+
+  @@map("outbox_status")
+}
+
+enum AuditActorType {
+  USER
+  SYSTEM
+  WORKER
+
+  @@map("audit_actor_type")
+}
+
+enum BudgetEntryType {
+  RESERVE
+  SETTLE
+  RELEASE
+  HOLD
+  ADJUSTMENT
+
+  @@map("budget_entry_type")
+}
+
+enum BudgetPeriodStatus {
+  OPEN
+  CLOSED
+  EXCEEDED
+
+  @@map("budget_period_status")
+}
+
+// ============================================================================
+// CORE-01 Models (Tables created by 20261220000000_core_01_auth_workspace)
+// ============================================================================
+
+model User {
+  id               String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email            String            @db.VarChar(320)
+  emailNormalized  String            @unique @map("email_normalized") @db.VarChar(320)
+  passwordHash     String?           @map("password_hash") @db.Text
+  identityProvider String?           @map("identity_provider") @db.VarChar(80)
+  identitySubject  String?           @map("identity_subject") @db.VarChar(255)
+  status           UserAccountStatus @default(ACTIVE)
+  emailVerifiedAt  DateTime?         @map("email_verified_at") @db.Timestamptz(6)
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships        WorkspaceMember[]
+  createdCosts       ProductCost[]
+  createdProposals   Proposal[]
+  approvals          Approval[]
+  agentRuns          AgentRun[]
+  auditLogs          AuditLog[]
+  idempotencyRecords IdempotencyRecord[]
+
+  @@map("users")
+}
+
+model Workspace {
+  id               String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String              @db.VarChar(160)
+  isDemo           Boolean             @default(false) @map("is_demo")
+  demoSessionId    String?             @map("demo_session_id") @db.Uuid
+  resetEpoch       BigInt              @default(0) @map("reset_epoch")
+  resetState       WorkspaceResetState @default(ACTIVE) @map("reset_state")
+  resetId          String?             @map("reset_id") @db.Uuid
+  resetStartedAt   DateTime?           @map("reset_started_at") @db.Timestamptz(6)
+  resetCompletedAt DateTime?           @map("reset_completed_at") @db.Timestamptz(6)
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  members                WorkspaceMember[]
+  marketplaceConnections MarketplaceConnection[]
+  products               Product[]
+  proposals              Proposal[]
+  agentRuns              AgentRun[]
+  auditLogs              AuditLog[]
+  idempotencyRecords     IdempotencyRecord[]
+  budgetLedgerEntries    GeminiBudgetLedger[]
+
+  @@index([isDemo, resetState], map: "idx_workspaces_demo_reset_state")
+  @@index([demoSessionId], map: "idx_workspaces_demo_session_id")
+  @@map("workspaces")
+}
+
+model WorkspaceMember {
+  workspaceId                String              @map("workspace_id") @db.Uuid
+  userId                     String              @map("user_id") @db.Uuid
+  role                       WorkspaceMemberRole @default(OWNER)
+  geminiConsentAt            DateTime?           @map("gemini_consent_at") @db.Timestamptz(6)
+  geminiConsentRevokedAt     DateTime?           @map("gemini_consent_revoked_at") @db.Timestamptz(6)
+  geminiConsentPolicyVersion String?             @map("gemini_consent_policy_version") @db.VarChar(40)
+  createdAt                  DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                  DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sessions  Session[]
+
+  @@id([workspaceId, userId])
+  @@index([userId], map: "idx_workspace_members_user_id")
+  @@map("workspace_members")
+}
+
+model Session {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(128)
+  csrfTokenHash String    @map("csrf_token_hash") @db.VarChar(128)
+  idleExpiresAt DateTime  @map("idle_expires_at") @db.Timestamptz(6)
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(6)
+  lastSeenAt    DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  membership WorkspaceMember @relation(fields: [workspaceId, userId], references: [workspaceId, userId], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_sessions_workspace_id_id")
+  @@index([workspaceId, userId], map: "idx_sessions_workspace_user")
+  @@index([expiresAt], map: "idx_sessions_expires_at")
+  @@map("sessions")
+}
+
+model LoginRateLimit {
+  rateKey         String    @id @map("rate_key") @db.VarChar(128)
+  failedCount     Int       @default(0) @map("failed_count")
+  windowStartedAt DateTime  @map("window_started_at") @db.Timestamptz(6)
+  lockedUntil     DateTime? @map("locked_until") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([lockedUntil], map: "idx_login_rate_limits_locked_until")
+  @@map("login_rate_limits")
+}
+
+// ============================================================================
+// CORE-02 MVP Inti Models (20261220120000_core_02_mvp_business_foundation)
+// ============================================================================
+
+model MarketplaceConnection {
+  id                     String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId            String           @map("workspace_id") @db.Uuid
+  provider               String           @db.VarChar(80)
+  externalShopId         String?          @map("external_shop_id") @db.VarChar(255)
+  displayName            String           @map("display_name") @db.VarChar(160)
+  credentialRef          String?          @map("credential_ref") @db.Text
+  scopes                 Json             @default("[]") @db.JsonB
+  feeRate                Decimal?         @map("fee_rate") @db.Decimal(9, 6)
+  currencyCode           String           @default("IDR") @map("currency_code") @db.Char(3)
+  capabilities           Json             @default("[]") @db.JsonB
+  status                 ConnectionStatus @default(CONNECTED)
+  lastSyncedAt           DateTime?        @map("last_synced_at") @db.Timestamptz(6)
+  lastSyncErrorCode      String?          @map("last_sync_error_code") @db.VarChar(80)
+  lastSyncErrorAt        DateTime?        @map("last_sync_error_at") @db.Timestamptz(6)
+  isSimulator            Boolean          @default(false) @map("is_simulator")
+  simulatorFailMode      String?          @map("simulator_fail_mode") @db.VarChar(40)
+  simulatorFailListingId String?          @map("simulator_fail_listing_id") @db.VarChar(255)
+  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  listings  MarketplaceListing[]
+
+  @@unique([workspaceId, id], map: "uq_marketplace_connections_workspace_id_id")
+  @@index([workspaceId, status], map: "idx_marketplace_connections_workspace_status")
+  @@index([workspaceId, provider], map: "idx_marketplace_connections_workspace_provider")
+  @@index([workspaceId, lastSyncedAt], map: "idx_marketplace_connections_workspace_synced")
+  @@map("marketplace_connections")
+}
+
+model Product {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  name        String        @db.VarChar(240)
+  sku         String?       @db.VarChar(120)
+  category    String?       @db.VarChar(120)
+  unit        String        @default("pcs") @db.VarChar(40)
+  attributes  Json          @default("{}") @db.JsonB
+  version     Int           @default(1)
+  status      ProductStatus @default(ACTIVE)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  archivedAt  DateTime?     @map("archived_at") @db.Timestamptz(6)
+
+  workspace       Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  costs           ProductCost[]
+  listings        MarketplaceListing[]
+  recommendations PriceRecommendation[]
+
+  @@unique([workspaceId, id], map: "uq_products_workspace_id_id")
+  @@index([workspaceId, status, name], map: "idx_products_workspace_status_name")
+  @@index([workspaceId, category], map: "idx_products_workspace_category")
+  @@map("products")
+}
+
+/// Canonical 6-component immutable cost versions ratified by DG-2.1 (APPROVED 2026-12-20).
+model ProductCost {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String           @map("workspace_id") @db.Uuid
+  productId         String           @map("product_id") @db.Uuid
+  version           Int
+  cogs              BigInt?
+  packaging         BigInt?
+  sellerDiscount    BigInt?          @map("seller_discount")
+  adsPerUnit        BigInt?          @map("ads_per_unit")
+  returnsPerUnit    BigInt?          @map("returns_per_unit")
+  otherFixedPerUnit BigInt?          @map("other_fixed_per_unit")
+  completeness      CostCompleteness
+  source            Json             @default("{}") @db.JsonB
+  assumptions       Json             @default("{}") @db.JsonB
+  currencyCode      String           @default("IDR") @map("currency_code") @db.Char(3)
+  createdBy         String?          @map("created_by") @db.Uuid
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  product         Product               @relation(fields: [workspaceId, productId], references: [workspaceId, id], onDelete: Restrict)
+  creator         User?                 @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  recommendations PriceRecommendation[]
+
+  @@unique([workspaceId, id], map: "uq_product_costs_workspace_id_id")
+  @@unique([workspaceId, productId, version], map: "uq_product_costs_workspace_product_version")
+  @@index([workspaceId, productId, version(sort: Desc)], map: "idx_product_costs_workspace_product_version_desc")
+  @@index([workspaceId, completeness], map: "idx_product_costs_workspace_completeness")
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_product_costs_workspace_created_desc")
+  @@map("product_costs")
+}
+
+/// No physical product_variants table in MVP Inti per ADR-003 (ACCEPTED 2026-12-20).
+model MarketplaceListing {
+  id                     String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId            String        @map("workspace_id") @db.Uuid
+  connectionId           String        @map("connection_id") @db.Uuid
+  productId              String        @map("product_id") @db.Uuid
+  externalListingId      String        @map("external_listing_id") @db.VarChar(255)
+  externalVariantId      String?       @map("external_variant_id") @db.VarChar(255)
+  variantLabel           String?       @map("variant_label") @db.VarChar(180)
+  providerSku            String?       @map("provider_sku") @db.VarChar(160)
+  title                  String?       @db.VarChar(300)
+  price                  BigInt?
+  currencyCode           String        @default("IDR") @map("currency_code") @db.Char(3)
+  stockSnapshot          Decimal?      @map("stock_snapshot") @db.Decimal(18, 3)
+  status                 ListingStatus @default(ACTIVE)
+  version                Int           @default(1)
+  syncedAt               DateTime?     @map("synced_at") @db.Timestamptz(6)
+  observedAt             DateTime?     @map("observed_at") @db.Timestamptz(6)
+  freshness              DataFreshness @default(UNKNOWN)
+  requiresReconciliation Boolean       @default(false) @map("requires_reconciliation")
+  lastSyncErrorCode      String?       @map("last_sync_error_code") @db.VarChar(80)
+  createdAt              DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  connection      MarketplaceConnection @relation(fields: [workspaceId, connectionId], references: [workspaceId, id], onDelete: Restrict)
+  product         Product               @relation(fields: [workspaceId, productId], references: [workspaceId, id], onDelete: Restrict)
+  salesStats      ListingSalesStat[]
+  recommendations PriceRecommendation[]
+  proposalItems   ProposalItem[]
+  approvalItems   ApprovalItem[]
+  executions      Execution[]
+  reservations    ListingReservation[]
+
+  @@unique([workspaceId, id], map: "uq_marketplace_listings_workspace_id_id")
+  @@unique([workspaceId, connectionId, externalListingId, externalVariantId], map: "uq_marketplace_listings_external_variant")
+  @@index([workspaceId, productId], map: "idx_marketplace_listings_workspace_product")
+  @@index([workspaceId, connectionId, status], map: "idx_marketplace_listings_workspace_conn_status")
+  @@index([workspaceId, freshness, syncedAt], map: "idx_marketplace_listings_workspace_freshness")
+  @@index([workspaceId, externalListingId], map: "idx_marketplace_listings_workspace_ext_id")
+  @@map("marketplace_listings")
+}
+
+model ListingSalesStat {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  listingId       String    @map("listing_id") @db.Uuid
+  periodStart     DateTime  @map("period_start") @db.Date
+  periodEnd       DateTime  @map("period_end") @db.Date
+  periodType      String    @default("MONTH") @map("period_type") @db.VarChar(20)
+  units           Decimal   @db.Decimal(18, 3)
+  source          String    @db.VarChar(60)
+  sourceReference String?   @map("source_reference") @db.VarChar(255)
+  observedAt      DateTime? @map("observed_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  listing MarketplaceListing @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_listing_sales_stats_workspace_id_id")
+  @@unique([workspaceId, listingId, periodStart, periodEnd, periodType], map: "uq_listing_sales_stats_period")
+  @@index([workspaceId, listingId, periodStart(sort: Desc)], map: "idx_listing_sales_stats_listing_period")
+  @@index([workspaceId, periodType, periodStart(sort: Desc)], map: "idx_listing_sales_stats_type_period")
+  @@map("listing_sales_stats")
+}
+
+model AgentRun {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId      String         @map("workspace_id") @db.Uuid
+  userId           String?        @map("user_id") @db.Uuid
+  mode             AgentMode
+  userMessage      String?        @map("user_message") @db.Text
+  modelId          String?        @map("model_id") @db.VarChar(120)
+  promptVersion    String?        @map("prompt_version") @db.VarChar(80)
+  sanitizedContext Json           @default("{}") @map("sanitized_context") @db.JsonB
+  toolCalls        Json           @default("[]") @map("tool_calls") @db.JsonB
+  inputTokens      Int?           @map("input_tokens")
+  outputTokens     Int?           @map("output_tokens")
+  usage            Json           @default("{}") @db.JsonB
+  status           AgentRunStatus @default(RUNNING)
+  faultMode        String?        @map("fault_mode") @db.VarChar(60)
+  errorCode        String?        @map("error_code") @db.VarChar(80)
+  startedAt        DateTime       @default(now()) @map("started_at") @db.Timestamptz(6)
+  endedAt          DateTime?      @map("ended_at") @db.Timestamptz(6)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  workspace           Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  user                User?                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  events              AgentEvent[]
+  recommendations     PriceRecommendation[]
+  proposals           Proposal[]
+  budgetLedgerEntries GeminiBudgetLedger[]
+
+  @@unique([workspaceId, id], map: "uq_agent_runs_workspace_id_id")
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_agent_runs_workspace_created_desc")
+  @@index([workspaceId, status, startedAt(sort: Desc)], map: "idx_agent_runs_workspace_status_started")
+  @@index([workspaceId, userId, createdAt(sort: Desc)], map: "idx_agent_runs_workspace_user_created")
+  @@map("agent_runs")
+}
+
+model AgentEvent {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  runId       String   @map("run_id") @db.Uuid
+  seq         Int
+  type        String   @db.VarChar(60)
+  payload     Json     @default("{}") @db.JsonB
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  run AgentRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_agent_events_workspace_id_id")
+  @@unique([workspaceId, runId, seq], map: "uq_agent_events_workspace_run_seq")
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_agent_events_workspace_created_desc")
+  @@map("agent_events")
+}
+
+model PriceRecommendation {
+  id                  String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId         String               @map("workspace_id") @db.Uuid
+  listingId           String               @map("listing_id") @db.Uuid
+  productId           String               @map("product_id") @db.Uuid
+  agentRunId          String?              @map("agent_run_id") @db.Uuid
+  mode                PricingMode
+  targetMarginPct     Decimal?             @map("target_margin_pct") @db.Decimal(9, 6)
+  explicitPrice       BigInt?              @map("explicit_price")
+  relativePricePct    Decimal?             @map("relative_price_pct") @db.Decimal(9, 6)
+  expectedPrice       BigInt               @map("expected_price")
+  targetPrice         BigInt               @map("target_price")
+  feeRate             Decimal              @map("fee_rate") @db.Decimal(9, 6)
+  unitCost            BigInt               @map("unit_cost")
+  currentContribution BigInt               @map("current_contribution")
+  targetContribution  BigInt               @map("target_contribution")
+  currentMargin       Decimal              @map("current_margin") @db.Decimal(9, 6)
+  targetMargin        Decimal              @map("target_margin") @db.Decimal(9, 6)
+  monthlyUnits        Decimal?             @map("monthly_units") @db.Decimal(18, 3)
+  monthlyDelta        BigInt?              @map("monthly_delta")
+  costVersion         Int                  @map("cost_version")
+  snapshotVersion     Int                  @map("snapshot_version")
+  costCompleteness    CostCompleteness     @map("cost_completeness")
+  currencyCode        String               @default("IDR") @map("currency_code") @db.Char(3)
+  assumptions         Json                 @default("{}") @db.JsonB
+  riskScenarios       Json                 @default("[]") @map("risk_scenarios") @db.JsonB
+  inputProvenance     Json                 @default("{}") @map("input_provenance") @db.JsonB
+  status              RecommendationStatus @default(READY)
+  expiresAt           DateTime?            @map("expires_at") @db.Timestamptz(6)
+  createdAt           DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  listing      MarketplaceListing @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+  product      Product            @relation(fields: [workspaceId, productId], references: [workspaceId, id], onDelete: Restrict)
+  cost         ProductCost        @relation(fields: [workspaceId, productId, costVersion], references: [workspaceId, productId, version], onDelete: Restrict)
+  agentRun     AgentRun?          @relation(fields: [workspaceId, agentRunId], references: [workspaceId, id], onDelete: Restrict)
+  proposalItem ProposalItem?
+
+  @@unique([workspaceId, id], map: "uq_price_recommendations_workspace_id_id")
+  @@index([workspaceId, listingId, createdAt(sort: Desc)], map: "idx_price_recommendations_listing_created")
+  @@index([workspaceId, status, createdAt(sort: Desc)], map: "idx_price_recommendations_status_created")
+  @@index([workspaceId, agentRunId], map: "idx_price_recommendations_agent_run")
+  @@map("price_recommendations")
+}
+
+model Proposal {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId     String         @map("workspace_id") @db.Uuid
+  proposalGroupId String         @map("proposal_group_id") @db.Uuid
+  version         Int            @default(1)
+  status          ProposalStatus @default(PENDING)
+  source          String         @db.VarChar(24)
+  createdBy       String?        @map("created_by") @db.Uuid
+  agentRunId      String?        @map("agent_run_id") @db.Uuid
+  supersedesId    String?        @map("supersedes_id") @db.Uuid
+  expiresAt       DateTime       @map("expires_at") @db.Timestamptz(6)
+  resetEpoch      BigInt         @map("reset_epoch")
+  summary         Json           @default("{}") @db.JsonB
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace    Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  creator      User?                @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  agentRun     AgentRun?            @relation(fields: [workspaceId, agentRunId], references: [workspaceId, id], onDelete: Restrict)
+  supersedes   Proposal?            @relation("ProposalSupersedes", fields: [workspaceId, supersedesId], references: [workspaceId, id], onDelete: Restrict)
+  supersededBy Proposal[]           @relation("ProposalSupersedes")
+  items        ProposalItem[]
+  approval     Approval?
+  executions   Execution[]
+  reservations ListingReservation[]
+  auditLogs    AuditLog[]
+
+  @@unique([workspaceId, id], map: "uq_proposals_workspace_id_id")
+  @@unique([workspaceId, proposalGroupId, version], map: "uq_proposals_workspace_group_version")
+  @@index([workspaceId, status, expiresAt], map: "idx_proposals_workspace_status_expires")
+  @@index([workspaceId, proposalGroupId, version(sort: Desc)], map: "idx_proposals_workspace_group_version_desc")
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_proposals_workspace_created_desc")
+  @@index([workspaceId, agentRunId], map: "idx_proposals_workspace_agent_run")
+  @@map("proposals")
+}
+
+/// Enforces DG-2.4 UNIQUE (workspace_id, recommendation_id) and DG-2.3 (no competing active_reservation flag).
+model ProposalItem {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId      String   @map("workspace_id") @db.Uuid
+  proposalId       String   @map("proposal_id") @db.Uuid
+  recommendationId String   @map("recommendation_id") @db.Uuid
+  listingId        String   @map("listing_id") @db.Uuid
+  expectedPrice    BigInt   @map("expected_price")
+  targetPrice      BigInt   @map("target_price")
+  costVersion      Int      @map("cost_version")
+  snapshotVersion  Int      @map("snapshot_version")
+  effectiveFeeRate Decimal  @map("effective_fee_rate") @db.Decimal(9, 6)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  proposal       Proposal             @relation(fields: [workspaceId, proposalId], references: [workspaceId, id], onDelete: Restrict)
+  recommendation PriceRecommendation  @relation(fields: [workspaceId, recommendationId], references: [workspaceId, id], onDelete: Restrict)
+  listing        MarketplaceListing   @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+  approvalItems  ApprovalItem[]
+  execution      Execution?
+  reservations   ListingReservation[]
+
+  @@unique([workspaceId, id], map: "uq_proposal_items_workspace_id_id")
+  @@unique([workspaceId, proposalId, id], map: "uq_proposal_items_workspace_proposal_id")
+  @@unique([workspaceId, proposalId, id, listingId], map: "uq_proposal_items_workspace_proposal_id_listing")
+  @@unique([workspaceId, proposalId, listingId], map: "uq_proposal_items_workspace_proposal_listing")
+  @@unique([workspaceId, recommendationId], map: "uq_proposal_items_workspace_recommendation")
+  @@index([workspaceId, proposalId], map: "idx_proposal_items_workspace_proposal")
+  @@index([workspaceId, listingId], map: "idx_proposal_items_workspace_listing")
+  @@map("proposal_items")
+}
+
+model Approval {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String           @map("workspace_id") @db.Uuid
+  proposalId        String           @map("proposal_id") @db.Uuid
+  proposalVersion   Int              @map("proposal_version")
+  actorId           String           @map("actor_id") @db.Uuid
+  decision          ApprovalDecision
+  selectedItemsHash String           @map("selected_items_hash") @db.VarChar(128)
+  decidedAt         DateTime         @default(now()) @map("decided_at") @db.Timestamptz(6)
+  idempotencyKey    String?          @map("idempotency_key") @db.VarChar(128)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  proposal   Proposal       @relation(fields: [workspaceId, proposalId], references: [workspaceId, id], onDelete: Restrict)
+  actor      User           @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  items      ApprovalItem[]
+  executions Execution[]
+
+  @@unique([workspaceId, id], map: "uq_approvals_workspace_id_id")
+  @@unique([workspaceId, proposalId], map: "uq_approvals_workspace_proposal")
+  @@unique([workspaceId, id, proposalId], map: "uq_approvals_workspace_id_proposal")
+  @@index([workspaceId, actorId, decidedAt(sort: Desc)], map: "idx_approvals_workspace_actor_decided")
+  @@index([workspaceId, decidedAt(sort: Desc)], map: "idx_approvals_workspace_decided")
+  @@map("approvals")
+}
+
+/// Populated before executions per ADR-006 (ACCEPTED 2026-12-20).
+model ApprovalItem {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId    String   @map("workspace_id") @db.Uuid
+  approvalId     String   @map("approval_id") @db.Uuid
+  proposalId     String   @map("proposal_id") @db.Uuid
+  proposalItemId String   @map("proposal_item_id") @db.Uuid
+  listingId      String   @map("listing_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  approval     Approval           @relation(fields: [workspaceId, approvalId, proposalId], references: [workspaceId, id, proposalId], onDelete: Restrict)
+  proposalItem ProposalItem       @relation(fields: [workspaceId, proposalId, proposalItemId, listingId], references: [workspaceId, proposalId, id, listingId], onDelete: Restrict)
+  listing      MarketplaceListing @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+  execution    Execution?
+
+  @@unique([workspaceId, id], map: "uq_approval_items_workspace_id_id")
+  @@unique([workspaceId, approvalId, proposalItemId], map: "uq_approval_items_workspace_approval_item")
+  @@unique([workspaceId, id, approvalId, proposalId, proposalItemId, listingId], map: "uq_approval_items_exact_scope")
+  @@index([workspaceId, approvalId], map: "idx_approval_items_workspace_approval")
+  @@index([workspaceId, listingId], map: "idx_approval_items_workspace_listing")
+  @@map("approval_items")
+}
+
+/// Per-listing approved execution; active reservation lives exclusively in listing_reservations (DG-2.3).
+model Execution {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String          @map("workspace_id") @db.Uuid
+  proposalId        String          @map("proposal_id") @db.Uuid
+  proposalItemId    String          @map("proposal_item_id") @db.Uuid
+  approvalId        String          @map("approval_id") @db.Uuid
+  approvalItemId    String          @map("approval_item_id") @db.Uuid
+  listingId         String          @map("listing_id") @db.Uuid
+  status            ExecutionStatus @default(QUEUED)
+  attempts          Int             @default(0)
+  canRetry          Boolean         @default(false) @map("can_retry")
+  executeBy         DateTime        @map("execute_by") @db.Timestamptz(6)
+  leaseToken        String?         @map("lease_token") @db.Uuid
+  leaseUntil        DateTime?       @map("lease_until") @db.Timestamptz(6)
+  expectedPrice     BigInt          @map("expected_price")
+  targetPrice       BigInt          @map("target_price")
+  readBackPrice     BigInt?         @map("read_back_price")
+  readBackAt        DateTime?       @map("read_back_at") @db.Timestamptz(6)
+  providerRequestId String?         @map("provider_request_id") @db.VarChar(255)
+  unknownAt         DateTime?       @map("unknown_at") @db.Timestamptz(6)
+  verifyBy          DateTime?       @map("verify_by") @db.Timestamptz(6)
+  retryDisabledAt   DateTime?       @map("retry_disabled_at") @db.Timestamptz(6)
+  resetEpoch        BigInt          @map("reset_epoch")
+  lastErrorCode     String?         @map("last_error_code") @db.VarChar(80)
+  lastErrorMetadata Json?           @map("last_error_metadata") @db.JsonB
+  startedAt         DateTime?       @map("started_at") @db.Timestamptz(6)
+  finishedAt        DateTime?       @map("finished_at") @db.Timestamptz(6)
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  proposal      Proposal             @relation(fields: [workspaceId, proposalId], references: [workspaceId, id], onDelete: Restrict)
+  proposalItem  ProposalItem         @relation(fields: [workspaceId, proposalItemId], references: [workspaceId, id], onDelete: Restrict)
+  approval      Approval             @relation(fields: [workspaceId, approvalId], references: [workspaceId, id], onDelete: Restrict)
+  approvalItem  ApprovalItem         @relation(fields: [workspaceId, approvalItemId, approvalId, proposalId, proposalItemId, listingId], references: [workspaceId, id, approvalId, proposalId, proposalItemId, listingId], onDelete: Restrict)
+  listing       MarketplaceListing   @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+  attemptRows   ExecutionAttempt[]
+  outboxEvents  OutboxEvent[]
+  reservations  ListingReservation[]
+  auditLogs     AuditLog[]
+
+  @@unique([workspaceId, id], map: "uq_executions_workspace_id_id")
+  @@unique([workspaceId, proposalId, listingId], map: "uq_executions_workspace_proposal_listing")
+  @@unique([workspaceId, proposalItemId], map: "uq_executions_workspace_proposal_item")
+  @@unique([workspaceId, approvalItemId], map: "uq_executions_workspace_approval_item")
+  @@unique([workspaceId, approvalItemId, approvalId, proposalId, proposalItemId, listingId], map: "uq_executions_exact_approval_item")
+  @@index([workspaceId, status, createdAt], map: "idx_executions_workspace_status_created")
+  @@index([workspaceId, listingId, status], map: "idx_executions_workspace_listing_status")
+  @@index([workspaceId, executeBy], map: "idx_executions_workspace_execute_by")
+  @@index([workspaceId, leaseUntil], map: "idx_executions_workspace_lease_until")
+  @@index([workspaceId, proposalId], map: "idx_executions_workspace_proposal")
+  @@map("executions")
+}
+
+/// Physical execution_attempts table per ADR-004 (ACCEPTED 2026-12-20).
+model ExecutionAttempt {
+  id                   String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId          String                 @map("workspace_id") @db.Uuid
+  executionId          String                 @map("execution_id") @db.Uuid
+  attemptNumber        Int                    @map("attempt_number") @db.SmallInt
+  triggerType          ExecutionTriggerType   @map("trigger_type")
+  idempotencyKey       String                 @map("idempotency_key") @db.VarChar(160)
+  status               ExecutionAttemptStatus @default(STARTED)
+  expectedPrice        BigInt                 @map("expected_price")
+  targetPrice          BigInt                 @map("target_price")
+  observedPriceBefore  BigInt?                @map("observed_price_before")
+  observedPriceAfter   BigInt?                @map("observed_price_after")
+  providerRequestId    String?                @map("provider_request_id") @db.VarChar(255)
+  providerHttpStatus   Int?                   @map("provider_http_status")
+  errorCode            String?                @map("error_code") @db.VarChar(80)
+  errorMessageSafe     String?                @map("error_message_safe") @db.Text
+  readBackAt           DateTime?              @map("read_back_at") @db.Timestamptz(6)
+  verificationEvidence Json?                  @map("verification_evidence") @db.JsonB
+  startedAt            DateTime               @default(now()) @map("started_at") @db.Timestamptz(6)
+  finishedAt           DateTime?              @map("finished_at") @db.Timestamptz(6)
+
+  execution Execution @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_execution_attempts_workspace_id_id")
+  @@unique([workspaceId, executionId, attemptNumber], map: "uq_execution_attempts_workspace_exec_num")
+  @@unique([workspaceId, idempotencyKey], map: "uq_execution_attempts_workspace_idempotency")
+  @@index([workspaceId, executionId, attemptNumber(sort: Desc)], map: "idx_execution_attempts_exec_num_desc")
+  @@index([workspaceId, providerRequestId], map: "idx_execution_attempts_provider_req")
+  @@map("execution_attempts")
+}
+
+/// Single authoritative active listing reservation table per DG-2.3 (APPROVED 2026-12-20).
+/// Enforced by raw SQL partial unique index: UNIQUE (workspace_id, listing_id) WHERE released_at IS NULL.
+model ListingReservation {
+  id             String                           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId    String                           @map("workspace_id") @db.Uuid
+  listingId      String                           @map("listing_id") @db.Uuid
+  holderType     ListingReservationHolderType     @map("holder_type")
+  proposalId     String?                          @map("proposal_id") @db.Uuid
+  proposalItemId String?                          @map("proposal_item_id") @db.Uuid
+  executionId    String?                          @map("execution_id") @db.Uuid
+  reason         ListingReservationReason
+  resetEpoch     BigInt                           @default(0) @map("reset_epoch")
+  acquiredAt     DateTime                         @default(now()) @map("acquired_at") @db.Timestamptz(6)
+  releasedAt     DateTime?                        @map("released_at") @db.Timestamptz(6)
+  releaseReason  ListingReservationReleaseReason? @map("release_reason")
+
+  listing      MarketplaceListing @relation(fields: [workspaceId, listingId], references: [workspaceId, id], onDelete: Restrict)
+  proposal     Proposal?          @relation(fields: [workspaceId, proposalId], references: [workspaceId, id], onDelete: Restrict)
+  proposalItem ProposalItem?      @relation(fields: [workspaceId, proposalItemId], references: [workspaceId, id], onDelete: Restrict)
+  execution    Execution?         @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, id], map: "uq_listing_reservations_workspace_id_id")
+  @@index([workspaceId, listingId, acquiredAt(sort: Desc)], map: "idx_listing_reservations_workspace_listing")
+  @@index([workspaceId, executionId], map: "idx_listing_reservations_workspace_execution")
+  @@index([workspaceId, proposalId], map: "idx_listing_reservations_workspace_proposal")
+  @@map("listing_reservations")
+}
+
+/// Single transactional outbox table per DG-2.2 (APPROVED 2026-12-20) with UNIQUE (workspace_id, event_id).
+model OutboxEvent {
+  eventId       String       @id @default(dbgenerated("gen_random_uuid()")) @map("event_id") @db.Uuid
+  workspaceId   String       @map("workspace_id") @db.Uuid
+  executionId   String       @map("execution_id") @db.Uuid
+  type          String       @db.VarChar(80)
+  payload       Json         @default("{}") @db.JsonB
+  status        OutboxStatus @default(PENDING)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  publishedAt   DateTime?    @map("published_at") @db.Timestamptz(6)
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime     @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  claimedAt     DateTime?    @map("claimed_at") @db.Timestamptz(6)
+  claimToken    String?      @map("claim_token") @db.Uuid
+  lastErrorCode String?      @map("last_error_code") @db.VarChar(80)
+
+  execution Execution @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, eventId], map: "uq_outbox_workspace_event_id")
+  @@index([workspaceId, executionId], map: "idx_outbox_workspace_execution")
+  @@index([status, nextAttemptAt], map: "idx_outbox_status_next_attempt")
+  @@map("outbox")
+}
+
+/// Append-only audit trail enforcing DG-2.4 (actor_id nullable FK -> users ON DELETE RESTRICT).
+model AuditLog {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId     String         @map("workspace_id") @db.Uuid
+  actorType       AuditActorType @map("actor_type")
+  actorId         String?        @map("actor_id") @db.Uuid
+  event           String         @db.VarChar(100)
+  entityType      String?        @map("entity_type") @db.VarChar(80)
+  entityId        String?        @map("entity_id") @db.Uuid
+  proposalId      String?        @map("proposal_id") @db.Uuid
+  executionId     String?        @map("execution_id") @db.Uuid
+  version         Int?
+  payloadRedacted Json           @default("{}") @map("payload_redacted") @db.JsonB
+  correlationId   String?        @map("correlation_id") @db.Uuid
+  resetEpoch      BigInt?        @map("reset_epoch")
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  workspace Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  actor     User?      @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  proposal  Proposal?  @relation(fields: [workspaceId, proposalId], references: [workspaceId, id], onDelete: Restrict)
+  execution Execution? @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_audit_logs_workspace_created_desc")
+  @@index([workspaceId, event, createdAt(sort: Desc)], map: "idx_audit_logs_workspace_event_created")
+  @@index([workspaceId, entityType, entityId, createdAt(sort: Desc)], map: "idx_audit_logs_workspace_entity_created")
+  @@index([workspaceId, proposalId, createdAt], map: "idx_audit_logs_workspace_proposal_created")
+  @@index([workspaceId, executionId, createdAt], map: "idx_audit_logs_workspace_execution_created")
+  @@index([correlationId], map: "idx_audit_logs_correlation_id")
+  @@map("audit_logs")
+}
+
+/// Generic PostgreSQL rate limiter accompanying login_rate_limits per DG-2.2 (APPROVED 2026-12-20).
+model RateLimit {
+  key         String   @db.VarChar(200)
+  windowStart DateTime @map("window_start") @db.Timestamptz(6)
+  count       Int      @default(0)
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@id([key, windowStart])
+  @@index([expiresAt], map: "idx_rate_limits_expires_at")
+  @@map("rate_limits")
+}
+
+model IdempotencyRecord {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId      String?   @map("workspace_id") @db.Uuid
+  actorId          String?   @map("actor_id") @db.Uuid
+  operation        String    @db.VarChar(100)
+  idempotencyKey   String    @map("idempotency_key") @db.VarChar(160)
+  requestHash      String    @map("request_hash") @db.VarChar(128)
+  status           String    @default("IN_PROGRESS") @db.VarChar(24)
+  resourceType     String?   @map("resource_type") @db.VarChar(80)
+  resourceId       String?   @map("resource_id") @db.Uuid
+  responseSnapshot Json?     @map("response_snapshot") @db.JsonB
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
+  completedAt      DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  actor     User?      @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@unique([workspaceId, operation, idempotencyKey], map: "uq_idempotency_records_scope_key")
+  @@index([expiresAt], map: "idx_idempotency_records_expires_at")
+  @@index([workspaceId, actorId, operation, createdAt(sort: Desc)], map: "idx_idempotency_records_audit")
+  @@map("idempotency_records")
+}
+
+model GeminiBudgetPeriod {
+  id                  String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  billingProject      String             @map("billing_project") @db.VarChar(120)
+  billingMonth        DateTime           @map("billing_month") @db.Date
+  budgetLimitMicroUsd BigInt             @map("budget_limit_microusd")
+  reservedMicroUsd    BigInt             @default(0) @map("reserved_microusd")
+  actualMicroUsd      BigInt             @default(0) @map("actual_microusd")
+  status              BudgetPeriodStatus @default(OPEN)
+  createdAt           DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  ledgerEntries GeminiBudgetLedger[]
+
+  @@unique([billingProject, billingMonth], map: "uq_gemini_budget_periods_project_month")
+  @@index([billingMonth, status], map: "idx_gemini_budget_periods_month_status")
+  @@map("gemini_budget_periods")
+}
+
+model GeminiBudgetLedger {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId      String?         @map("workspace_id") @db.Uuid
+  agentRunId       String?         @map("agent_run_id") @db.Uuid
+  periodId         String          @map("period_id") @db.Uuid
+  billingProject   String          @map("billing_project") @db.VarChar(120)
+  billingMonth     DateTime        @map("billing_month") @db.Date
+  entryType        BudgetEntryType @map("entry_type")
+  reservedMicroUsd BigInt          @default(0) @map("reserved_microusd")
+  actualMicroUsd   BigInt          @default(0) @map("actual_microusd")
+  modelId          String?         @map("model_id") @db.VarChar(120)
+  inputTokens      Int?            @map("input_tokens")
+  outputTokens     Int?            @map("output_tokens")
+  usageMetadata    Json            @default("{}") @map("usage_metadata") @db.JsonB
+  idempotencyKey   String          @unique(map: "uq_gemini_budget_ledger_idempotency") @map("idempotency_key") @db.VarChar(160)
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  period    GeminiBudgetPeriod @relation(fields: [periodId], references: [id], onDelete: Restrict)
+  workspace Workspace?         @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  agentRun  AgentRun?          @relation(fields: [workspaceId, agentRunId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@index([periodId, createdAt], map: "idx_gemini_budget_ledger_period_created")
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_gemini_budget_ledger_workspace_created")
+  @@index([agentRunId], map: "idx_gemini_budget_ledger_agent_run")
+  @@index([billingProject, billingMonth], map: "idx_gemini_budget_ledger_project_month")
+  @@map("gemini_budget_ledger")
+}

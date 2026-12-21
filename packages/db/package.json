@@ -5,5 +5,23 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
+  },
+  "scripts": {
+    "postinstall": "prisma generate",
+    "db:generate": "prisma generate",
+    "db:validate": "prisma validate",
+    "db:migrate:dev": "prisma migrate dev",
+    "db:migrate:deploy": "prisma migrate deploy",
+    "db:seed": "node --env-file-if-exists=.env --experimental-strip-types ./src/seeds/demo-auth.ts",
+    "db:seed:catalog": "node --env-file-if-exists=.env --experimental-strip-types ./src/seeds/demo-catalog.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@carilaba/domain": "0.1.0",
+    "@prisma/client": "^6.19.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "prisma": "^6.19.3"
   }
 }
