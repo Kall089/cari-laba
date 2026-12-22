@@ -40,6 +40,114 @@ export const WORKER_SWEEPER_INTERVAL_MS = 60_000;
 export const LOST_QUEUE_JOB_THRESHOLD_MS = 15_000;
 export const UNKNOWN_VERIFICATION_WINDOW_MS = 60_000;
 
+export const UNKNOWN_RECONCILE_POLL_MS = 5_000;
+export const UNKNOWN_RECONCILE_OFFSETS_SEC = [0, 20, 40] as const;
+export const UNKNOWN_RECONCILE_LEASE_MS = 15_000;
+
+export type UnknownReconcileOffsetSec = (typeof UNKNOWN_RECONCILE_OFFSETS_SEC)[number];
+
+export interface UnknownReconciliationScheduleInput {
+  readonly unknownAt: Date;
+  readonly verifyBy: Date;
+  readonly now: Date;
+  readonly completedCheckOffsetsSec: readonly number[];
+}
+
+export type UnknownReconciliationScheduleDecision =
+  | { readonly action: "EXPIRE_UNVERIFIED" }
+  | { readonly action: "CHECK_DUE"; readonly dueOffsetSec: UnknownReconcileOffsetSec }
+  | { readonly action: "WAIT" };
+
+/**
+ * Pure bounded schedule evaluator for `UNKNOWN` execution reconciliation (`ADR-013`, `CF03`).
+ *
+ * Rules:
+ * - Deadline `now >= verifyBy` ALWAYS returns `EXPIRE_UNVERIFIED` immediately BEFORE any provider GET.
+ * - Otherwise picks the earliest offset in `[0, 20, 40]` not yet recorded in `completedCheckOffsetsSec`
+ *   whose due timestamp (`unknownAt + offset * 1000`) has elapsed.
+ * - If all offsets `[0, 20, 40]` are already completed and `now < verifyBy`, returns `WAIT` until
+ *   `verifyBy` elapses (zero extra provider GET calls beyond the bounded 3-check schedule).
+ */
+export function evaluateUnknownReconciliationSchedule(
+  input: UnknownReconciliationScheduleInput,
+): UnknownReconciliationScheduleDecision {
+  const nowMs = input.now.getTime();
+  if (nowMs >= input.verifyBy.getTime()) {
+    return { action: "EXPIRE_UNVERIFIED" };
+  }
+
+  const completed = new Set(input.completedCheckOffsetsSec);
+  const unknownAtMs = input.unknownAt.getTime();
+  for (const offsetSec of UNKNOWN_RECONCILE_OFFSETS_SEC) {
+    if (completed.has(offsetSec)) {
+      continue;
+    }
+    if (nowMs >= unknownAtMs + offsetSec * 1_000) {
+      return { action: "CHECK_DUE", dueOffsetSec: offsetSec };
+    }
+    return { action: "WAIT" };
+  }
+
+  return { action: "WAIT" };
+}
+
+export interface UnknownReconcileReadBackInput {
+  readonly observedPrice: IdrAmount | null;
+  readonly expectedPrice: IdrAmount;
+  readonly targetPrice: IdrAmount;
+  readonly observedResetEpoch: bigint;
+  readonly expectedResetEpoch: bigint;
+  readonly providerProvesPriorWriteStopped: boolean;
+  readonly now: Date;
+  readonly verifyBy: Date;
+}
+
+export type UnknownReconcileReadBackAction =
+  "RESOLVE_VERIFIED" | "RESOLVE_FAILED" | "RESOLVE_STALE" | "EXPIRE_UNVERIFIED" | "KEEP_UNKNOWN";
+
+/**
+ * Classifies a bounded read-only `getPrice` observation for an `UNKNOWN` execution (`R03`, `CF03`).
+ *
+ * Safety invariants:
+ * - Only `observedPrice === targetPrice` on matching `expectedResetEpoch` resolves to `VERIFIED`.
+ * - `observedPrice === expectedPrice` becomes `FAILED` ONLY when the provider explicitly proves
+ *   the prior ambiguous write effect has stopped (`providerProvesPriorWriteStopped === true`).
+ * - Drifted price (`!== expectedPrice && !== targetPrice`) becomes `STALE` ONLY when prior write stopped.
+ * - Otherwise stays `UNKNOWN` until `verifyBy` elapses, then transitions to `UNVERIFIED` quarantine.
+ */
+export function classifyUnknownReconcileReadBack(
+  input: UnknownReconcileReadBackInput,
+): UnknownReconcileReadBackAction {
+  const deadlineReached = input.now.getTime() >= input.verifyBy.getTime();
+
+  if (input.observedResetEpoch !== input.expectedResetEpoch) {
+    return deadlineReached ? "EXPIRE_UNVERIFIED" : "KEEP_UNKNOWN";
+  }
+
+  if (input.observedPrice !== null && input.observedPrice === input.targetPrice) {
+    return "RESOLVE_VERIFIED";
+  }
+
+  if (
+    input.observedPrice !== null &&
+    input.observedPrice === input.expectedPrice &&
+    input.providerProvesPriorWriteStopped
+  ) {
+    return "RESOLVE_FAILED";
+  }
+
+  if (
+    input.observedPrice !== null &&
+    input.observedPrice !== input.expectedPrice &&
+    input.observedPrice !== input.targetPrice &&
+    input.providerProvesPriorWriteStopped
+  ) {
+    return "RESOLVE_STALE";
+  }
+
+  return deadlineReached ? "EXPIRE_UNVERIFIED" : "KEEP_UNKNOWN";
+}
+
 /**
  * Computes bounded exponential backoff delay (ms) for outbox publish retries (`R01`).
  */
@@ -556,5 +664,127 @@ export interface WorkerExecutionPersistencePort {
     input: FinalizeClaimedExecutionInput,
   ): Promise<{ readonly applied: boolean }>;
 
+  listUnknownExecutionsForReconcile(
+    now: Date,
+    limit: number,
+  ): Promise<readonly UnknownReconcileCandidate[]>;
+
+  claimUnknownExecutionForReconcile(input: {
+    readonly workspaceId: string;
+    readonly executionId: string;
+    readonly leaseToken: string;
+    readonly leaseDurationMs: number;
+    readonly now: Date;
+  }): Promise<ClaimedUnknownExecutionContext | null>;
+
+  applyUnknownReconciliationDecision(
+    input: ApplyUnknownReconciliationDecisionInput,
+  ): Promise<{ readonly applied: boolean }>;
+
   pingDatabase(): Promise<boolean>;
 }
+
+export interface UnknownReconcileCandidate {
+  readonly workspaceId: string;
+  readonly executionId: string;
+  readonly unknownAt: Date;
+  readonly verifyBy: Date;
+}
+
+export interface ClaimedUnknownExecutionContext {
+  readonly workspaceId: string;
+  readonly executionId: string;
+  readonly proposalId: string;
+  readonly proposalVersion: number | null;
+  readonly listingId: string;
+  readonly connectionId: string;
+  readonly provider: ProviderCode;
+  readonly externalListingId: string;
+  readonly externalVariantId: string | null;
+  readonly expectedPrice: IdrAmount;
+  readonly targetPrice: IdrAmount;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly executeBy: Date;
+  readonly unknownAt: Date;
+  readonly verifyBy: Date;
+  readonly resetEpoch: bigint;
+  readonly workspaceResetEpoch: bigint;
+  readonly workspaceResetState: string;
+  readonly leaseToken: string;
+  readonly leaseUntil: Date;
+  readonly completedCheckOffsetsSec: readonly number[];
+  readonly latestAttemptId: string | null;
+}
+
+export type ApplyUnknownReconciliationDecisionInput =
+  | {
+      readonly action: "RESOLVE_VERIFIED";
+      readonly workspaceId: string;
+      readonly executionId: string;
+      readonly leaseToken: string;
+      readonly expectedResetEpoch: bigint;
+      readonly observedPrice: IdrAmount;
+      readonly readBackAt: Date;
+      readonly providerRequestId: string | null;
+      readonly verificationEvidence: VerificationEvidence;
+      readonly correlationId: string;
+      readonly now: Date;
+    }
+  | {
+      readonly action: "RESOLVE_FAILED";
+      readonly workspaceId: string;
+      readonly executionId: string;
+      readonly leaseToken: string;
+      readonly expectedResetEpoch: bigint;
+      readonly observedPrice: IdrAmount | null;
+      readonly readBackAt: Date | null;
+      readonly providerRequestId: string | null;
+      readonly errorCode: ErrorCode;
+      readonly errorMessageSafe: string;
+      readonly verificationEvidence: VerificationEvidence | null;
+      readonly correlationId: string;
+      readonly now: Date;
+    }
+  | {
+      readonly action: "RESOLVE_STALE";
+      readonly workspaceId: string;
+      readonly executionId: string;
+      readonly leaseToken: string;
+      readonly expectedResetEpoch: bigint;
+      readonly observedPrice: IdrAmount | null;
+      readonly readBackAt: Date | null;
+      readonly providerRequestId: string | null;
+      readonly verificationEvidence: VerificationEvidence | null;
+      readonly correlationId: string;
+      readonly now: Date;
+    }
+  | {
+      readonly action: "EXPIRE_UNVERIFIED";
+      readonly workspaceId: string;
+      readonly executionId: string;
+      readonly leaseToken: string;
+      readonly expectedResetEpoch: bigint;
+      readonly completedCheckOffsetSec: UnknownReconcileOffsetSec | null;
+      readonly observedPrice: IdrAmount | null;
+      readonly readBackAt: Date | null;
+      readonly providerRequestId: string | null;
+      readonly verificationEvidence: VerificationEvidence | null;
+      readonly reason: string;
+      readonly correlationId: string;
+      readonly now: Date;
+    }
+  | {
+      readonly action: "KEEP_UNKNOWN";
+      readonly workspaceId: string;
+      readonly executionId: string;
+      readonly leaseToken: string;
+      readonly expectedResetEpoch: bigint;
+      readonly completedCheckOffsetSec: UnknownReconcileOffsetSec | null;
+      readonly observedPrice: IdrAmount | null;
+      readonly readBackAt: Date | null;
+      readonly providerRequestId: string | null;
+      readonly verificationEvidence: VerificationEvidence | null;
+      readonly correlationId: string;
+      readonly now: Date;
+    };
