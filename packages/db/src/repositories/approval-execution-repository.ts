@@ -289,6 +289,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
           resourceType: input.resourceType,
           resourceId: input.resourceId,
           responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + APPROVAL_EXECUTION_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },

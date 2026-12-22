@@ -18,6 +18,7 @@ export { PrismaPriceRecommendationRepository } from "./repositories/recommendati
 export { PrismaProposalLifecycleRepository } from "./repositories/proposal-persistence-repository";
 export { PrismaApprovalExecutionRepository } from "./repositories/approval-execution-repository";
 export { PrismaWorkerExecutionRepository } from "./repositories/worker-execution-repository";
+export { PrismaActivityRepository } from "./repositories/activity-repository";
 export {
   PrismaApprovalRepository,
   PrismaExecutionRepository,

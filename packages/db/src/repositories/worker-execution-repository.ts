@@ -9,8 +9,10 @@ import {
   providerCapabilitySchema,
   UNKNOWN_VERIFICATION_WINDOW_MS,
   verificationEvidenceSchema,
+  type ApplyUnknownReconciliationDecisionInput,
   type AttemptNumber,
   type ClaimedOutboxRecord,
+  type ClaimedUnknownExecutionContext,
   type ClaimExecutionForProcessingResult,
   type ErrorCode,
   type ExecutionStatus,
@@ -18,6 +20,7 @@ import {
   type LostQueueJobCandidate,
   type OutboxStatus,
   type ProviderCapability,
+  type UnknownReconcileCandidate,
   type WorkerExecutionPersistencePort,
 } from "@carilaba/domain";
 
@@ -110,6 +113,70 @@ interface RawExpiredQueuedRow {
 interface RawExpiredLeaseRow {
   id: string;
   workspace_id: string;
+}
+
+interface RawUnknownReconcileCandidateRow {
+  id: string;
+  workspace_id: string;
+  unknown_at: Date;
+  verify_by: Date;
+}
+
+interface RawLockedUnknownExecutionRow {
+  id: string;
+  workspace_id: string;
+  proposal_id: string;
+  listing_id: string;
+  status: ExecutionStatus;
+  attempts: number;
+  execute_by: Date;
+  unknown_at: Date | null;
+  verify_by: Date | null;
+  lease_token: string | null;
+  lease_until: Date | null;
+  expected_price: bigint | string;
+  target_price: bigint | string;
+  reset_epoch: bigint | string;
+  last_error_metadata: Prisma.JsonValue | null;
+}
+
+function extractCompletedCheckOffsets(metadata: Prisma.JsonValue | null): number[] {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return [];
+  }
+  const raw = (metadata as Record<string, unknown>).verificationCheckOffsetsSec;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const unique = new Set<number>();
+  for (const item of raw) {
+    if (typeof item === "number" && Number.isInteger(item) && item >= 0) {
+      unique.add(item);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
+function mergeErrorMetadataWithOffsets(
+  existing: Prisma.JsonValue | null,
+  extraOffsets: readonly number[],
+  extraFields?: Readonly<Record<string, unknown>>,
+): Prisma.InputJsonValue {
+  const base: Record<string, unknown> =
+    existing && typeof existing === "object" && !Array.isArray(existing)
+      ? { ...(existing as Record<string, unknown>) }
+      : {};
+  const merged = new Set<number>(extractCompletedCheckOffsets(existing));
+  for (const offset of extraOffsets) {
+    if (Number.isInteger(offset) && offset >= 0) {
+      merged.add(offset);
+    }
+  }
+  return {
+    ...base,
+    ...(extraFields ?? {}),
+    verificationCheckOffsetsSec: Array.from(merged).sort((a, b) => a - b),
+  } as Prisma.InputJsonValue;
 }
 
 /**
@@ -529,6 +596,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
               lastErrorMetadata: {
                 reason: "worker_lease_expired_unknown",
                 expiredLeaseUntil: exec.lease_until.toISOString(),
+                verificationCheckOffsetsSec: [],
               } as Prisma.InputJsonValue,
               updatedAt: now,
             },
@@ -1201,9 +1269,16 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
                 new Date((input.unknownAt ?? input.now).getTime() + UNKNOWN_VERIFICATION_WINDOW_MS))
               : null,
             lastErrorCode: input.errorCode,
-            ...(input.errorMetadata !== null
-              ? { lastErrorMetadata: input.errorMetadata as Prisma.InputJsonValue }
-              : { lastErrorMetadata: Prisma.DbNull }),
+            ...(isUnknown
+              ? {
+                  lastErrorMetadata: {
+                    ...(input.errorMetadata ?? {}),
+                    verificationCheckOffsetsSec: [0],
+                  } as Prisma.InputJsonValue,
+                }
+              : input.errorMetadata !== null
+                ? { lastErrorMetadata: input.errorMetadata as Prisma.InputJsonValue }
+                : { lastErrorMetadata: Prisma.DbNull }),
             finishedAt: isUnknown ? null : input.now,
             updatedAt: input.now,
           },
@@ -1329,6 +1404,644 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             readBackPrice: input.readBackPrice !== null ? input.readBackPrice.toString() : null,
             providerRequestId: input.providerRequestId,
             errorCode: input.errorCode,
+          },
+          createdAt: input.now,
+        });
+
+        return { applied: true };
+      }, DEFAULT_TX_OPTIONS);
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async listUnknownExecutionsForReconcile(
+    now: Date,
+    limit: number,
+  ): Promise<readonly UnknownReconcileCandidate[]> {
+    const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
+    try {
+      const rows = await this.prisma.$queryRaw<RawUnknownReconcileCandidateRow[]>(Prisma.sql`
+        SELECT e.id, e.workspace_id, e.unknown_at, e.verify_by
+        FROM executions e
+        INNER JOIN workspaces w ON w.id = e.workspace_id
+        WHERE e.status = 'UNKNOWN'
+          AND e.unknown_at IS NOT NULL
+          AND e.verify_by IS NOT NULL
+          AND w.reset_state = 'ACTIVE'
+          AND (e.lease_token IS NULL OR e.lease_until <= ${now})
+        ORDER BY e.verify_by ASC, e.unknown_at ASC
+        LIMIT ${safeLimit}
+      `);
+
+      return rows.map((row) => ({
+        workspaceId: row.workspace_id,
+        executionId: row.id,
+        unknownAt: row.unknown_at,
+        verifyBy: row.verify_by,
+      }));
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async claimUnknownExecutionForReconcile(input: {
+    readonly workspaceId: string;
+    readonly executionId: string;
+    readonly leaseToken: string;
+    readonly leaseDurationMs: number;
+    readonly now: Date;
+  }): Promise<ClaimedUnknownExecutionContext | null> {
+    const leaseUntil = new Date(input.now.getTime() + input.leaseDurationMs);
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const wsRows = await tx.$queryRaw<RawWorkspaceRow[]>(Prisma.sql`
+          SELECT id, reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${input.workspaceId}::uuid
+          FOR SHARE
+        `);
+        const ws = wsRows[0];
+        if (!ws || ws.reset_state !== "ACTIVE") {
+          return null;
+        }
+
+        const execRows = await tx.$queryRaw<RawLockedUnknownExecutionRow[]>(Prisma.sql`
+          SELECT
+            id, workspace_id, proposal_id, listing_id, status, attempts, execute_by,
+            unknown_at, verify_by, lease_token, lease_until, expected_price, target_price,
+            reset_epoch, last_error_metadata
+          FROM executions
+          WHERE workspace_id = ${input.workspaceId}::uuid
+            AND id = ${input.executionId}::uuid
+          FOR UPDATE SKIP LOCKED
+        `);
+
+        const exec = execRows[0];
+        if (!exec || exec.status !== "UNKNOWN" || !exec.unknown_at || !exec.verify_by) {
+          return null;
+        }
+        if (exec.lease_token !== null && exec.lease_until && exec.lease_until > input.now) {
+          return null;
+        }
+
+        const [proposal, listing, latestAttempt] = await Promise.all([
+          tx.proposal.findUnique({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.proposal_id } },
+            select: { version: true },
+          }),
+          tx.marketplaceListing.findUnique({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
+            include: {
+              connection: {
+                select: {
+                  id: true,
+                  provider: true,
+                },
+              },
+            },
+          }),
+          tx.executionAttempt.findFirst({
+            where: { workspaceId: input.workspaceId, executionId: exec.id },
+            orderBy: { attemptNumber: "desc" },
+            select: { id: true },
+          }),
+        ]);
+
+        if (!listing) {
+          return null;
+        }
+
+        // Set BOTH lease_token and lease_until atomically to satisfy chk_executions_lease_pair
+        await tx.execution.update({
+          where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+          data: {
+            leaseToken: input.leaseToken,
+            leaseUntil,
+            updatedAt: input.now,
+          },
+        });
+
+        return {
+          workspaceId: input.workspaceId,
+          executionId: exec.id,
+          proposalId: exec.proposal_id,
+          proposalVersion: proposal?.version ?? null,
+          listingId: exec.listing_id,
+          connectionId: listing.connection.id,
+          provider: parseCanonicalProvider(listing.connection.provider),
+          externalListingId: listing.externalListingId,
+          externalVariantId: listing.externalVariantId,
+          expectedPrice: BigInt(exec.expected_price),
+          targetPrice: BigInt(exec.target_price),
+          attempts: exec.attempts,
+          maxAttempts: MAX_EXECUTION_ATTEMPTS,
+          executeBy: exec.execute_by,
+          unknownAt: exec.unknown_at,
+          verifyBy: exec.verify_by,
+          resetEpoch: BigInt(exec.reset_epoch),
+          workspaceResetEpoch: BigInt(ws.reset_epoch),
+          workspaceResetState: ws.reset_state,
+          leaseToken: input.leaseToken,
+          leaseUntil,
+          completedCheckOffsetsSec: extractCompletedCheckOffsets(exec.last_error_metadata),
+          latestAttemptId: latestAttempt?.id ?? null,
+        };
+      }, DEFAULT_TX_OPTIONS);
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async applyUnknownReconciliationDecision(
+    input: ApplyUnknownReconciliationDecisionInput,
+  ): Promise<{ readonly applied: boolean }> {
+    const validatedEvidence = input.verificationEvidence
+      ? verificationEvidenceSchema.parse(input.verificationEvidence)
+      : null;
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const wsRows = await tx.$queryRaw<RawWorkspaceRow[]>(Prisma.sql`
+          SELECT id, reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${input.workspaceId}::uuid
+          FOR SHARE
+        `);
+        const ws = wsRows[0];
+        if (!ws) {
+          return { applied: false };
+        }
+
+        const refExec = await tx.execution.findUnique({
+          where: { workspaceId_id: { workspaceId: input.workspaceId, id: input.executionId } },
+          select: { listingId: true, proposalId: true },
+        });
+        if (!refExec) {
+          return { applied: false };
+        }
+
+        await tx.$queryRaw(Prisma.sql`
+          SELECT id FROM marketplace_listings
+          WHERE workspace_id = ${input.workspaceId}::uuid AND id = ${refExec.listingId}::uuid
+          FOR UPDATE
+        `);
+
+        const execRows = await tx.$queryRaw<RawLockedUnknownExecutionRow[]>(Prisma.sql`
+          SELECT
+            id, workspace_id, proposal_id, listing_id, status, attempts, execute_by,
+            unknown_at, verify_by, lease_token, lease_until, expected_price, target_price,
+            reset_epoch, last_error_metadata
+          FROM executions
+          WHERE workspace_id = ${input.workspaceId}::uuid
+            AND id = ${input.executionId}::uuid
+          FOR UPDATE
+        `);
+
+        const exec = execRows[0];
+        if (!exec || exec.status !== "UNKNOWN" || exec.lease_token !== input.leaseToken) {
+          return { applied: false };
+        }
+
+        const latestAttempt = await tx.executionAttempt.findFirst({
+          where: { workspaceId: input.workspaceId, executionId: exec.id },
+          orderBy: { attemptNumber: "desc" },
+          select: { id: true },
+        });
+
+        const epochMatches =
+          ws.reset_state === "ACTIVE" && BigInt(ws.reset_epoch) === input.expectedResetEpoch;
+
+        if (input.action === "KEEP_UNKNOWN") {
+          const nextMetadata = mergeErrorMetadataWithOffsets(
+            exec.last_error_metadata,
+            input.completedCheckOffsetSec !== null ? [input.completedCheckOffsetSec] : [],
+          );
+
+          await tx.execution.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+            data: {
+              leaseToken: null,
+              leaseUntil: null,
+              readBackPrice: input.observedPrice,
+              readBackAt: input.readBackAt,
+              ...(input.providerRequestId !== null
+                ? { providerRequestId: input.providerRequestId }
+                : {}),
+              lastErrorMetadata: nextMetadata,
+              updatedAt: input.now,
+            },
+          });
+
+          if (latestAttempt && validatedEvidence !== null) {
+            await tx.executionAttempt.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: latestAttempt.id } },
+              data: {
+                observedPriceAfter: input.observedPrice,
+                readBackAt: input.readBackAt,
+                verificationEvidence: validatedEvidence as Prisma.InputJsonValue,
+              },
+            });
+          }
+
+          return { applied: true };
+        }
+
+        if (input.action === "RESOLVE_VERIFIED") {
+          await tx.execution.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+            data: {
+              status: "VERIFIED",
+              canRetry: false,
+              leaseToken: null,
+              leaseUntil: null,
+              readBackPrice: input.observedPrice,
+              readBackAt: input.readBackAt,
+              unknownAt: null,
+              verifyBy: null,
+              providerRequestId: input.providerRequestId,
+              lastErrorCode: null,
+              lastErrorMetadata: Prisma.DbNull,
+              finishedAt: input.now,
+              updatedAt: input.now,
+            },
+          });
+
+          if (epochMatches) {
+            await tx.marketplaceListing.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
+              data: {
+                price: input.observedPrice,
+                observedAt: input.readBackAt,
+                syncedAt: input.now,
+                freshness: "FRESH",
+                requiresReconciliation: false,
+                version: { increment: 1 },
+                updatedAt: input.now,
+              },
+            });
+          }
+
+          if (latestAttempt) {
+            await tx.executionAttempt.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: latestAttempt.id } },
+              data: {
+                status: "VERIFIED",
+                observedPriceAfter: input.observedPrice,
+                readBackAt: input.readBackAt,
+                providerRequestId: input.providerRequestId,
+                errorCode: null,
+                errorMessageSafe: null,
+                ...(validatedEvidence !== null
+                  ? { verificationEvidence: validatedEvidence as Prisma.InputJsonValue }
+                  : {}),
+                finishedAt: input.now,
+              },
+            });
+          }
+
+          await tx.listingReservation.updateMany({
+            where: {
+              workspaceId: input.workspaceId,
+              listingId: exec.listing_id,
+              holderType: "EXECUTION",
+              executionId: exec.id,
+              releasedAt: null,
+            },
+            data: {
+              releasedAt: input.now,
+              releaseReason: "VERIFIED",
+            },
+          });
+
+          await this.appendAuditLog(tx, {
+            workspaceId: input.workspaceId,
+            actorType: "WORKER",
+            event: "EXECUTION_RECONCILED_VERIFIED",
+            entityType: "Execution",
+            entityId: exec.id,
+            proposalId: exec.proposal_id,
+            executionId: exec.id,
+            version: null,
+            correlationId: input.correlationId,
+            resetEpoch: input.expectedResetEpoch,
+            payloadRedacted: {
+              attempts: exec.attempts,
+              status: "VERIFIED",
+              readBackPrice: input.observedPrice.toString(),
+              providerRequestId: input.providerRequestId,
+              externalWritesTriggered: 0,
+            },
+            createdAt: input.now,
+          });
+
+          return { applied: true };
+        }
+
+        if (input.action === "RESOLVE_FAILED") {
+          const canRetry =
+            epochMatches &&
+            exec.attempts < MAX_EXECUTION_ATTEMPTS &&
+            input.now.getTime() < exec.execute_by.getTime();
+
+          await tx.execution.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+            data: {
+              status: "FAILED",
+              canRetry,
+              leaseToken: null,
+              leaseUntil: null,
+              readBackPrice: input.observedPrice,
+              readBackAt: input.readBackAt,
+              unknownAt: null,
+              verifyBy: null,
+              providerRequestId: input.providerRequestId,
+              lastErrorCode: input.errorCode,
+              finishedAt: input.now,
+              updatedAt: input.now,
+            },
+          });
+
+          if (latestAttempt) {
+            await tx.executionAttempt.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: latestAttempt.id } },
+              data: {
+                status: "FAILED",
+                observedPriceAfter: input.observedPrice,
+                readBackAt: input.readBackAt,
+                providerRequestId: input.providerRequestId,
+                errorCode: input.errorCode,
+                errorMessageSafe: input.errorMessageSafe,
+                ...(validatedEvidence !== null
+                  ? { verificationEvidence: validatedEvidence as Prisma.InputJsonValue }
+                  : {}),
+                finishedAt: input.now,
+              },
+            });
+          }
+
+          if (canRetry) {
+            await tx.listingReservation.updateMany({
+              where: {
+                workspaceId: input.workspaceId,
+                listingId: exec.listing_id,
+                holderType: "EXECUTION",
+                executionId: exec.id,
+                releasedAt: null,
+              },
+              data: { reason: "FAILED_RETRYABLE" },
+            });
+          } else {
+            await tx.listingReservation.updateMany({
+              where: {
+                workspaceId: input.workspaceId,
+                listingId: exec.listing_id,
+                holderType: "EXECUTION",
+                executionId: exec.id,
+                releasedAt: null,
+              },
+              data: {
+                releasedAt: input.now,
+                releaseReason: "RETRY_EXHAUSTED",
+              },
+            });
+          }
+
+          await this.appendAuditLog(tx, {
+            workspaceId: input.workspaceId,
+            actorType: "WORKER",
+            event: "EXECUTION_RECONCILED_FAILED",
+            entityType: "Execution",
+            entityId: exec.id,
+            proposalId: exec.proposal_id,
+            executionId: exec.id,
+            version: null,
+            correlationId: input.correlationId,
+            resetEpoch: input.expectedResetEpoch,
+            payloadRedacted: {
+              attempts: exec.attempts,
+              status: "FAILED",
+              canRetry,
+              errorCode: input.errorCode,
+              externalWritesTriggered: 0,
+            },
+            createdAt: input.now,
+          });
+
+          return { applied: true };
+        }
+
+        if (input.action === "RESOLVE_STALE") {
+          await tx.execution.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+            data: {
+              status: "STALE",
+              canRetry: false,
+              leaseToken: null,
+              leaseUntil: null,
+              readBackPrice: input.observedPrice,
+              readBackAt: input.readBackAt,
+              unknownAt: null,
+              verifyBy: null,
+              providerRequestId: input.providerRequestId,
+              lastErrorCode: "STALE_PRICE",
+              finishedAt: input.now,
+              updatedAt: input.now,
+            },
+          });
+
+          if (epochMatches) {
+            await tx.marketplaceListing.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
+              data: {
+                freshness: "CONFLICT",
+                observedAt: input.readBackAt ?? input.now,
+                updatedAt: input.now,
+              },
+            });
+          }
+
+          if (latestAttempt) {
+            await tx.executionAttempt.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: latestAttempt.id } },
+              data: {
+                status: "STALE",
+                observedPriceAfter: input.observedPrice,
+                readBackAt: input.readBackAt,
+                providerRequestId: input.providerRequestId,
+                errorCode: "STALE_PRICE",
+                errorMessageSafe:
+                  "Harga aktual pada marketplace sudah berubah selama jendela rekonsiliasi.",
+                ...(validatedEvidence !== null
+                  ? { verificationEvidence: validatedEvidence as Prisma.InputJsonValue }
+                  : {}),
+                finishedAt: input.now,
+              },
+            });
+          }
+
+          await tx.listingReservation.updateMany({
+            where: {
+              workspaceId: input.workspaceId,
+              listingId: exec.listing_id,
+              holderType: "EXECUTION",
+              executionId: exec.id,
+              releasedAt: null,
+            },
+            data: {
+              releasedAt: input.now,
+              releaseReason: "STALE",
+            },
+          });
+
+          await this.appendAuditLog(tx, {
+            workspaceId: input.workspaceId,
+            actorType: "WORKER",
+            event: "EXECUTION_RECONCILED_STALE",
+            entityType: "Execution",
+            entityId: exec.id,
+            proposalId: exec.proposal_id,
+            executionId: exec.id,
+            version: null,
+            correlationId: input.correlationId,
+            resetEpoch: input.expectedResetEpoch,
+            payloadRedacted: {
+              attempts: exec.attempts,
+              status: "STALE",
+              readBackPrice: input.observedPrice !== null ? input.observedPrice.toString() : null,
+              externalWritesTriggered: 0,
+            },
+            createdAt: input.now,
+          });
+
+          return { applied: true };
+        }
+
+        // EXPIRE_UNVERIFIED -> per-listing quarantine (CF03)
+        const nextMetadata = mergeErrorMetadataWithOffsets(
+          exec.last_error_metadata,
+          input.completedCheckOffsetSec !== null ? [input.completedCheckOffsetSec] : [],
+          {
+            quarantineReason: input.reason,
+            quarantinedAt: input.now.toISOString(),
+          },
+        );
+
+        await tx.execution.update({
+          where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.id } },
+          data: {
+            status: "UNVERIFIED",
+            canRetry: false,
+            leaseToken: null,
+            leaseUntil: null,
+            ...(input.observedPrice !== null ? { readBackPrice: input.observedPrice } : {}),
+            ...(input.readBackAt !== null ? { readBackAt: input.readBackAt } : {}),
+            ...(input.providerRequestId !== null
+              ? { providerRequestId: input.providerRequestId }
+              : {}),
+            lastErrorCode: "VERIFICATION_TIMEOUT",
+            lastErrorMetadata: nextMetadata,
+            finishedAt: input.now,
+            updatedAt: input.now,
+          },
+        });
+
+        // Quarantine ONLY this listing when still in the same active resetEpoch (never pollute a newer resetEpoch!)
+        if (epochMatches) {
+          await tx.marketplaceListing.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
+            data: {
+              requiresReconciliation: true,
+              freshness: "UNKNOWN",
+              updatedAt: input.now,
+            },
+          });
+
+          // Convert active reservation in-place to UNVERIFIED_QUARANTINE (or create if missing)
+          const updatedRes = await tx.listingReservation.updateMany({
+            where: {
+              workspaceId: input.workspaceId,
+              listingId: exec.listing_id,
+              holderType: "EXECUTION",
+              executionId: exec.id,
+              releasedAt: null,
+            },
+            data: {
+              reason: "UNVERIFIED_QUARANTINE",
+            },
+          });
+
+          if (updatedRes.count === 0) {
+            await tx.listingReservation.create({
+              data: {
+                workspaceId: input.workspaceId,
+                listingId: exec.listing_id,
+                holderType: "EXECUTION",
+                proposalId: exec.proposal_id,
+                executionId: exec.id,
+                reason: "UNVERIFIED_QUARANTINE",
+                resetEpoch: input.expectedResetEpoch,
+                acquiredAt: input.now,
+              },
+            });
+          }
+        } else {
+          // Stale resetEpoch: release any lingering reservation held by this old execution without touching the new epoch's listing
+          await tx.listingReservation.updateMany({
+            where: {
+              workspaceId: input.workspaceId,
+              listingId: exec.listing_id,
+              holderType: "EXECUTION",
+              executionId: exec.id,
+              releasedAt: null,
+            },
+            data: {
+              releasedAt: input.now,
+              releaseReason: "RESET_DEMO",
+            },
+          });
+        }
+
+        if (latestAttempt) {
+          await tx.executionAttempt.update({
+            where: { workspaceId_id: { workspaceId: input.workspaceId, id: latestAttempt.id } },
+            data: {
+              status: "UNVERIFIED",
+              ...(input.observedPrice !== null ? { observedPriceAfter: input.observedPrice } : {}),
+              ...(input.readBackAt !== null ? { readBackAt: input.readBackAt } : {}),
+              ...(input.providerRequestId !== null
+                ? { providerRequestId: input.providerRequestId }
+                : {}),
+              errorCode: "VERIFICATION_TIMEOUT",
+              errorMessageSafe:
+                "Batas verifikasi read-back (60 detik) terlewati tanpa kepastian harga aktual. Listing dikarantina untuk rekonsiliasi manual.",
+              ...(validatedEvidence !== null
+                ? { verificationEvidence: validatedEvidence as Prisma.InputJsonValue }
+                : {}),
+              finishedAt: input.now,
+            },
+          });
+        }
+
+        await this.appendAuditLog(tx, {
+          workspaceId: input.workspaceId,
+          actorType: "WORKER",
+          event: "EXECUTION_UNVERIFIED_QUARANTINED",
+          entityType: "Execution",
+          entityId: exec.id,
+          proposalId: exec.proposal_id,
+          executionId: exec.id,
+          version: null,
+          correlationId: input.correlationId,
+          resetEpoch: input.expectedResetEpoch,
+          payloadRedacted: {
+            attempts: exec.attempts,
+            status: "UNVERIFIED",
+            canRetry: false,
+            requiresReconciliation: true,
+            errorCode: "VERIFICATION_TIMEOUT",
+            reason: input.reason,
+            externalWritesTriggered: 0,
           },
           createdAt: input.now,
         });

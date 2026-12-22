@@ -303,6 +303,7 @@ export class PrismaProductCostRepository
           resourceType: "ProductCost",
           resourceId: input.productId,
           responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + COST_UPDATE_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },
