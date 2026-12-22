@@ -21,6 +21,11 @@ export {
   type PriceExecutionQueuePort,
 } from "./queues/price-execution-queue.ts";
 export {
+  UnknownExecutionReconciler,
+  type UnknownExecutionReconcilerOptions,
+  type UnknownReconcileCycleSummary,
+} from "./reconciler/unknown-execution-reconciler.ts";
+export {
   createPriceExecutionWorkerRuntime,
   type CreateWorkerRuntimeOptions,
   type PriceExecutionWorkerRuntime,

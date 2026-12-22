@@ -11,6 +11,7 @@ export interface WorkerHealthSnapshot {
   readonly startedAt: string;
   readonly lastPublisherTickAt: string | null;
   readonly lastSweeperTickAt: string | null;
+  readonly lastReconcilerTickAt: string | null;
   readonly databaseOk: boolean;
   readonly redisOk: boolean;
   readonly healthy: boolean;
@@ -24,6 +25,7 @@ export class WorkerHealthMonitor {
   private state: WorkerLifecycleState = "STARTING";
   private lastPublisherTickAt: Date | null = null;
   private lastSweeperTickAt: Date | null = null;
+  private lastReconcilerTickAt: Date | null = null;
   private httpServer: Server | null = null;
 
   constructor(options: {
@@ -48,6 +50,10 @@ export class WorkerHealthMonitor {
     this.lastSweeperTickAt = timestamp;
   }
 
+  public recordReconcilerTick(timestamp: Date): void {
+    this.lastReconcilerTickAt = timestamp;
+  }
+
   public async checkHealth(): Promise<WorkerHealthSnapshot> {
     const [databaseOk, redisOk] = await Promise.all([
       this.repo.pingDatabase(),
@@ -59,6 +65,9 @@ export class WorkerHealthMonitor {
       startedAt: this.startedAt.toISOString(),
       lastPublisherTickAt: this.lastPublisherTickAt ? this.lastPublisherTickAt.toISOString() : null,
       lastSweeperTickAt: this.lastSweeperTickAt ? this.lastSweeperTickAt.toISOString() : null,
+      lastReconcilerTickAt: this.lastReconcilerTickAt
+        ? this.lastReconcilerTickAt.toISOString()
+        : null,
       databaseOk,
       redisOk,
       healthy: this.state === "READY" && databaseOk && redisOk,
