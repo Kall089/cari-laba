@@ -3,8 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   classifyPostWriteOutcome,
   classifyPreWritePriceObservation,
+  classifyUnknownReconcileReadBack,
   computeOutboxBackoffMs,
+  evaluateUnknownReconciliationSchedule,
   EXECUTION_FINAL_SLA_MS,
+  UNKNOWN_RECONCILE_OFFSETS_SEC,
+  UNKNOWN_RECONCILE_POLL_MS,
   UNKNOWN_VERIFICATION_WINDOW_MS,
 } from "./worker-execution-contracts";
 
@@ -200,5 +204,157 @@ describe("CORE-11 worker execution domain contracts (ADR-012)", () => {
     expect(staysUnknown.verifyBy).toEqual(
       new Date(BASE_NOW.getTime() + UNKNOWN_VERIFICATION_WINDOW_MS),
     );
+  });
+
+  it("evaluates bounded t=0/20/40s UNKNOWN reconciliation schedule and expires immediately at verifyBy", () => {
+    expect(UNKNOWN_RECONCILE_POLL_MS).toBe(5_000);
+    expect(UNKNOWN_RECONCILE_OFFSETS_SEC).toEqual([0, 20, 40]);
+
+    const unknownAt = new Date("2026-12-22T10:00:00.000Z");
+    const verifyBy = new Date("2026-12-22T10:01:00.000Z");
+
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: unknownAt,
+        completedCheckOffsetsSec: [],
+      }),
+    ).toEqual({ action: "CHECK_DUE", dueOffsetSec: 0 });
+
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: new Date(unknownAt.getTime() + 10_000),
+        completedCheckOffsetsSec: [0],
+      }),
+    ).toEqual({ action: "WAIT" });
+
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: new Date(unknownAt.getTime() + 20_000),
+        completedCheckOffsetsSec: [0],
+      }),
+    ).toEqual({ action: "CHECK_DUE", dueOffsetSec: 20 });
+
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: new Date(unknownAt.getTime() + 45_000),
+        completedCheckOffsetsSec: [0, 20],
+      }),
+    ).toEqual({ action: "CHECK_DUE", dueOffsetSec: 40 });
+
+    // All 3 checks completed before verifyBy -> WAIT (0 extra GET calls)
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: new Date(unknownAt.getTime() + 50_000),
+        completedCheckOffsetsSec: [0, 20, 40],
+      }),
+    ).toEqual({ action: "WAIT" });
+
+    // At or past verifyBy -> EXPIRE_UNVERIFIED immediately BEFORE any GET
+    expect(
+      evaluateUnknownReconciliationSchedule({
+        unknownAt,
+        verifyBy,
+        now: verifyBy,
+        completedCheckOffsetsSec: [0],
+      }),
+    ).toEqual({ action: "EXPIRE_UNVERIFIED" });
+  });
+
+  it("classifies UNKNOWN read-back safely without false FAILED when prior write effect is unproven (CF03)", () => {
+    const unknownAt = new Date("2026-12-22T10:00:00.000Z");
+    const verifyBy = new Date("2026-12-22T10:01:00.000Z");
+    const midWindow = new Date("2026-12-22T10:00:25.000Z");
+
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 110_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 0n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: false,
+        now: midWindow,
+        verifyBy,
+      }),
+    ).toBe("RESOLVE_VERIFIED");
+
+    // Epoch mismatch MUST NOT verify even if price numerically equals targetPrice
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 110_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 1n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: true,
+        now: midWindow,
+        verifyBy,
+      }),
+    ).toBe("KEEP_UNKNOWN");
+
+    // Observed expectedPrice WITHOUT proof prior write stopped MUST stay UNKNOWN (never FAILED)
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 100_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 0n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: false,
+        now: midWindow,
+        verifyBy,
+      }),
+    ).toBe("KEEP_UNKNOWN");
+
+    // Observed expectedPrice WITH explicit provider proof prior write stopped -> RESOLVE_FAILED
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 100_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 0n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: true,
+        now: midWindow,
+        verifyBy,
+      }),
+    ).toBe("RESOLVE_FAILED");
+
+    // Drifted price WITH proof -> RESOLVE_STALE; WITHOUT proof -> KEEP_UNKNOWN
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 105_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 0n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: true,
+        now: midWindow,
+        verifyBy,
+      }),
+    ).toBe("RESOLVE_STALE");
+
+    expect(
+      classifyUnknownReconcileReadBack({
+        observedPrice: 100_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        observedResetEpoch: 0n,
+        expectedResetEpoch: 0n,
+        providerProvesPriorWriteStopped: false,
+        now: verifyBy,
+        verifyBy,
+      }),
+    ).toBe("EXPIRE_UNVERIFIED");
   });
 });

@@ -971,6 +971,7 @@ export class PrismaCatalogRepository
           resourceType: "MarketplaceConnection",
           resourceId: input.connectionId,
           responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + FAULT_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },

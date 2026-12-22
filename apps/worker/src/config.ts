@@ -3,6 +3,8 @@ import {
   OUTBOX_CLAIM_LEASE_MS,
   OUTBOX_PUBLISHER_BATCH_SIZE,
   OUTBOX_PUBLISHER_POLL_MS,
+  UNKNOWN_RECONCILE_LEASE_MS,
+  UNKNOWN_RECONCILE_POLL_MS,
   WORKER_DEFAULT_CONCURRENCY,
   WORKER_LEASE_DURATION_MS,
   WORKER_SWEEPER_INTERVAL_MS,
@@ -34,6 +36,9 @@ const workerConfigSchema = z
     outboxClaimLeaseMs: z.number().int().min(5_000).max(300_000),
     sweeperIntervalMs: z.number().int().min(1_000).max(300_000),
     lostJobThresholdMs: z.number().int().min(1_000).max(300_000),
+    unknownReconcileIntervalMs: z.number().int().min(200).max(60_000).optional(),
+    unknownReconcileBatchSize: z.number().int().min(1).max(100).optional(),
+    unknownReconcileLeaseMs: z.number().int().min(2_000).max(120_000).optional(),
     healthPort: z.number().int().min(1).max(65_535).nullable(),
     healthHost: z.string().trim().min(1).max(120),
   })
@@ -71,6 +76,15 @@ export function loadWorkerConfig(
     ),
     lostJobThresholdMs: positiveIntFromEnv(LOST_QUEUE_JOB_THRESHOLD_MS, 1_000, 300_000).parse(
       env.LOST_QUEUE_JOB_THRESHOLD_MS,
+    ),
+    unknownReconcileIntervalMs: positiveIntFromEnv(UNKNOWN_RECONCILE_POLL_MS, 200, 60_000).parse(
+      env.UNKNOWN_RECONCILE_INTERVAL_MS,
+    ),
+    unknownReconcileBatchSize: positiveIntFromEnv(20, 1, 100).parse(
+      env.UNKNOWN_RECONCILE_BATCH_SIZE,
+    ),
+    unknownReconcileLeaseMs: positiveIntFromEnv(UNKNOWN_RECONCILE_LEASE_MS, 2_000, 120_000).parse(
+      env.UNKNOWN_RECONCILE_LEASE_MS,
     ),
     healthPort: parsedHealthPort,
     healthHost: env.WORKER_HEALTH_HOST?.trim() || "127.0.0.1",

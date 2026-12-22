@@ -18,6 +18,7 @@ import {
   BullMqPriceExecutionQueue,
   createWorkerRedisConnection,
 } from "./queues/price-execution-queue.ts";
+import { UnknownExecutionReconciler } from "./reconciler/unknown-execution-reconciler.ts";
 import { ExecutionSweeper } from "./sweeper/execution-sweeper.ts";
 
 export interface CreateWorkerRuntimeOptions {
@@ -34,6 +35,7 @@ export interface PriceExecutionWorkerRuntime {
   readonly bullWorker: Worker<PriceExecutionOutboxPayload>;
   readonly publisher: OutboxPublisher;
   readonly sweeper: ExecutionSweeper;
+  readonly reconciler: UnknownExecutionReconciler;
   readonly processor: PriceExecutionProcessor;
   readonly health: WorkerHealthMonitor;
   start(): Promise<void>;
@@ -104,6 +106,22 @@ export function createPriceExecutionWorkerRuntime(
     onTick: (ts) => health.recordSweeperTick(ts),
   });
 
+  const reconciler = new UnknownExecutionReconciler({
+    repo,
+    adapter,
+    ...(config.unknownReconcileIntervalMs !== undefined
+      ? { pollIntervalMs: config.unknownReconcileIntervalMs }
+      : {}),
+    ...(config.unknownReconcileBatchSize !== undefined
+      ? { batchSize: config.unknownReconcileBatchSize }
+      : {}),
+    ...(config.unknownReconcileLeaseMs !== undefined
+      ? { leaseDurationMs: config.unknownReconcileLeaseMs }
+      : {}),
+    now,
+    onTick: (ts) => health.recordReconcilerTick(ts),
+  });
+
   const workerRedis: Redis = createWorkerRedisConnection(config.redisUrl);
   const bullWorker = new Worker<PriceExecutionOutboxPayload>(
     PRICE_EXECUTION_QUEUE_NAME,
@@ -149,6 +167,7 @@ export function createPriceExecutionWorkerRuntime(
     bullWorker,
     publisher,
     sweeper,
+    reconciler,
     processor,
     health,
 
@@ -163,6 +182,7 @@ export function createPriceExecutionWorkerRuntime(
       if (options.autoStartLoops !== false) {
         publisher.start();
         sweeper.start();
+        reconciler.start();
       }
 
       if (config.healthPort !== null) {
@@ -195,6 +215,7 @@ export function createPriceExecutionWorkerRuntime(
 
       await publisher.stop();
       await sweeper.stop();
+      await reconciler.stop();
       await health.stopHttpServer();
       await bullWorker.close();
       await workerRedis.quit().catch(() => {

@@ -433,6 +433,7 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         resourceType: "Proposal",
         resourceId: input.resourceId,
         responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
+        createdAt: input.completedAt,
         expiresAt: new Date(input.completedAt.getTime() + PROPOSAL_MUTATION_IDEMPOTENCY_TTL_MS),
         completedAt: input.completedAt,
       },
@@ -807,6 +808,13 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           });
         }
 
+        if (listing.requiresReconciliation) {
+          throw new AppError({
+            code: "LISTING_BUSY",
+            message:
+              "Listing sedang dikarantina menunggu rekonsiliasi status eksekusi sebelumnya dan tidak dapat diusulkan.",
+          });
+        }
         if (
           listing.status !== "ACTIVE" ||
           listing.price === null ||
@@ -830,13 +838,6 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
             code: "STALE_PRICE",
             message:
               "Harga listing saat ini telah berubah sejak rekomendasi dibuat. Hitung ulang rekomendasi.",
-          });
-        }
-        if (listing.requiresReconciliation) {
-          throw new AppError({
-            code: "LISTING_BUSY",
-            message:
-              "Listing sedang dikarantina menunggu rekonsiliasi status eksekusi sebelumnya dan tidak dapat diusulkan.",
           });
         }
       }
@@ -2069,6 +2070,10 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           }
         : null;
 
+      const listingRequiresReconciliationById = new Map(
+        proposal.items.map((item) => [item.listingId, item.listing.requiresReconciliation]),
+      );
+
       const executionDtos: ProposalDetailExecutionDto[] = proposal.executions.map((exec) => ({
         id: exec.id,
         listingId: exec.listingId,
@@ -2098,6 +2103,9 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           exec.status === "VERIFIED"
             ? ((exec.readBackAt ?? exec.finishedAt)?.toISOString() ?? null)
             : null,
+        unknownAt: exec.unknownAt ? exec.unknownAt.toISOString() : null,
+        verifyBy: exec.verifyBy ? exec.verifyBy.toISOString() : null,
+        requiresReconciliation: listingRequiresReconciliationById.get(exec.listingId) ?? false,
         lastErrorCode: exec.lastErrorCode,
       }));
 

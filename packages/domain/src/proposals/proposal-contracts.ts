@@ -253,6 +253,9 @@ export const proposalDetailExecutionDtoSchema = z
     startedAt: z.string().datetime({ offset: true }).nullable(),
     finishedAt: z.string().datetime({ offset: true }).nullable(),
     verifiedAt: z.string().datetime({ offset: true }).nullable(),
+    unknownAt: z.string().datetime({ offset: true }).nullable(),
+    verifyBy: z.string().datetime({ offset: true }).nullable(),
+    requiresReconciliation: z.boolean(),
     lastErrorCode: z.string().max(80).nullable(),
   })
   .strict();

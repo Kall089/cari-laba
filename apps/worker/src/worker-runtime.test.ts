@@ -1,6 +1,8 @@
 import type {
+  ApplyUnknownReconciliationDecisionInput,
   ClaimedExecutionContext,
   ClaimedOutboxRecord,
+  ClaimedUnknownExecutionContext,
   FinalizeClaimedExecutionInput,
   WorkerExecutionPersistencePort,
 } from "@carilaba/domain";
@@ -10,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PriceExecutionProcessor } from "./processors/price-execution-processor.ts";
 import { OutboxPublisher } from "./publisher/outbox-publisher.ts";
 import type { PriceExecutionQueuePort } from "./queues/price-execution-queue.ts";
+import { UnknownExecutionReconciler } from "./reconciler/unknown-execution-reconciler.ts";
 import { ExecutionSweeper } from "./sweeper/execution-sweeper.ts";
 
 const NOW = new Date("2026-12-21T10:00:00.000Z");
@@ -68,6 +71,9 @@ function makeMockRepo(
     })),
     recordPreWriteObservationOnAttempt: vi.fn(async () => true),
     finalizeClaimedExecution: vi.fn(async () => ({ applied: true })),
+    listUnknownExecutionsForReconcile: vi.fn(async () => []),
+    claimUnknownExecutionForReconcile: vi.fn(async () => null),
+    applyUnknownReconciliationDecision: vi.fn(async () => ({ applied: true })),
     pingDatabase: vi.fn(async () => true),
     ...overrides,
   };
@@ -338,5 +344,105 @@ describe("CORE-11 OutboxPublisher, ExecutionSweeper, and 7-Step PriceExecutionPr
     });
     expect(finalizedCalls[1]?.executionStatus).toBe("UNKNOWN");
     expect(finalizedCalls[1]?.canRetry).toBe(false);
+  });
+
+  it("UnknownExecutionReconciler resolves targetPrice -> VERIFIED with 0 updatePrice calls (R03) and quarantines UNVERIFIED at verifyBy with 0 GET calls (CF03)", async () => {
+    const unknownAt = NOW;
+    const verifyBy = new Date(NOW.getTime() + 60_000);
+    const makeClaimedUnknown = (
+      completedCheckOffsetsSec: readonly number[],
+      leaseToken: string,
+    ): ClaimedUnknownExecutionContext => ({
+      workspaceId: WS_ID,
+      executionId: EXEC_ID,
+      proposalId: PROP_ID,
+      proposalVersion: 1,
+      listingId: LISTING_ID,
+      connectionId: CONN_ID,
+      provider: "simulator-a",
+      externalListingId: "EXT-SIM-A-KOPI-01",
+      externalVariantId: null,
+      expectedPrice: 100_000n,
+      targetPrice: 112_000n,
+      attempts: 1,
+      maxAttempts: 3,
+      executeBy: EXECUTE_BY,
+      unknownAt,
+      verifyBy,
+      resetEpoch: 0n,
+      workspaceResetEpoch: 0n,
+      workspaceResetState: "ACTIVE",
+      leaseToken,
+      leaseUntil: new Date(NOW.getTime() + 15_000),
+      completedCheckOffsetsSec,
+      latestAttemptId: ATTEMPT_ID,
+    });
+
+    // Case 1 (R03): at t=+20s, getPrice sees targetPrice 112000 -> RESOLVE_VERIFIED, 0 updatePrice calls
+    const decisions1: ApplyUnknownReconciliationDecisionInput[] = [];
+    const repo1 = makeMockRepo({
+      listUnknownExecutionsForReconcile: vi.fn(async () => [
+        { workspaceId: WS_ID, executionId: EXEC_ID, unknownAt, verifyBy },
+      ]),
+      claimUnknownExecutionForReconcile: vi.fn(async (input) =>
+        makeClaimedUnknown([0], input.leaseToken),
+      ),
+      applyUnknownReconciliationDecision: vi.fn(async (input) => {
+        decisions1.push(input);
+        return { applied: true };
+      }),
+    });
+    const adapterVerified = makeMockAdapter({
+      getPrice: vi.fn(async () => ({
+        externalListingId: "EXT-SIM-A-KOPI-01",
+        externalVariantId: null,
+        price: "112000",
+        currencyCode: "IDR" as const,
+        minPrice: "1000",
+        maxPrice: "10000000",
+        priceStep: "1000",
+        status: "ACTIVE" as const,
+        resetEpoch: 0,
+        observedAt: new Date(NOW.getTime() + 20_000),
+        providerRequestId: "sim-rec-20s",
+      })),
+    });
+
+    const reconciler1 = new UnknownExecutionReconciler({
+      repo: repo1,
+      adapter: adapterVerified,
+      now: () => new Date(NOW.getTime() + 20_000),
+    });
+    const summary1 = await reconciler1.runReconcileCycle();
+    expect(summary1.verified).toBe(1);
+    expect(adapterVerified.updatePrice).not.toHaveBeenCalled();
+    expect(adapterVerified.getPrice).toHaveBeenCalledTimes(1);
+    expect(decisions1[0]?.action).toBe("RESOLVE_VERIFIED");
+
+    // Case 2 (CF03): past verifyBy (t=+60s) -> EXPIRE_UNVERIFIED immediately with 0 GET and 0 updatePrice calls
+    const decisions2: ApplyUnknownReconciliationDecisionInput[] = [];
+    const repo2 = makeMockRepo({
+      listUnknownExecutionsForReconcile: vi.fn(async () => [
+        { workspaceId: WS_ID, executionId: EXEC_ID, unknownAt, verifyBy },
+      ]),
+      claimUnknownExecutionForReconcile: vi.fn(async (input) =>
+        makeClaimedUnknown([0, 20, 40], input.leaseToken),
+      ),
+      applyUnknownReconciliationDecision: vi.fn(async (input) => {
+        decisions2.push(input);
+        return { applied: true };
+      }),
+    });
+    const adapterNoCalls = makeMockAdapter();
+    const reconciler2 = new UnknownExecutionReconciler({
+      repo: repo2,
+      adapter: adapterNoCalls,
+      now: () => verifyBy,
+    });
+    const summary2 = await reconciler2.runReconcileCycle();
+    expect(summary2.unverifiedQuarantined).toBe(1);
+    expect(adapterNoCalls.getPrice).not.toHaveBeenCalled();
+    expect(adapterNoCalls.updatePrice).not.toHaveBeenCalled();
+    expect(decisions2[0]?.action).toBe("EXPIRE_UNVERIFIED");
   });
 });
