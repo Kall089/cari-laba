@@ -1,0 +1,91 @@
+import {
+  PRICE_EXECUTION_JOB_NAME,
+  PRICE_EXECUTION_QUEUE_NAME,
+  priceExecutionOutboxPayloadSchema,
+  type PriceExecutionOutboxPayload,
+} from "@carilaba/domain";
+import { Queue } from "bullmq";
+import { Redis } from "ioredis";
+
+/**
+ * Minimal queue port decouples OutboxPublisher & ExecutionSweeper from BullMQ/Redis
+ * for fast deterministic unit testing while using real BullMQ + Redis 7 in runtime.
+ */
+export interface PriceExecutionQueuePort {
+  enqueuePriceExecutionEvent(payload: PriceExecutionOutboxPayload): Promise<void>;
+  hasActiveOrWaitingJob(eventId: string): Promise<boolean>;
+  pingRedis(): Promise<boolean>;
+  close(): Promise<void>;
+}
+
+/**
+ * Creates a BullMQ-compatible `ioredis` connection (`maxRetriesPerRequest: null`).
+ */
+export function createWorkerRedisConnection(redisUrl: string): Redis {
+  return new Redis(redisUrl, {
+    maxRetriesPerRequest: null,
+    enableReadyCheck: true,
+    lazyConnect: false,
+  });
+}
+
+export class BullMqPriceExecutionQueue implements PriceExecutionQueuePort {
+  private readonly redis: Redis;
+  private readonly queue: Queue<PriceExecutionOutboxPayload>;
+
+  constructor(options: { readonly redisUrl: string; readonly queuePrefix?: string }) {
+    this.redis = createWorkerRedisConnection(options.redisUrl);
+    this.queue = new Queue<PriceExecutionOutboxPayload>(PRICE_EXECUTION_QUEUE_NAME, {
+      connection: this.redis,
+      prefix: options.queuePrefix ?? "carilaba",
+      defaultJobOptions: {
+        attempts: 1,
+        removeOnComplete: 1_000,
+        removeOnFail: 5_000,
+      },
+    });
+  }
+
+  public get rawQueue(): Queue<PriceExecutionOutboxPayload> {
+    return this.queue;
+  }
+
+  public async enqueuePriceExecutionEvent(payload: PriceExecutionOutboxPayload): Promise<void> {
+    const validated = priceExecutionOutboxPayloadSchema.parse(payload);
+    await this.queue.add(PRICE_EXECUTION_JOB_NAME, validated, {
+      jobId: validated.eventId,
+      attempts: 1,
+    });
+  }
+
+  public async hasActiveOrWaitingJob(eventId: string): Promise<boolean> {
+    const job = await this.queue.getJob(eventId);
+    if (!job) {
+      return false;
+    }
+    const state = await job.getState();
+    return (
+      state === "waiting" || state === "active" || state === "delayed" || state === "prioritized"
+    );
+  }
+
+  public async pingRedis(): Promise<boolean> {
+    try {
+      const pong = await this.redis.ping();
+      return pong === "PONG";
+    } catch {
+      return false;
+    }
+  }
+
+  public async obliterateForTests(): Promise<void> {
+    await this.queue.obliterate({ force: true });
+  }
+
+  public async close(): Promise<void> {
+    await this.queue.close();
+    await this.redis.quit().catch(() => {
+      this.redis.disconnect();
+    });
+  }
+}
