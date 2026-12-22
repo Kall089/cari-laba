@@ -4442,13 +4442,13 @@ CariLaba mempunyai rancangan produk, arsitektur, database, alur Agent, governanc
 
 Rancangan ini menetapkan arah pengembangan dan menjadi dasar implementasi bertahap.
 
-## 26.2 Implementation Status (`development` Baseline — 21 Desember 2026)
+## 26.2 Implementation Status (`development` Baseline — 22 Desember 2026)
 
 Status setiap fitur ditentukan berdasarkan implementasi dan pengujian aktual pada repository:
 
 | Work Package | Cakupan | Status Aktual | Bukti Verifikasi Repository |
 |---|---|---|---|
-| `F0` | Monorepo, CI guardrails, Docker Compose PG16 + Redis 7, 12 ADR (`ADR-001`–`ADR-012`) | **Selesai (Merged)** | PR #1, #4, CI `Engineering Guardrails & Build` |
+| `F0` | Monorepo, CI guardrails, Docker Compose PG16 + Redis 7, 13 ADR (`ADR-001`–`ADR-013`) | **Selesai (Merged)** | PR #1, #4, CI `Engineering Guardrails & Build` |
 | `CORE-01` | Auth, session cookie (`HttpOnly`/`SameSite=Lax`), Origin/CSRF, PG login rate limiter, `/api/me` | **Backend Selesai (Merged)** · UI `/login` belum | PR #2, #3; unit/security + live PG16 tests |
 | `CORE-02` | Domain murni (`BigInt` IDR, `DecimalRate`, `AppError`) & 26-tabel PostgreSQL + Prisma schema/migrations | **Selesai (Merged)** | PR #4, #5, #6; `0` schema drift, `domain-boundary.test.ts` |
 | `CORE-03` | Product catalog, listing mapping, connections, sync API (`GET /api/products`, `/api/connections`, `/sync`) | **Backend Selesai (Merged)** · UI Produk/Toko belum | PR #7; unit/security + live PG16 tests |
@@ -4459,8 +4459,9 @@ Status setiap fitur ditentukan berdasarkan implementasi dan pengujian aktual pad
 | `CORE-08` | `AGENT` mode, pinned `gemini-3.1-flash-lite` REST gateway, `POST /api/consent`, PG budget ledger, 8 strict tools, 30-case golden set harness | **Offline/Repo Selesai (Merged)** · Live online Gemini API benchmark `NOT_RUN` | PR #13, #17; 30/30 deterministic golden set + live PG16 tests |
 | `CORE-09` | Proposal lifecycle (`GET/POST /api/proposals`, `/reject`, atomic multi-listing `/revise`, `GET /api/summary`) | **Backend Selesai (Merged)** · UI Persetujuan belum | PR #14; `CF05`/`D01`/`D02`/`R05`/`CF08` live PG16 tests |
 | `CORE-10` | Approval (`POST /api/proposals/:id/approve`), `ADR-007` snapshot revalidation, atomic outbox (`R01`), `/retry` & `/abandon` CAS | **Selesai (Merged)** | PR #15; `R01`/`R04`/`R10`/`R13`/`CF04` live PG16 tests |
-| `CORE-11` | Persistent BullMQ/Redis 7 worker (`apps/worker`, queue `price-execution`), outbox publisher, lease/lost-job sweeper, 7-step read-before-write/write/read-back processor (`ADR-012` SLA `≤ 120s`) | **Implementasi & Verifikasi (`CORE-11`)** | Unit + live multi-service PG16 + Redis7 + HTTP Simulator A/B tests (`A05`, `A06`, `D03`, `R01`, `R02`, `R06`, `R09`, `R11`, `TIMEOUT_AFTER_WRITE`) |
-| `CORE-12`–`CORE-16` | `UNKNOWN` periodic reconciler + `GET /api/activity` (`CORE-12`), 6 halaman Frontend UI (`CORE-13`), Demo Reset API (`CORE-14`), Observability/Deploy (`CORE-15`), Playwright E2E + live Gemini benchmark + release gates (`CORE-16`) | **Belum Diimplementasikan / Belum Diuji** | Belum ada klaim E2E, benchmark online Gemini, atau production readiness |
+| `CORE-11` | Persistent BullMQ/Redis 7 worker (`apps/worker`, queue `price-execution`), outbox publisher, lease/lost-job sweeper, 7-step read-before-write/write/read-back processor (`ADR-012` SLA `≤ 120s`) | **Selesai (Merged)** | PR #18 (`440363d`, CI `51024400805`); live PG16 + Redis7 + HTTP Simulator A/B tests |
+| `CORE-12` | Bounded `UNKNOWN` reconciler (`t=0/20/40s`, `verifyBy=60s`, 0 blind retry), per-listing `UNVERIFIED_QUARANTINE` (`ADR-013`), `ProposalDetail` enrichment, & multi-epoch `GET /api/activity` (`FR-CORE-018`) | **Backend/Worker Selesai** · UI Riwayat belum | Unit + security + live multi-service PG16 + Redis7 + HTTP Simulator A/B tests (`R03`, `CF03`, `D03`, `CF08`, `FR-CORE-018`) |
+| `CORE-13`–`CORE-16` | 6 halaman Frontend UI (`CORE-13`), Demo Reset API (`CORE-14`), Observability/Deploy (`CORE-15`), Playwright E2E + live Gemini benchmark + release gates (`CORE-16`) | **Belum Diimplementasikan / Belum Diuji** | Belum ada klaim E2E, benchmark online Gemini, atau production readiness |
 
 ## 26.3 Acceptance Evidence
 
