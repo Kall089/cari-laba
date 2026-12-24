@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 
 const globalForPrisma = globalThis as unknown as {
-  readonly __carilabaPrisma?: PrismaClient;
+  __carilabaPrisma?: PrismaClient;
 };
 
 export function createPrismaClient(databaseUrl?: string): PrismaClient {
@@ -11,17 +11,18 @@ export function createPrismaClient(databaseUrl?: string): PrismaClient {
   });
 }
 
+/**
+ * Returns the process-wide singleton `PrismaClient` across ALL environments
+ * (including `production` on Vercel / Neon pooled connections) to prevent
+ * per-request / per-composition-root connection-pool exhaustion (`CORE-15`, `ADR-001`).
+ */
 export function getPrismaClient(): PrismaClient {
   if (globalForPrisma.__carilabaPrisma) {
     return globalForPrisma.__carilabaPrisma;
   }
 
   const client = createPrismaClient();
-
-  if (process.env.NODE_ENV !== "production") {
-    (globalThis as unknown as { __carilabaPrisma?: PrismaClient }).__carilabaPrisma = client;
-  }
-
+  globalForPrisma.__carilabaPrisma = client;
   return client;
 }
 

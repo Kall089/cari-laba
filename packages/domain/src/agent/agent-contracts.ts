@@ -890,6 +890,10 @@ export interface AgentGeminiGatewayPort {
   ): Promise<number | null>;
   generateTurn(
     request: GeminiModelGenerateRequest,
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly correlationId?: string;
+    },
   ): Promise<GeminiModelTurnResponse>;
 }

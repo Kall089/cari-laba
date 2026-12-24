@@ -147,6 +147,7 @@ export const priceExecutionOutboxPayloadSchema = z
   .object({
     eventId: z.string().uuid(),
     executionId: z.string().uuid(),
+    correlationId: z.string().min(1).max(128).optional(),
   })
   .strict();
 

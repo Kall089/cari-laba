@@ -40,6 +40,7 @@ import {
   type FullCatalogRouteDependencies,
 } from "@/lib/catalog/dependencies";
 import { createProposalDependencies } from "@/lib/proposals/dependencies";
+import { logSecurityEvent } from "@/lib/security/logger";
 
 import { NextAfterAgentRunScheduler } from "./scheduler";
 
@@ -106,6 +107,30 @@ function buildDefaultGeminiGatewayFromEnv(now?: () => Date): AgentGeminiGatewayP
     apiKey,
     modelId: configuredModelId,
     now,
+    telemetryObserver: (serialized) => {
+      let parsed: Record<string, unknown> = {};
+      try {
+        const obj = JSON.parse(serialized) as unknown;
+        if (obj !== null && typeof obj === "object" && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>;
+        }
+      } catch {
+        parsed = { raw: serialized };
+      }
+
+      const outcome = typeof parsed.outcome === "string" ? parsed.outcome : "info";
+      const correlationId =
+        typeof parsed.correlationId === "string" ? parsed.correlationId : "gemini-gateway";
+      const errorCode = typeof parsed.errorCode === "string" ? parsed.errorCode : undefined;
+
+      logSecurityEvent({
+        event: "gemini_gateway_telemetry",
+        level: outcome === "ok" ? "info" : "warn",
+        requestId: correlationId,
+        ...(errorCode ? { errorCode } : {}),
+        metadata: parsed,
+      });
+    },
   });
 }
 

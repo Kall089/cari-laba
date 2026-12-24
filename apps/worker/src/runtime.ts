@@ -89,7 +89,17 @@ export function createPriceExecutionWorkerRuntime(
         "Konfigurasi Simulator A/B (SIMULATOR_A_BASE_URL, SIMULATOR_B_BASE_URL, SIMULATOR_SERVICE_TOKEN) wajib disetel untuk menjalankan worker.",
       );
     }
-    const simAdapter = new SimulatorMarketplaceAdapter(new SimulatorHttpClient(simConfig));
+    const simAdapter = new SimulatorMarketplaceAdapter(
+      new SimulatorHttpClient(simConfig, {
+        telemetryObserver: (entry) => {
+          logWorkerEvent({
+            level: "warn",
+            event: "simulator_http_telemetry",
+            message: entry,
+          });
+        },
+      }),
+    );
     adapter = simAdapter;
     defaultControlAdapter = simAdapter;
   }
@@ -112,7 +122,15 @@ export function createPriceExecutionWorkerRuntime(
     queuePrefix: config.queuePrefix,
   });
 
-  const health = new WorkerHealthMonitor({ repo, queue, now });
+  const health = new WorkerHealthMonitor({
+    repo,
+    queue,
+    now,
+    publisherStaleAfterMs: Math.max(30_000, config.outboxPollIntervalMs * 10),
+    sweeperStaleAfterMs: Math.max(180_000, config.sweeperIntervalMs * 3),
+    reconcilerStaleAfterMs: Math.max(30_000, (config.unknownReconcileIntervalMs ?? 5_000) * 6),
+    trackLoopHeartbeats: options.autoStartLoops !== false,
+  });
   const processor = new PriceExecutionProcessor({
     repo,
     adapter,

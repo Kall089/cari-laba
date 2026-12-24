@@ -689,6 +689,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         const outboxPayload = priceExecutionOutboxPayloadSchema.parse({
           eventId,
           executionId,
+          correlationId: input.correlationId,
         });
 
         await client.outboxEvent.create({
@@ -1160,6 +1161,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
       const outboxPayload = priceExecutionOutboxPayloadSchema.parse({
         eventId,
         executionId: exec.id,
+        correlationId: input.correlationId,
       });
 
       await client.outboxEvent.create({

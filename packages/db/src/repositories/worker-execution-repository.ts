@@ -19,6 +19,7 @@ import {
   type ExecutionStatus,
   type FinalizeClaimedExecutionInput,
   type LostQueueJobCandidate,
+  type OperationalMetricsSnapshotDto,
   type OutboxStatus,
   type ProviderCapability,
   type UnknownReconcileCandidate,
@@ -60,6 +61,7 @@ interface RawClaimedOutboxRow {
   status: OutboxStatus;
   attempts: number;
   claim_token: string;
+  correlation_id: string | null;
   execution_status: ExecutionStatus;
   execution_reset_epoch: bigint | string;
   workspace_reset_epoch: bigint | string;
@@ -104,6 +106,7 @@ interface RawLostJobRow {
   workspace_id: string;
   execution_id: string;
   published_at: Date;
+  correlation_id: string | null;
 }
 
 interface RawExpiredQueuedRow {
@@ -274,7 +277,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
               o.type,
               o.status,
               o.attempts,
-              o.claim_token
+              o.claim_token,
+              o.payload->>'correlationId' AS correlation_id
           )
           SELECT
             c.event_id,
@@ -284,6 +288,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             c.status,
             c.attempts,
             c.claim_token,
+            c.correlation_id,
             e.status AS execution_status,
             e.reset_epoch AS execution_reset_epoch,
             w.reset_epoch AS workspace_reset_epoch
@@ -303,6 +308,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
         status: row.status,
         attempts: row.attempts,
         claimToken: row.claim_token,
+        ...(row.correlation_id ? { correlationId: row.correlation_id } : {}),
         executionStatus: row.execution_status,
         executionResetEpoch: BigInt(row.execution_reset_epoch),
         workspaceResetEpoch: BigInt(row.workspace_reset_epoch),
@@ -398,7 +404,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           o.event_id,
           e.workspace_id,
           e.id AS execution_id,
-          o.published_at
+          o.published_at,
+          o.payload->>'correlationId' AS correlation_id
         FROM executions e
         INNER JOIN workspaces w
           ON w.id = e.workspace_id
@@ -421,6 +428,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
         workspaceId: row.workspace_id,
         executionId: row.execution_id,
         publishedAt: row.published_at,
+        ...(row.correlation_id ? { correlationId: row.correlation_id } : {}),
       }));
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
@@ -1505,7 +1513,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           return null;
         }
 
-        const [proposal, listing, latestAttempt] = await Promise.all([
+        const [proposal, listing, latestAttempt, latestAudit] = await Promise.all([
           tx.proposal.findUnique({
             where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.proposal_id } },
             select: { version: true },
@@ -1525,6 +1533,15 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             where: { workspaceId: input.workspaceId, executionId: exec.id },
             orderBy: { attemptNumber: "desc" },
             select: { id: true },
+          }),
+          tx.auditLog.findFirst({
+            where: {
+              workspaceId: input.workspaceId,
+              executionId: exec.id,
+              correlationId: { not: null },
+            },
+            orderBy: { createdAt: "desc" },
+            select: { correlationId: true },
           }),
         ]);
 
@@ -1566,6 +1583,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           leaseUntil,
           completedCheckOffsetsSec: extractCompletedCheckOffsets(exec.last_error_metadata),
           latestAttemptId: latestAttempt?.id ?? null,
+          ...(latestAudit?.correlationId ? { correlationId: latestAudit.correlationId } : {}),
         };
       }, DEFAULT_TX_OPTIONS);
     } catch (error) {
@@ -2080,5 +2098,84 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Returns aggregate operational metrics across outbox, executions, and demo resets
+   * without disclosing tenant IDs, user identities, or business payloads (`CORE-15`, `ADR-015`).
+   */
+  public async getOperationalMetricsSnapshot(now: Date): Promise<OperationalMetricsSnapshotDto> {
+    const [outboxRows, execRows, resetRows] = await Promise.all([
+      this.prisma.$queryRaw<
+        readonly {
+          readonly pending_count: bigint | number;
+          readonly oldest_pending_at: Date | null;
+        }[]
+      >(Prisma.sql`
+        SELECT
+          COUNT(*)::bigint AS pending_count,
+          MIN(created_at) AS oldest_pending_at
+        FROM outbox
+        WHERE status = 'PENDING'
+      `),
+      this.prisma.$queryRaw<
+        readonly {
+          readonly queued_count: bigint | number;
+          readonly executing_count: bigint | number;
+          readonly unknown_count: bigint | number;
+          readonly unverified_count: bigint | number;
+          readonly oldest_unknown_at: Date | null;
+        }[]
+      >(Prisma.sql`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'QUEUED')::bigint AS queued_count,
+          COUNT(*) FILTER (WHERE status = 'EXECUTING')::bigint AS executing_count,
+          COUNT(*) FILTER (WHERE status = 'UNKNOWN')::bigint AS unknown_count,
+          COUNT(*) FILTER (WHERE status = 'UNVERIFIED')::bigint AS unverified_count,
+          MIN(unknown_at) FILTER (WHERE status = 'UNKNOWN') AS oldest_unknown_at
+        FROM executions
+      `),
+      this.prisma.$queryRaw<
+        readonly {
+          readonly active_count: bigint | number;
+          readonly failed_count: bigint | number;
+        }[]
+      >(Prisma.sql`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'RESETTING')::bigint AS active_count,
+          COUNT(*) FILTER (WHERE status = 'RESET_FAILED')::bigint AS failed_count
+        FROM demo_resets
+      `),
+    ]);
+
+    const outboxRow = outboxRows[0];
+    const execRow = execRows[0];
+    const resetRow = resetRows[0];
+
+    const outboxOldestPendingAgeSec = outboxRow?.oldest_pending_at
+      ? Math.max(
+          0,
+          Math.floor((now.getTime() - new Date(outboxRow.oldest_pending_at).getTime()) / 1_000),
+        )
+      : null;
+
+    const unknownOldestAgeSec = execRow?.oldest_unknown_at
+      ? Math.max(
+          0,
+          Math.floor((now.getTime() - new Date(execRow.oldest_unknown_at).getTime()) / 1_000),
+        )
+      : null;
+
+    return {
+      outboxPendingCount: Number(outboxRow?.pending_count ?? 0),
+      outboxOldestPendingAgeSec,
+      executionsQueuedCount: Number(execRow?.queued_count ?? 0),
+      executionsExecutingCount: Number(execRow?.executing_count ?? 0),
+      executionsUnknownCount: Number(execRow?.unknown_count ?? 0),
+      executionsUnverifiedCount: Number(execRow?.unverified_count ?? 0),
+      unknownOldestAgeSec,
+      demoResetsActiveCount: Number(resetRow?.active_count ?? 0),
+      demoResetsFailedCount: Number(resetRow?.failed_count ?? 0),
+    };
   }
 }

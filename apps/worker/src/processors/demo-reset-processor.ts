@@ -124,7 +124,8 @@ export class DemoResetProcessor {
       return { status: "RESET_FAILED" };
     }
 
-    return this.executeClaimedReset(claim.context, correlationId, eventId);
+    const resolvedCorrelationId = claim.context.correlationId || correlationId;
+    return this.executeClaimedReset(claim.context, resolvedCorrelationId, eventId);
   }
 
   private async executeClaimedReset(

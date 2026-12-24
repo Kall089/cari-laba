@@ -9,6 +9,7 @@ import {
   WORKER_LEASE_DURATION_MS,
   WORKER_SWEEPER_INTERVAL_MS,
 } from "@carilaba/domain";
+import { assertRealMarketplaceWriteDisabled } from "@carilaba/integrations";
 import { z } from "zod";
 
 const positiveIntFromEnv = (fallback: number, min: number, max: number) =>
@@ -46,15 +47,70 @@ const workerConfigSchema = z
 
 export type WorkerRuntimeConfig = z.infer<typeof workerConfigSchema>;
 
+function isLocalhostHostname(hostname: string): boolean {
+  const lowered = hostname.toLowerCase();
+  return (
+    lowered === "localhost" ||
+    lowered === "127.0.0.1" ||
+    lowered === "::1" ||
+    lowered === "[::1]" ||
+    lowered === "0.0.0.0" ||
+    lowered.endsWith(".localhost")
+  );
+}
+
+function resolveWorkerRedisUrl(env: Readonly<Record<string, string | undefined>>): string {
+  const nodeEnv = env.NODE_ENV?.trim();
+  const isLocalDevOrTest = nodeEnv === "development" || nodeEnv === "test";
+  const rawRedisUrl = env.REDIS_URL?.trim();
+
+  const candidate =
+    rawRedisUrl && rawRedisUrl.length > 0
+      ? rawRedisUrl
+      : isLocalDevOrTest
+        ? "redis://127.0.0.1:6379"
+        : "";
+  if (!candidate) {
+    throw new Error("REDIS_URL wajib diatur di luar environment development/test.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("REDIS_URL harus berupa URL Redis yang valid.");
+  }
+
+  if (parsed.protocol !== "redis:" && parsed.protocol !== "rediss:") {
+    throw new Error("REDIS_URL wajib menggunakan protokol redis:// atau rediss://.");
+  }
+
+  if (!isLocalDevOrTest) {
+    if (isLocalhostHostname(parsed.hostname)) {
+      throw new Error("REDIS_URL tidak boleh mengarah ke localhost di luar development/test.");
+    }
+    const isPrivateRailwayHost = parsed.hostname.toLowerCase().endsWith(".railway.internal");
+    if (parsed.protocol !== "rediss:" && !isPrivateRailwayHost) {
+      throw new Error(
+        "REDIS_URL di luar development/test wajib menggunakan TLS (rediss://) atau jaringan privat Railway.",
+      );
+    }
+  }
+
+  return candidate;
+}
+
 export function loadWorkerConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): WorkerRuntimeConfig {
+  assertRealMarketplaceWriteDisabled(env);
+
   const rawHealthPort = env.WORKER_HEALTH_PORT?.trim();
   const parsedHealthPort =
     rawHealthPort && rawHealthPort.length > 0 ? Number.parseInt(rawHealthPort, 10) : null;
 
   return workerConfigSchema.parse({
-    redisUrl: env.REDIS_URL?.trim() || "redis://127.0.0.1:6379",
+    redisUrl: resolveWorkerRedisUrl(env),
     queuePrefix: env.WORKER_QUEUE_PREFIX?.trim() || "carilaba",
     concurrency: positiveIntFromEnv(WORKER_DEFAULT_CONCURRENCY, 1, 32).parse(
       env.WORKER_CONCURRENCY,

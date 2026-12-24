@@ -155,6 +155,7 @@ export class ExecutionSweeper {
         const payload = priceExecutionOutboxPayloadSchema.parse({
           eventId: candidate.eventId,
           executionId: candidate.executionId,
+          ...(candidate.correlationId ? { correlationId: candidate.correlationId } : {}),
         });
         await this.queue.enqueuePriceExecutionEvent(payload);
         recoveredLostJobsCount += 1;
@@ -162,6 +163,7 @@ export class ExecutionSweeper {
         logWorkerEvent({
           level: "warn",
           event: "sweeper_recovered_lost_queue_job",
+          ...(candidate.correlationId ? { correlationId: candidate.correlationId } : {}),
           workspaceId: candidate.workspaceId,
           executionId: candidate.executionId,
           eventId: candidate.eventId,

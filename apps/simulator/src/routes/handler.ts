@@ -143,6 +143,7 @@ function writeJsonResponse(
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
     ...headers,
   });
   res.end(JSON.stringify(body));
@@ -214,11 +215,24 @@ export function createSimulatorRequestHandler(
       const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
       const pathname = parsedUrl.pathname;
 
-      // 1. Minimal liveness endpoint (zero business/workspace/secret leaks)
+      // 1. Minimal liveness endpoint (zero business/workspace/secret leaks, ADR-005)
       if (method === "GET" && pathname === "/health") {
         writeJsonResponse(res, 200, {
           status: "ok",
           service: "carilaba-simulator",
+          providers: WIRE_PROVIDERS,
+          fixtureVersion: FIXTURE_VERSION,
+        });
+        return;
+      }
+
+      // 1b. Readiness endpoint probing real simulator database connectivity (ADR-015)
+      if (method === "GET" && pathname === "/health/ready") {
+        const databaseOk = await options.store.ping();
+        writeJsonResponse(res, databaseOk ? 200 : 503, {
+          status: databaseOk ? "ok" : "error",
+          service: "carilaba-simulator",
+          databaseOk,
           providers: WIRE_PROVIDERS,
           fixtureVersion: FIXTURE_VERSION,
         });

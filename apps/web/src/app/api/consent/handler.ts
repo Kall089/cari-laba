@@ -27,6 +27,11 @@ export function createConsentPostHandler(getDeps: () => ConsentRouteDependencies
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "consent_update",
+        requestId,
+      );
 
       const body = await parseStrictJsonBody(request, updateGeminiConsentRequestSchema);
       const payload = await deps.consentService.updateConsent(resolved.actor, body, {

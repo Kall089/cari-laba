@@ -410,4 +410,52 @@ export class SimulatorHttpClient {
       replayed: response.headers.get("x-idempotency-replayed") === "true",
     };
   }
+
+  /**
+   * Probes the simulator's `/health/ready` endpoint with a bounded timeout (`CORE-15`, `ADR-015`).
+   * Never exposes secrets or raw connection URIs in the returned detail.
+   */
+  public async checkProviderHealth(
+    provider: ProviderCode,
+    timeoutMs = 2_000,
+  ): Promise<{ readonly ok: boolean; readonly latencyMs: number; readonly detail?: string }> {
+    const startMs = Date.now();
+    const wireProvider = toSimulatorWireProvider(provider);
+    const baseUrl =
+      wireProvider === "sim-a" ? this.config.simulatorABaseUrl : this.config.simulatorBBaseUrl;
+
+    let healthUrl: string;
+    try {
+      healthUrl = `${new URL(baseUrl).origin}/health/ready`;
+    } catch {
+      return {
+        ok: false,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        detail: "invalid_simulator_url",
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(250, timeoutMs));
+    try {
+      const response = await this.fetchFn(healthUrl, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      const latencyMs = Math.max(0, Date.now() - startMs);
+      if (response.ok) {
+        return { ok: true, latencyMs };
+      }
+      return { ok: false, latencyMs, detail: `http_${response.status}` };
+    } catch {
+      return {
+        ok: false,
+        latencyMs: Math.max(0, Date.now() - startMs),
+        detail: "unreachable",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }

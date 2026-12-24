@@ -3,7 +3,12 @@ import {
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
 import { buildClearSessionCookieHeader } from "@/lib/auth/session-cookie";
-import { getOrCreateRequestId, jsonError, jsonSuccess } from "@/lib/security/http";
+import {
+  assertEmptyCommandBody,
+  getOrCreateRequestId,
+  jsonError,
+  jsonSuccess,
+} from "@/lib/security/http";
 
 export function createLogoutPostHandler(getDeps: () => AuthRequestDependencies) {
   return async function handleLogoutPost(request: Request): Promise<Response> {
@@ -15,6 +20,8 @@ export function createLogoutPostHandler(getDeps: () => AuthRequestDependencies) 
         requireCsrf: true,
         requestId,
       });
+
+      await assertEmptyCommandBody(request);
 
       await deps.authService.logout(resolved.actor, requestId);
 

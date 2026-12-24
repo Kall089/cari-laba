@@ -4,6 +4,7 @@ import {
   PrismaCatalogRepository,
   PrismaPriceRecommendationRepository,
   PrismaProductCostRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
 } from "@carilaba/db";
 import {
@@ -20,6 +21,8 @@ import {
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
 import { PriceRecommendationService } from "@/lib/recommendations/price-recommendation-service";
+import { logSecurityEvent } from "@/lib/security/logger";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 
 import { CatalogService } from "./catalog-service";
 import { ProductCostService } from "./product-cost-service";
@@ -27,11 +30,13 @@ import { ProductCostService } from "./product-cost-service";
 export interface CatalogRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly catalogService: CatalogService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface ProductCostRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly productCostService: ProductCostService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface FullCatalogRouteDependencies
@@ -63,7 +68,16 @@ export function createCatalogDependenciesFromEnv(
   let providerConstraintPort: SimulatorPriceConstraintAdapter | null = null;
 
   if (simConfig !== null) {
-    const httpClient = new SimulatorHttpClient(simConfig);
+    const httpClient = new SimulatorHttpClient(simConfig, {
+      telemetryObserver: (entry) => {
+        logSecurityEvent({
+          event: "simulator_http_telemetry",
+          level: "warn",
+          requestId: "simulator-client",
+          metadata: { entry },
+        });
+      },
+    });
     const marketplaceAdapter = new SimulatorMarketplaceAdapter(httpClient, { env });
     catalogSyncPort = new SimulatorCatalogSyncAdapter(marketplaceAdapter);
     simulatorFaultControlPort = new SimulatorFaultControlAdapter(marketplaceAdapter);
@@ -97,11 +111,16 @@ export function createCatalogDependenciesFromEnv(
     providerConstraintPort,
   });
 
+  const mutationRateLimiter = new MutationRateLimiter({
+    store: new PrismaRateLimitRepository(prisma),
+  });
+
   return {
     auth: getDefaultAuthDependencies(),
     catalogService,
     productCostService,
     recommendationService,
+    mutationRateLimiter,
   };
 }
 

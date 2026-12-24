@@ -1,5 +1,5 @@
 import { loadSimulatorConfig } from "./config.ts";
-import { emitSimulatorLog } from "./routes/logger.ts";
+import { emitSimulatorLog, scrubSimulatorSensitiveText } from "./routes/logger.ts";
 import { startSimulatorServer } from "./server.ts";
 import { PostgresSimulatorStore } from "./state/postgres-store.ts";
 
@@ -56,7 +56,16 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  const safeMsg = err instanceof Error ? err.message : "Simulator startup failed";
-  console.error(`Simulator fatal startup error: ${safeMsg}`);
+  const rawMsg = err instanceof Error ? err.message : "Simulator startup failed";
+  const safeMsg = scrubSimulatorSensitiveText(rawMsg);
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      service: "carilaba-simulator",
+      level: "fatal",
+      event: "simulator_startup_failed",
+      message: safeMsg,
+    }),
+  );
   process.exit(1);
 });

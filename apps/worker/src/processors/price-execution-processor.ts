@@ -121,7 +121,7 @@ export class PriceExecutionProcessor {
     }
 
     const { eventId, executionId } = parsed.data;
-    const correlationId = randomUUID();
+    const correlationId = parsed.data.correlationId ?? randomUUID();
 
     // Steps 1 & 2: Short PG TX — Claim QUEUED -> EXECUTING, lease, revalidate authority & snapshots, create ExecutionAttempt
     const claim = await this.repo.claimExecutionForProcessing({

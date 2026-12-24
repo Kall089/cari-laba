@@ -13,6 +13,7 @@ import {
   type VerificationEvidence,
 } from "../execution/execution-evidence";
 import type { CurrencyCode, IdrAmount } from "../money/money-idr";
+import type { OperationalMetricsSnapshotDto } from "../observability/health-contracts";
 
 /**
  * CORE-11 Execution Runtime, Outbox Publisher, Sweeper, and 7-Step Processor
@@ -535,6 +536,7 @@ export interface ClaimedOutboxRecord {
   readonly executionStatus: ExecutionStatus;
   readonly executionResetEpoch: bigint;
   readonly workspaceResetEpoch: bigint;
+  readonly correlationId?: string | null;
 }
 
 export interface LostQueueJobCandidate {
@@ -542,6 +544,7 @@ export interface LostQueueJobCandidate {
   readonly workspaceId: string;
   readonly executionId: string;
   readonly publishedAt: Date;
+  readonly correlationId?: string | null;
 }
 
 export interface ClaimedExecutionContext {
@@ -682,6 +685,8 @@ export interface WorkerExecutionPersistencePort {
   ): Promise<{ readonly applied: boolean }>;
 
   pingDatabase(): Promise<boolean>;
+
+  getOperationalMetricsSnapshot?(now: Date): Promise<OperationalMetricsSnapshotDto>;
 }
 
 export interface UnknownReconcileCandidate {
@@ -715,6 +720,7 @@ export interface ClaimedUnknownExecutionContext {
   readonly leaseUntil: Date;
   readonly completedCheckOffsetsSec: readonly number[];
   readonly latestAttemptId: string | null;
+  readonly correlationId?: string | null;
 }
 
 export type ApplyUnknownReconciliationDecisionInput =

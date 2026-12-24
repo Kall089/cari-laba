@@ -54,4 +54,5 @@ export {
   GeminiRestModelGateway,
   type GeminiCircuitBreakerOptions,
   type GeminiRestModelGatewayOptions,
+  type GeminiTelemetryObserver,
 } from "./gemini/gemini-rest-gateway";

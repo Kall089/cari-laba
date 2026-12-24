@@ -434,6 +434,7 @@ export async function executeAgentWorkflow(
       tools: MVP_GEMINI_FUNCTION_DECLARATIONS,
       signal: ctx.signal,
       timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
+      correlationId: ctx.correlationId,
       verifyConsentBeforeCall: verifyLiveConsent,
       verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
     });
