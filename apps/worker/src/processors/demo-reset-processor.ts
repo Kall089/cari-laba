@@ -213,7 +213,11 @@ export class DemoResetProcessor {
           leaseToken: ctx.leaseToken,
           provider: entry.provider,
           ack,
-          extendedLeaseUntil: computeExtendedLeaseUntil(ctx.deadlineAt, ackNow, this.leaseDurationMs),
+          extendedLeaseUntil: computeExtendedLeaseUntil(
+            ctx.deadlineAt,
+            ackNow,
+            this.leaseDurationMs,
+          ),
           now: ackNow,
         });
         if (!recorded) {
@@ -236,7 +240,8 @@ export class DemoResetProcessor {
             leaseToken: ctx.leaseToken,
             failedProvider: entry.provider,
             errorCode: "INTERNAL_ERROR",
-            errorMessageSafe: "Metadata ACK atau koneksi simulator tidak ditemukan saat verifikasi.",
+            errorMessageSafe:
+              "Metadata ACK atau koneksi simulator tidak ditemukan saat verifikasi.",
             correlationId,
             now: this.now(),
           });
@@ -287,8 +292,7 @@ export class DemoResetProcessor {
             leaseToken: ctx.leaseToken,
             failedProvider: entry.provider,
             errorCode: "RESET_FAILED",
-            errorMessageSafe:
-              "Verifikasi read-back simulator tidak cocok dengan digest baseline.",
+            errorMessageSafe: "Verifikasi read-back simulator tidak cocok dengan digest baseline.",
             correlationId,
             now: this.now(),
           });

@@ -1,10 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import {
-  Prisma,
-  type DemoReset as PrismaDemoResetRow,
-  type PrismaClient,
-} from "@prisma/client";
+import { Prisma, type DemoReset as PrismaDemoResetRow, type PrismaClient } from "@prisma/client";
 import {
   AppError,
   DEMO_RESET_DEADLINE_MS,
@@ -83,14 +79,18 @@ interface RawLostResetJobRow {
   readonly published_at: Date;
 }
 
-function toRecordObjectOrNull(value: Prisma.JsonValue | null): Readonly<Record<string, unknown>> | null {
+function toRecordObjectOrNull(
+  value: Prisma.JsonValue | null,
+): Readonly<Record<string, unknown>> | null {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
   }
   return null;
 }
 
-function parseProviderAckOrNull(value: Prisma.JsonValue | null): DemoResetProviderAckSnapshot | null {
+function parseProviderAckOrNull(
+  value: Prisma.JsonValue | null,
+): DemoResetProviderAckSnapshot | null {
   if (!value) {
     return null;
   }
@@ -126,7 +126,9 @@ function mapDemoResetRow(row: PrismaDemoResetRow): DemoResetRecord {
   };
 }
 
-function normalizeProviderResumeState(state: DemoResetProviderStageState): DemoResetProviderStageState {
+function normalizeProviderResumeState(
+  state: DemoResetProviderStageState,
+): DemoResetProviderStageState {
   if (state === "FAILED") {
     return "PENDING";
   }
@@ -427,8 +429,7 @@ export class PrismaDemoResetRepository
               ok: false as const,
               error: new AppError({
                 code: "RESET_FAILED",
-                message:
-                  "Workspace memiliki reset lain yang lebih baru dan belum selesai.",
+                message: "Workspace memiliki reset lain yang lebih baru dan belum selesai.",
               }),
             };
           }
@@ -445,7 +446,8 @@ export class PrismaDemoResetRepository
               ok: false as const,
               error: new AppError({
                 code: "FORBIDDEN",
-                message: "Workspace dengan koneksi non-simulator tidak dapat di-reset sebagai demo.",
+                message:
+                  "Workspace dengan koneksi non-simulator tidak dapat di-reset sebagai demo.",
               }),
             };
           }
@@ -1351,9 +1353,7 @@ export class PrismaDemoResetRepository
               data: {
                 price: listing.price,
                 stockSnapshot:
-                  listing.stockSnapshot !== null
-                    ? new Prisma.Decimal(listing.stockSnapshot)
-                    : null,
+                  listing.stockSnapshot !== null ? new Prisma.Decimal(listing.stockSnapshot) : null,
                 status: listing.status,
                 freshness: "FRESH",
                 observedAt: snapshot.observedAt,
@@ -1630,7 +1630,9 @@ export class PrismaDemoResetRepository
     const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
     try {
       const recovered: RecoveredDemoResetLeaseRecord[] = [];
-      const candidates = await this.prisma.$queryRaw<readonly { id: string; workspace_id: string }[]>(
+      const candidates = await this.prisma.$queryRaw<
+        readonly { id: string; workspace_id: string }[]
+      >(
         Prisma.sql`
           SELECT id, workspace_id
           FROM demo_resets
@@ -1645,7 +1647,9 @@ export class PrismaDemoResetRepository
 
       for (const candidate of candidates) {
         const record = await this.prisma.$transaction(async (tx) => {
-          const rows = await tx.$queryRaw<readonly { id: string; reset_id: string; status: string }[]>(
+          const rows = await tx.$queryRaw<
+            readonly { id: string; reset_id: string; status: string }[]
+          >(
             Prisma.sql`
               SELECT id, reset_id, status::text AS status
               FROM demo_resets

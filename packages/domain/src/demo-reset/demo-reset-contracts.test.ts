@@ -92,9 +92,7 @@ describe("CORE-14 Demo Reset Domain Contracts", () => {
     });
 
     expect(
-      deriveDemoResetProgress(
-        makeRecord({ simulatorAState: "ACKED", simulatorBState: "PENDING" }),
-      ),
+      deriveDemoResetProgress(makeRecord({ simulatorAState: "ACKED", simulatorBState: "PENDING" })),
     ).toEqual({
       applicationState: "COMPLETED",
       simulatorState: "IN_PROGRESS",
@@ -102,9 +100,7 @@ describe("CORE-14 Demo Reset Domain Contracts", () => {
     });
 
     expect(
-      deriveDemoResetProgress(
-        makeRecord({ simulatorAState: "ACKED", simulatorBState: "SKIPPED" }),
-      ),
+      deriveDemoResetProgress(makeRecord({ simulatorAState: "ACKED", simulatorBState: "SKIPPED" })),
     ).toEqual({
       applicationState: "COMPLETED",
       simulatorState: "COMPLETED",

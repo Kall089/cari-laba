@@ -171,11 +171,7 @@ export interface DemoResetRateLimitResult {
 }
 
 export interface DemoResetPersistencePort {
-  getResetStatus(
-    workspaceId: string,
-    resetId: string,
-    now: Date,
-  ): Promise<DemoResetRecord | null>;
+  getResetStatus(workspaceId: string, resetId: string, now: Date): Promise<DemoResetRecord | null>;
   consumeResetRateLimit(
     workspaceId: string,
     now: Date,

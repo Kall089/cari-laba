@@ -188,8 +188,7 @@ export function createPriceExecutionWorkerRuntime(
     logWorkerEvent({
       level: "error",
       event: "bullmq_job_failed",
-      executionId:
-        typeof jobData?.executionId === "string" ? jobData.executionId : undefined,
+      executionId: typeof jobData?.executionId === "string" ? jobData.executionId : undefined,
       eventId: typeof jobData?.eventId === "string" ? jobData.eventId : undefined,
       errorCode: "WORKER_JOB_FAILED",
       message: err.message,

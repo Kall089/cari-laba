@@ -158,9 +158,9 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
     });
 
     const updateManyMock = vi.fn().mockResolvedValue({ count: 1 });
-    const queryRawMock = vi.fn().mockResolvedValue([
-      { id: WS_A, reset_state: "ACTIVE", reset_epoch: 0n },
-    ]);
+    const queryRawMock = vi
+      .fn()
+      .mockResolvedValue([{ id: WS_A, reset_state: "ACTIVE", reset_epoch: 0n }]);
 
     const prisma = {
       priceRecommendation: {
