@@ -20,6 +20,7 @@ import {
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
 import { PriceRecommendationService } from "@/lib/recommendations/price-recommendation-service";
+import { logSecurityEvent } from "@/lib/security/logger";
 
 import { CatalogService } from "./catalog-service";
 import { ProductCostService } from "./product-cost-service";
@@ -63,7 +64,16 @@ export function createCatalogDependenciesFromEnv(
   let providerConstraintPort: SimulatorPriceConstraintAdapter | null = null;
 
   if (simConfig !== null) {
-    const httpClient = new SimulatorHttpClient(simConfig);
+    const httpClient = new SimulatorHttpClient(simConfig, {
+      telemetryObserver: (entry) => {
+        logSecurityEvent({
+          event: "simulator_http_telemetry",
+          level: "warn",
+          requestId: "simulator-client",
+          metadata: { entry },
+        });
+      },
+    });
     const marketplaceAdapter = new SimulatorMarketplaceAdapter(httpClient, { env });
     catalogSyncPort = new SimulatorCatalogSyncAdapter(marketplaceAdapter);
     simulatorFaultControlPort = new SimulatorFaultControlAdapter(marketplaceAdapter);

@@ -208,7 +208,7 @@ export class UnknownExecutionReconciler {
   ): Promise<
     "WAITED" | "VERIFIED" | "FAILED" | "STALE" | "UNVERIFIED" | "KEPT_UNKNOWN" | "SKIPPED"
   > {
-    const correlationId = randomUUID();
+    const correlationId = ctx.correlationId ?? randomUUID();
     const evalTime = this.now();
 
     // Workspace epoch changed since UNKNOWN was recorded -> quarantine or stop without touching active epoch

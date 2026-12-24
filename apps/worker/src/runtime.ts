@@ -89,7 +89,17 @@ export function createPriceExecutionWorkerRuntime(
         "Konfigurasi Simulator A/B (SIMULATOR_A_BASE_URL, SIMULATOR_B_BASE_URL, SIMULATOR_SERVICE_TOKEN) wajib disetel untuk menjalankan worker.",
       );
     }
-    const simAdapter = new SimulatorMarketplaceAdapter(new SimulatorHttpClient(simConfig));
+    const simAdapter = new SimulatorMarketplaceAdapter(
+      new SimulatorHttpClient(simConfig, {
+        telemetryObserver: (entry) => {
+          logWorkerEvent({
+            level: "warn",
+            event: "simulator_http_telemetry",
+            message: entry,
+          });
+        },
+      }),
+    );
     adapter = simAdapter;
     defaultControlAdapter = simAdapter;
   }

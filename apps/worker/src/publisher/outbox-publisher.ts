@@ -139,6 +139,7 @@ export class OutboxPublisher {
         const payload = priceExecutionOutboxPayloadSchema.parse({
           eventId: row.eventId,
           executionId: row.executionId,
+          ...(row.correlationId ? { correlationId: row.correlationId } : {}),
         });
 
         await this.queue.enqueuePriceExecutionEvent(payload);
@@ -154,6 +155,7 @@ export class OutboxPublisher {
           published += 1;
           logWorkerEvent({
             event: "outbox_event_published",
+            ...(row.correlationId ? { correlationId: row.correlationId } : {}),
             workspaceId: row.workspaceId,
             executionId: row.executionId,
             eventId: row.eventId,
@@ -175,6 +177,7 @@ export class OutboxPublisher {
         logWorkerEvent({
           level: "warn",
           event: "outbox_event_publish_failed",
+          ...(row.correlationId ? { correlationId: row.correlationId } : {}),
           workspaceId: row.workspaceId,
           executionId: row.executionId,
           eventId: row.eventId,

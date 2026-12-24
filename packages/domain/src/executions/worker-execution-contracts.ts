@@ -535,6 +535,7 @@ export interface ClaimedOutboxRecord {
   readonly executionStatus: ExecutionStatus;
   readonly executionResetEpoch: bigint;
   readonly workspaceResetEpoch: bigint;
+  readonly correlationId?: string | null;
 }
 
 export interface LostQueueJobCandidate {
@@ -542,6 +543,7 @@ export interface LostQueueJobCandidate {
   readonly workspaceId: string;
   readonly executionId: string;
   readonly publishedAt: Date;
+  readonly correlationId?: string | null;
 }
 
 export interface ClaimedExecutionContext {
@@ -715,6 +717,7 @@ export interface ClaimedUnknownExecutionContext {
   readonly leaseUntil: Date;
   readonly completedCheckOffsetsSec: readonly number[];
   readonly latestAttemptId: string | null;
+  readonly correlationId?: string | null;
 }
 
 export type ApplyUnknownReconciliationDecisionInput =

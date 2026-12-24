@@ -84,6 +84,8 @@ export interface GeminiCircuitBreakerOptions {
   readonly cooldownMs?: number;
 }
 
+export type GeminiTelemetryObserver = (entry: string) => void;
+
 export interface GeminiRestModelGatewayOptions {
   readonly apiKey: string;
   readonly modelId?: string;
@@ -93,6 +95,7 @@ export interface GeminiRestModelGatewayOptions {
   readonly now?: () => Date;
   readonly circuitBreaker?: GeminiCircuitBreakerOptions;
   readonly enableRemoteCountTokens?: boolean;
+  readonly telemetryObserver?: GeminiTelemetryObserver;
 }
 
 function scrubSecretFromText(raw: string, apiKey: string): string {
@@ -211,6 +214,7 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
   private readonly fetchFn: typeof fetch;
   private readonly now: () => Date;
   private readonly enableRemoteCountTokens: boolean;
+  private readonly telemetryObserver?: GeminiTelemetryObserver;
 
   private readonly cbFailureThreshold: number;
   private readonly cbFailureWindowMs: number;
@@ -226,6 +230,7 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.now = options.now ?? (() => new Date());
     this.enableRemoteCountTokens = options.enableRemoteCountTokens ?? false;
+    this.telemetryObserver = options.telemetryObserver;
 
     this.cbFailureThreshold = Math.max(
       1,
@@ -389,11 +394,49 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
     }
   }
 
+  private emitTelemetry(payload: {
+    readonly event: string;
+    readonly outcome: "ok" | "error" | "circuit_open";
+    readonly latencyMs: number;
+    readonly correlationId?: string;
+    readonly errorCode?: string;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+  }): void {
+    if (!this.telemetryObserver) {
+      return;
+    }
+    this.telemetryObserver(
+      JSON.stringify({
+        ts: this.now().toISOString(),
+        service: "carilaba-gemini-gateway",
+        modelId: this.modelId,
+        ...payload,
+      }),
+    );
+  }
+
   public async generateTurn(
     request: GeminiModelGenerateRequest,
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly correlationId?: string;
+    },
   ): Promise<GeminiModelTurnResponse> {
-    this.assertPreDispatchReady(request, options?.signal);
+    const startMs = this.now().getTime();
+    try {
+      this.assertPreDispatchReady(request, options?.signal);
+    } catch (error) {
+      this.emitTelemetry({
+        event: "gemini_generate_turn",
+        outcome: this.isCircuitOpen() ? "circuit_open" : "error",
+        latencyMs: Math.max(0, this.now().getTime() - startMs),
+        ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+        errorCode: error instanceof GeminiGatewayError ? error.code : "MODEL_UNAVAILABLE",
+      });
+      throw error;
+    }
 
     const wireBody = buildGenerateContentBody(request);
     const serializedBody = JSON.stringify(wireBody);
@@ -541,6 +584,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
       const totalBillableOutputTokens = outputTokens + thoughtsTokens;
 
       this.recordProviderSuccess();
+      this.emitTelemetry({
+        event: "gemini_generate_turn",
+        outcome: "ok",
+        latencyMs: Math.max(0, this.now().getTime() - startMs),
+        ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+        inputTokens,
+        outputTokens: totalBillableOutputTokens,
+      });
 
       return {
         modelId: this.modelId,

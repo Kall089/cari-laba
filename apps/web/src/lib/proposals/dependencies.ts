@@ -16,6 +16,7 @@ import {
   getDefaultAuthDependencies,
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
+import { logSecurityEvent } from "@/lib/security/logger";
 
 import { ProposalService } from "./proposal-service";
 
@@ -52,7 +53,16 @@ export function createProposalDependencies(
   } else {
     const simConfig = loadSimulatorClientConfig(env);
     if (simConfig !== null) {
-      const httpClient = new SimulatorHttpClient(simConfig);
+      const httpClient = new SimulatorHttpClient(simConfig, {
+        telemetryObserver: (entry) => {
+          logSecurityEvent({
+            event: "simulator_http_telemetry",
+            level: "warn",
+            requestId: "simulator-client",
+            metadata: { entry },
+          });
+        },
+      });
       const marketplaceAdapter = new SimulatorMarketplaceAdapter(httpClient, { env });
       providerConstraintPort = new SimulatorPriceConstraintAdapter(marketplaceAdapter);
     } else {

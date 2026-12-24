@@ -60,6 +60,7 @@ interface RawClaimedOutboxRow {
   status: OutboxStatus;
   attempts: number;
   claim_token: string;
+  correlation_id: string | null;
   execution_status: ExecutionStatus;
   execution_reset_epoch: bigint | string;
   workspace_reset_epoch: bigint | string;
@@ -104,6 +105,7 @@ interface RawLostJobRow {
   workspace_id: string;
   execution_id: string;
   published_at: Date;
+  correlation_id: string | null;
 }
 
 interface RawExpiredQueuedRow {
@@ -274,7 +276,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
               o.type,
               o.status,
               o.attempts,
-              o.claim_token
+              o.claim_token,
+              o.payload->>'correlationId' AS correlation_id
           )
           SELECT
             c.event_id,
@@ -284,6 +287,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             c.status,
             c.attempts,
             c.claim_token,
+            c.correlation_id,
             e.status AS execution_status,
             e.reset_epoch AS execution_reset_epoch,
             w.reset_epoch AS workspace_reset_epoch
@@ -303,6 +307,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
         status: row.status,
         attempts: row.attempts,
         claimToken: row.claim_token,
+        ...(row.correlation_id ? { correlationId: row.correlation_id } : {}),
         executionStatus: row.execution_status,
         executionResetEpoch: BigInt(row.execution_reset_epoch),
         workspaceResetEpoch: BigInt(row.workspace_reset_epoch),
@@ -398,7 +403,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           o.event_id,
           e.workspace_id,
           e.id AS execution_id,
-          o.published_at
+          o.published_at,
+          o.payload->>'correlationId' AS correlation_id
         FROM executions e
         INNER JOIN workspaces w
           ON w.id = e.workspace_id
@@ -421,6 +427,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
         workspaceId: row.workspace_id,
         executionId: row.execution_id,
         publishedAt: row.published_at,
+        ...(row.correlation_id ? { correlationId: row.correlation_id } : {}),
       }));
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
@@ -1505,7 +1512,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           return null;
         }
 
-        const [proposal, listing, latestAttempt] = await Promise.all([
+        const [proposal, listing, latestAttempt, latestAudit] = await Promise.all([
           tx.proposal.findUnique({
             where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.proposal_id } },
             select: { version: true },
@@ -1525,6 +1532,15 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             where: { workspaceId: input.workspaceId, executionId: exec.id },
             orderBy: { attemptNumber: "desc" },
             select: { id: true },
+          }),
+          tx.auditLog.findFirst({
+            where: {
+              workspaceId: input.workspaceId,
+              executionId: exec.id,
+              correlationId: { not: null },
+            },
+            orderBy: { createdAt: "desc" },
+            select: { correlationId: true },
           }),
         ]);
 
@@ -1566,6 +1582,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           leaseUntil,
           completedCheckOffsetsSec: extractCompletedCheckOffsets(exec.last_error_metadata),
           latestAttemptId: latestAttempt?.id ?? null,
+          ...(latestAudit?.correlationId ? { correlationId: latestAudit.correlationId } : {}),
         };
       }, DEFAULT_TX_OPTIONS);
     } catch (error) {
