@@ -39,6 +39,17 @@ interface ProviderStageEntry {
   readonly connectionId: string | null;
 }
 
+const NON_RETRYABLE_DEMO_RESET_ERROR_CODES = new Set([
+  "RESET_EPOCH_MISMATCH",
+  "IDEMPOTENCY_CONFLICT",
+  "VALIDATION_ERROR",
+  "CAPABILITY_UNAVAILABLE",
+  "FORBIDDEN",
+  "UNAUTHENTICATED",
+  "NOT_FOUND",
+  "CONFLICT",
+]);
+
 function toSafeNumberEpoch(epoch: bigint): number {
   const num = Number(epoch);
   if (!Number.isSafeInteger(num) || num < 0) {
@@ -382,14 +393,15 @@ export class DemoResetProcessor {
       const errorMessageSafe = isAppError(error)
         ? error.message
         : "Gagal menghubungi layanan simulator saat mereset workspace demo.";
+      const deadlineExceeded = isDemoResetDeadlineExceeded(ctx.deadlineAt, failNow);
 
-      if (isDemoResetDeadlineExceeded(ctx.deadlineAt, failNow)) {
+      if (deadlineExceeded || NON_RETRYABLE_DEMO_RESET_ERROR_CODES.has(errorCode)) {
         await this.repo.markDemoResetFailed({
           workspaceId: ctx.workspaceId,
           demoResetId: ctx.id,
           leaseToken: ctx.leaseToken,
           ...(currentProvider ? { failedProvider: currentProvider } : {}),
-          errorCode: "RESET_FAILED",
+          errorCode: deadlineExceeded ? "RESET_FAILED" : errorCode,
           errorMessageSafe,
           correlationId,
           now: failNow,

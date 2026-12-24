@@ -35,7 +35,11 @@ import {
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
-import { resolvePrismaClient } from "../unit-of-work";
+import {
+  DEFAULT_TX_OPTIONS,
+  resolvePrismaClient,
+  type PrismaClientOrTransaction,
+} from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
 import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
@@ -857,8 +861,7 @@ export class PrismaCatalogRepository
     tx?: TransactionScope,
     expectedResetEpoch?: bigint,
   ): Promise<void> {
-    const client = resolvePrismaClient(this.prisma, tx);
-    try {
+    const runWork = async (client: PrismaClientOrTransaction): Promise<void> => {
       if (expectedResetEpoch !== undefined) {
         const wsRows = await client.$queryRaw<
           readonly { readonly reset_state: string; readonly reset_epoch: bigint | string }[]
@@ -886,6 +889,14 @@ export class PrismaCatalogRepository
           lastSyncErrorAt: failedAt,
         },
       });
+    };
+
+    try {
+      if (tx) {
+        await runWork(resolvePrismaClient(this.prisma, tx));
+      } else {
+        await this.prisma.$transaction(runWork, DEFAULT_TX_OPTIONS);
+      }
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
     }

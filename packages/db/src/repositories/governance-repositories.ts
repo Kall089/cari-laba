@@ -479,53 +479,54 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
         let parentStartedAt: Date | null = null;
         let reapedRunIds: readonly string[] = [];
 
-        // CP06-F01: Serialize per-user across ALL workspaces via user-level row lock before
-        // reaping stale runs, checking active quota, and creating a new QUEUED run atomically.
+        // Enforce canonical lock hierarchy (workspaces FOR SHARE before users) and verify
+        // ACTIVE + expectedResetEpoch unconditionally for all run creations (MEDIUM-4 Cycle A / LOW-6).
+        const wsRows = await client.$queryRaw<LiveWorkspaceRow[]>`
+          SELECT reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${input.workspaceId}::uuid
+          FOR SHARE
+        `;
+        const ws = wsRows[0];
+        if (!ws) {
+          throw new AppError({
+            code: "NOT_FOUND",
+            message: "Workspace tidak ditemukan.",
+          });
+        }
+        const liveResetState = parseWorkspaceResetState(ws.reset_state);
+        if (liveResetState === "RESETTING") {
+          throw new AppError({
+            code: "RESET_BUSY",
+            message: "Workspace sedang dalam proses reset. Coba lagi setelah reset selesai.",
+          });
+        }
+        if (liveResetState === "RESET_FAILED") {
+          throw new AppError({
+            code: "RESET_FAILED",
+            message: "Workspace diblokir karena reset sebelumnya belum selesai.",
+          });
+        }
+        if (BigInt(ws.reset_epoch) !== input.expectedResetEpoch) {
+          throw new AppError({
+            code: "RESET_EPOCH_MISMATCH",
+            message: "Workspace telah di-reset. Muat ulang sesi dan mulai permintaan baru.",
+          });
+        }
+
+        // CP06-F01: Serialize per-user across ALL workspaces via non-key user lock
+        // (FOR NO KEY UPDATE does not conflict with FK FOR KEY SHARE locks on demo_resets/audit_logs).
         if (input.maxActiveRunsPerUser !== undefined) {
           const lockedUsers = await client.$queryRaw<Array<{ readonly id: string }>>`
             SELECT id
             FROM users
             WHERE id = ${input.userId}::uuid
-            FOR UPDATE
+            FOR NO KEY UPDATE
           `;
           if (lockedUsers.length === 0) {
             throw new AppError({
               code: "UNAUTHENTICATED",
               message: "Pengguna tidak ditemukan.",
-            });
-          }
-
-          // Re-verify live workspace state & reset epoch inside the atomic creation transaction (`FOR SHARE`).
-          const wsRows = await client.$queryRaw<LiveWorkspaceRow[]>`
-            SELECT reset_state::text AS reset_state, reset_epoch
-            FROM workspaces
-            WHERE id = ${input.workspaceId}::uuid
-            FOR SHARE
-          `;
-          const ws = wsRows[0];
-          if (!ws) {
-            throw new AppError({
-              code: "NOT_FOUND",
-              message: "Workspace tidak ditemukan.",
-            });
-          }
-          const liveResetState = parseWorkspaceResetState(ws.reset_state);
-          if (liveResetState === "RESETTING") {
-            throw new AppError({
-              code: "RESET_BUSY",
-              message: "Workspace sedang dalam proses reset. Coba lagi setelah reset selesai.",
-            });
-          }
-          if (liveResetState === "RESET_FAILED") {
-            throw new AppError({
-              code: "RESET_FAILED",
-              message: "Workspace diblokir karena reset sebelumnya belum selesai.",
-            });
-          }
-          if (BigInt(ws.reset_epoch) !== input.expectedResetEpoch) {
-            throw new AppError({
-              code: "RESET_EPOCH_MISMATCH",
-              message: "Workspace telah di-reset. Muat ulang sesi dan mulai permintaan baru.",
             });
           }
 

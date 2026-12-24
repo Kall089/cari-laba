@@ -104,7 +104,9 @@ function makeAuthDeps(): AuthRequestDependencies {
       sessionSecret: "test-session-secret-32-chars-minimum!!",
       allowedOrigins: [ORIGIN],
       secureCookie: false,
+      trustProxy: false,
       trustedProxyHops: 0,
+      trustVercelEdgeHeader: false,
     },
   };
 }
@@ -383,13 +385,14 @@ describe("CORE-14 Demo Reset API Security & Contract Guardrails", () => {
             "x-csrf-token": CSRF_A,
             "content-type": "application/json",
             "idempotency-key": RESET_A,
+            "x-request-id": "trace-reset-01",
           },
           body: JSON.stringify({ confirm: true, resetId: RESET_A }),
         }),
       );
       expect(postRes.status).toBe(202);
       expect(postRes.headers.get("cache-control")).toBe("no-store");
-      expect(postRes.headers.get("x-request-id")).toBeTruthy();
+      expect(postRes.headers.get("x-request-id")).toBe("trace-reset-01");
 
       const acceptedRaw = await postRes.text();
       expect(acceptedRaw).not.toContain("private.owner.a@example.com");

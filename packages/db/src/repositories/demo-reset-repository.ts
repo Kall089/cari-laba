@@ -79,6 +79,12 @@ interface RawLostResetJobRow {
   readonly published_at: Date;
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeUuidCorrelationId(raw: string): string {
+  return UUID_PATTERN.test(raw) ? raw : randomUUID();
+}
+
 function toRecordObjectOrNull(
   value: Prisma.JsonValue | null,
 ): Readonly<Record<string, unknown>> | null {
@@ -198,7 +204,7 @@ export class PrismaDemoResetRepository
         event: "DEMO_RESET_FAILED",
         entityType: "DemoReset",
         entityId: input.demoResetId,
-        correlationId: input.correlationId,
+        correlationId: normalizeUuidCorrelationId(input.correlationId),
         resetEpoch: input.targetEpoch,
         payloadRedacted: {
           resetId: input.resetId,
@@ -477,6 +483,8 @@ export class PrismaDemoResetRepository
           const nextSimA = normalizeProviderResumeState(existing.simulatorAState);
           const nextSimB = normalizeProviderResumeState(existing.simulatorBState);
 
+          const normalizedCorrelationId = normalizeUuidCorrelationId(input.correlationId);
+
           // Keep targetEpoch immutable on resume (NEVER double-increment reset_epoch)
           await tx.workspace.update({
             where: { id: input.workspaceId },
@@ -498,7 +506,7 @@ export class PrismaDemoResetRepository
             },
             data: {
               status: "RESETTING",
-              correlationId: input.correlationId,
+              correlationId: normalizedCorrelationId,
               simulatorAState: nextSimA,
               simulatorBState: nextSimB,
               leaseToken: null,
@@ -538,7 +546,7 @@ export class PrismaDemoResetRepository
               event: "DEMO_RESET_RESUMED",
               entityType: "DemoReset",
               entityId: resumedRow.id,
-              correlationId: input.correlationId,
+              correlationId: normalizedCorrelationId,
               resetEpoch: resumedRow.targetEpoch,
               payloadRedacted: {
                 resetId: input.resetId,
@@ -808,6 +816,7 @@ export class PrismaDemoResetRepository
         // NOTE: Active listing_reservations (including UNVERIFIED_QUARANTINE) stay held until Phase Two finalization.
 
         // 8. Persist durable demo_resets + outbox + audit
+        const normalizedCorrelationId = normalizeUuidCorrelationId(input.correlationId);
         const simAState: DemoResetProviderStageState = hasSimA ? "PENDING" : "SKIPPED";
         const simBState: DemoResetProviderStageState = hasSimB ? "PENDING" : "SKIPPED";
 
@@ -816,7 +825,7 @@ export class PrismaDemoResetRepository
             workspaceId: input.workspaceId,
             resetId: input.resetId,
             requestedBy: input.requestedByUserId,
-            correlationId: input.correlationId,
+            correlationId: normalizedCorrelationId,
             previousEpoch,
             targetEpoch,
             status: "RESETTING",
@@ -856,7 +865,7 @@ export class PrismaDemoResetRepository
             event: "DEMO_RESET_STARTED",
             entityType: "DemoReset",
             entityId: createdReset.id,
-            correlationId: input.correlationId,
+            correlationId: normalizedCorrelationId,
             resetEpoch: targetEpoch,
             payloadRedacted: {
               resetId: input.resetId,
@@ -1418,7 +1427,7 @@ export class PrismaDemoResetRepository
             event: "DEMO_RESET_COMPLETED",
             entityType: "DemoReset",
             entityId: resetRow.id,
-            correlationId: input.correlationId,
+            correlationId: normalizeUuidCorrelationId(input.correlationId),
             resetEpoch: resetRow.targetEpoch,
             payloadRedacted: {
               resetId: resetRow.resetId,
@@ -1448,22 +1457,63 @@ export class PrismaDemoResetRepository
     readonly now: Date;
   }): Promise<boolean> {
     try {
-      const updated = await this.prisma.demoReset.updateMany({
-        where: {
-          workspaceId: input.workspaceId,
-          id: input.demoResetId,
-          status: "RESETTING",
-          leaseToken: input.leaseToken,
-        },
-        data: {
-          leaseToken: null,
-          leaseUntil: null,
-          errorCode: input.errorCode.slice(0, 80),
-          errorMessageSafe: input.errorMessageSafe,
-          updatedAt: input.now,
-        },
-      });
-      return updated.count > 0;
+      return await this.prisma.$transaction(async (tx) => {
+        const lockedRows = await tx.$queryRaw<
+          readonly { readonly id: string; readonly reset_id: string; readonly deadline_at: Date }[]
+        >(Prisma.sql`
+          SELECT id, reset_id, deadline_at
+          FROM demo_resets
+          WHERE workspace_id = ${input.workspaceId}::uuid
+            AND id = ${input.demoResetId}::uuid
+            AND status = 'RESETTING'
+            AND lease_token = ${input.leaseToken}
+          FOR UPDATE
+        `);
+        const locked = lockedRows[0];
+        if (!locked) {
+          return false;
+        }
+
+        await tx.demoReset.update({
+          where: {
+            workspaceId_id: {
+              workspaceId: input.workspaceId,
+              id: locked.id,
+            },
+          },
+          data: {
+            leaseToken: null,
+            leaseUntil: null,
+            errorCode: input.errorCode.slice(0, 80),
+            errorMessageSafe: input.errorMessageSafe,
+            updatedAt: input.now,
+          },
+        });
+
+        const retryOutboxEventId = randomUUID();
+        const nextAttemptAt = new Date(
+          Math.min(locked.deadline_at.getTime(), input.now.getTime() + 3_000),
+        );
+        await tx.outboxEvent.create({
+          data: {
+            eventId: retryOutboxEventId,
+            workspaceId: input.workspaceId,
+            executionId: null,
+            demoResetId: locked.id,
+            type: DEMO_RESET_OUTBOX_EVENT_TYPE,
+            payload: {
+              eventId: retryOutboxEventId,
+              demoResetId: locked.id,
+              resetId: locked.reset_id,
+            },
+            status: "PENDING",
+            nextAttemptAt,
+            createdAt: input.now,
+          },
+        });
+
+        return true;
+      }, DEFAULT_TX_OPTIONS);
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
     }
@@ -1549,7 +1599,7 @@ export class PrismaDemoResetRepository
             event: "DEMO_RESET_FAILED",
             entityType: "DemoReset",
             entityId: resetRow.id,
-            correlationId: input.correlationId,
+            correlationId: normalizeUuidCorrelationId(input.correlationId),
             resetEpoch: resetRow.targetEpoch,
             payloadRedacted: {
               resetId: resetRow.resetId,
@@ -1691,8 +1741,8 @@ export class PrismaDemoResetRepository
                 demoResetId: locked.id,
                 resetId: locked.reset_id,
               },
-              status: "PUBLISHED",
-              publishedAt: now,
+              status: "PENDING",
+              publishedAt: null,
               nextAttemptAt: now,
               createdAt: now,
             },
@@ -1744,6 +1794,14 @@ export class PrismaDemoResetRepository
           AND o.status = 'PUBLISHED'
           AND o.published_at IS NOT NULL
           AND o.published_at <= ${publishedBefore}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM outbox op
+            WHERE op.workspace_id = d.workspace_id
+              AND op.demo_reset_id = d.id
+              AND op.type = ${DEMO_RESET_OUTBOX_EVENT_TYPE}
+              AND op.status = 'PENDING'
+          )
         ORDER BY d.id, o.created_at DESC
         LIMIT ${safeLimit}
       `);

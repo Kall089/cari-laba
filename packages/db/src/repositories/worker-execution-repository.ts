@@ -441,6 +441,14 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
       let expiredCount = 0;
       for (const candidate of candidates) {
         const applied = await this.prisma.$transaction(async (tx) => {
+          // Canonical lock hierarchy: lock workspace FOR SHARE before executions (MEDIUM-4 Cycle B).
+          await tx.$queryRaw(Prisma.sql`
+            SELECT id
+            FROM workspaces
+            WHERE id = ${candidate.workspace_id}::uuid
+            FOR SHARE
+          `);
+
           const rows = await tx.$queryRaw<RawLockedExecutionClaimRow[]>(Prisma.sql`
             SELECT
               id, workspace_id, proposal_id, proposal_item_id, approval_id, approval_item_id,
@@ -563,6 +571,14 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
       let transitioned = 0;
       for (const candidate of candidates) {
         const applied = await this.prisma.$transaction(async (tx) => {
+          // Canonical lock hierarchy: lock workspace FOR SHARE before executions (MEDIUM-4 Cycle B).
+          await tx.$queryRaw(Prisma.sql`
+            SELECT id
+            FROM workspaces
+            WHERE id = ${candidate.workspace_id}::uuid
+            FOR SHARE
+          `);
+
           const rows = await tx.$queryRaw<RawLockedExecutionClaimRow[]>(Prisma.sql`
             SELECT
               id, workspace_id, proposal_id, proposal_item_id, approval_id, approval_item_id,

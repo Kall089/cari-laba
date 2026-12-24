@@ -38,6 +38,7 @@ import {
   resolvePrismaClient,
   type PrismaClientOrTransaction,
 } from "../unit-of-work";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function isConsentGranted(consentAt: Date | null, revokedAt: Date | null): boolean {
   if (!consentAt) {
@@ -108,6 +109,8 @@ export class PrismaGeminiConsentRepository implements GeminiConsentPersistencePo
     const runWork = async (
       client: PrismaClientOrTransaction,
     ): Promise<MembershipConsentSnapshot> => {
+      await lockAndVerifyActiveWorkspaceForMutation(client, input.workspaceId);
+
       const locked = await client.$queryRaw<
         Array<{
           readonly workspace_id: string;

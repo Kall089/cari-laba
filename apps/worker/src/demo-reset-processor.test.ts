@@ -288,6 +288,31 @@ describe("CORE-14 DemoResetProcessor, OutboxPublisher, and ExecutionSweeper unit
     ).toEqual({ status: "RESET_FAILED" });
     expect(repoDead.markDemoResetFailed).toHaveBeenCalledTimes(1);
     expect(repoDead.finalizeDemoResetSuccess).not.toHaveBeenCalled();
+
+    const permFailSim = makeMockSimulator({
+      resetWorkspace: vi.fn(async () => {
+        const { AppError } = await import("@carilaba/domain");
+        throw new AppError({
+          code: "RESET_EPOCH_MISMATCH",
+          message: "Epoch tidak cocok.",
+        });
+      }),
+    });
+    const repoPerm = makeMockResetRepo();
+    const procPerm = new DemoResetProcessor({
+      repo: repoPerm,
+      simulator: permFailSim,
+      now: () => new Date(NOW.getTime() + 2_000),
+    });
+    expect(
+      await procPerm.processJobData({
+        eventId: EVENT_ID,
+        demoResetId: DEMO_RESET_ID,
+        resetId: RESET_ID,
+      }),
+    ).toEqual({ status: "RESET_FAILED" });
+    expect(repoPerm.markDemoResetFailed).toHaveBeenCalledTimes(1);
+    expect(repoPerm.releaseDemoResetLeaseForRetry).not.toHaveBeenCalled();
   });
 
   it("OutboxPublisher and ExecutionSweeper publish, recover expired leases, expire deadlines, and recover lost DEMO_RESET jobs", async () => {
@@ -357,6 +382,6 @@ describe("CORE-14 DemoResetProcessor, OutboxPublisher, and ExecutionSweeper unit
       recoveredDemoResetLeasesCount: 1,
       recoveredLostDemoResetJobsCount: 1,
     });
-    expect(queue.enqueueDemoResetEvent).toHaveBeenCalledTimes(3);
+    expect(queue.enqueueDemoResetEvent).toHaveBeenCalledTimes(2);
   });
 });

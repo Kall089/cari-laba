@@ -193,25 +193,18 @@ export class ExecutionSweeper {
         tickTime,
         this.batchSize,
       );
+      recoveredDemoResetLeasesCount = recoveredLeases.length;
       for (const recovered of recoveredLeases) {
-        try {
-          const payload = demoResetOutboxPayloadSchema.parse({
-            eventId: recovered.eventId,
+        logWorkerEvent({
+          level: "warn",
+          event: "sweeper_recovered_demo_reset_lease",
+          workspaceId: recovered.workspaceId,
+          eventId: recovered.eventId,
+          metadata: {
             demoResetId: recovered.demoResetId,
             resetId: recovered.resetId,
-          });
-          await this.queue.enqueueDemoResetEvent(payload);
-          recoveredDemoResetLeasesCount += 1;
-        } catch (error) {
-          logWorkerEvent({
-            level: "warn",
-            event: "sweeper_demo_reset_lease_recovery_enqueue_failed",
-            workspaceId: recovered.workspaceId,
-            eventId: recovered.eventId,
-            errorCode: "QUEUE_PUBLISH_FAILED",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
+          },
+        });
       }
 
       const lostResetCandidates =
