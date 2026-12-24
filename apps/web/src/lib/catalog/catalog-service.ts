@@ -254,6 +254,8 @@ export class CatalogService {
           connection.id,
           normalizedError.code,
           this.now(),
+          undefined,
+          actor.resetEpoch,
         )
         .catch(() => undefined);
       throw normalizedError;
@@ -266,6 +268,8 @@ export class CatalogService {
           connection.id,
           "PROVIDER_UNAVAILABLE",
           this.now(),
+          undefined,
+          actor.resetEpoch,
         )
         .catch(() => undefined);
       throw new AppError({
@@ -364,6 +368,7 @@ export class CatalogService {
         plan,
         syncedAt,
         tx,
+        actor.resetEpoch,
       );
 
       await this.catalogRepo.markConnectionSyncSucceeded(
@@ -518,6 +523,7 @@ export class CatalogService {
           simAck.failListingId,
           updatedAt,
           tx,
+          actor.resetEpoch,
         );
 
         await this.auditLogRepo.append(

@@ -37,6 +37,7 @@ import {
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
 import { resolvePrismaClient } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function normalizeCatalogPageLimit(limit: number): number {
   if (!Number.isFinite(limit) || limit <= 0) {
@@ -673,10 +674,13 @@ export class PrismaCatalogRepository
     plan: readonly SyncListingUpsertPlanItem[],
     syncedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<{ readonly syncedCount: number }> {
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       const connection = await client.marketplaceConnection.findUnique({
         where: {
           workspaceId_id: {
@@ -851,9 +855,25 @@ export class PrismaCatalogRepository
     errorCode: string,
     failedAt: Date,
     tx?: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      if (expectedResetEpoch !== undefined) {
+        const wsRows = await client.$queryRaw<
+          readonly { readonly reset_state: string; readonly reset_epoch: bigint | string }[]
+        >(Prisma.sql`
+          SELECT reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${workspaceId}::uuid
+          FOR SHARE
+        `);
+        const ws = wsRows[0];
+        if (!ws || ws.reset_state !== "ACTIVE" || BigInt(ws.reset_epoch) !== expectedResetEpoch) {
+          return;
+        }
+      }
+
       await client.marketplaceConnection.update({
         where: {
           workspaceId_id: {
@@ -878,9 +898,12 @@ export class PrismaCatalogRepository
     failListingId: string | null,
     updatedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       await client.marketplaceConnection.update({
         where: {
           workspaceId_id: {

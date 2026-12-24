@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   AGENT_EVENT_SCHEMA_VERSION,
   AGENT_EVENT_TYPES,
@@ -352,6 +352,23 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
   ): Promise<LiveWorkspaceResetSnapshot | null> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      if (tx) {
+        const rows = await client.$queryRaw<LiveWorkspaceRow[]>(Prisma.sql`
+          SELECT reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${workspaceId}::uuid
+          FOR SHARE
+        `);
+        const ws = rows[0];
+        if (!ws) {
+          return null;
+        }
+        return {
+          resetState: parseWorkspaceResetState(ws.reset_state),
+          resetEpoch: BigInt(ws.reset_epoch),
+        };
+      }
+
       const row = await client.workspace.findUnique({
         where: { id: workspaceId },
         select: {
@@ -478,11 +495,12 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
             });
           }
 
-          // Re-verify live workspace state & reset epoch inside the atomic creation transaction.
+          // Re-verify live workspace state & reset epoch inside the atomic creation transaction (`FOR SHARE`).
           const wsRows = await client.$queryRaw<LiveWorkspaceRow[]>`
             SELECT reset_state::text AS reset_state, reset_epoch
             FROM workspaces
             WHERE id = ${input.workspaceId}::uuid
+            FOR SHARE
           `;
           const ws = wsRows[0];
           if (!ws) {

@@ -20,8 +20,9 @@ import {
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
-import { resolvePrismaClient } from "../unit-of-work";
+import { DEFAULT_TX_OPTIONS, resolvePrismaClient } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function toRecordObject(value: Prisma.JsonValue | unknown): Readonly<Record<string, unknown>> {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -424,6 +425,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
   public async createRecommendations(
     inputs: readonly CreatePriceRecommendationPersistenceInput[],
     tx: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<readonly PersistedPriceRecommendationRecord[]> {
     if (inputs.length === 0) {
       return [];
@@ -433,6 +435,17 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
     const created: PersistedPriceRecommendationRecord[] = [];
 
     try {
+      const workspaceIds = Array.from(new Set(inputs.map((i) => i.workspaceId))).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      for (const workspaceId of workspaceIds) {
+        await lockAndVerifyActiveWorkspaceForMutation(
+          client,
+          workspaceId,
+          options?.expectedResetEpoch,
+        );
+      }
+
       // CP06-F05 Transactional execution fencing: when recommendations belong to an AgentRun,
       // lock the referenced `agent_runs` row FOR UPDATE and require `status = 'RUNNING'` inside
       // the same transaction so timed-out/failed runs can never commit late recommendations.
@@ -562,9 +575,16 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
     recommendationId: string,
     status: "STALE" | "EXPIRED",
     tx?: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<boolean> {
-    const client = resolvePrismaClient(this.prisma, tx);
-    try {
+    const run = async (client: ReturnType<typeof resolvePrismaClient>) => {
+      if (options?.expectedResetEpoch !== undefined) {
+        await lockAndVerifyActiveWorkspaceForMutation(
+          client,
+          workspaceId,
+          options.expectedResetEpoch,
+        );
+      }
       const updated = await client.priceRecommendation.updateMany({
         where: {
           workspaceId,
@@ -576,6 +596,13 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
         },
       });
       return updated.count > 0;
+    };
+
+    try {
+      if (tx) {
+        return await run(resolvePrismaClient(this.prisma, tx));
+      }
+      return await this.prisma.$transaction(async (innerTx) => run(innerTx), DEFAULT_TX_OPTIONS);
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
     }
