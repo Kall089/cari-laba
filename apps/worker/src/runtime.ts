@@ -122,7 +122,14 @@ export function createPriceExecutionWorkerRuntime(
     queuePrefix: config.queuePrefix,
   });
 
-  const health = new WorkerHealthMonitor({ repo, queue, now });
+  const health = new WorkerHealthMonitor({
+    repo,
+    queue,
+    now,
+    publisherStaleAfterMs: Math.max(30_000, config.outboxPollIntervalMs * 10),
+    sweeperStaleAfterMs: Math.max(180_000, config.sweeperIntervalMs * 3),
+    reconcilerStaleAfterMs: Math.max(30_000, (config.unknownReconcileIntervalMs ?? 5_000) * 6),
+  });
   const processor = new PriceExecutionProcessor({
     repo,
     adapter,

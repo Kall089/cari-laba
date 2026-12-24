@@ -13,6 +13,7 @@ import {
   type VerificationEvidence,
 } from "../execution/execution-evidence";
 import type { CurrencyCode, IdrAmount } from "../money/money-idr";
+import type { OperationalMetricsSnapshotDto } from "../observability/health-contracts";
 
 /**
  * CORE-11 Execution Runtime, Outbox Publisher, Sweeper, and 7-Step Processor
@@ -684,6 +685,8 @@ export interface WorkerExecutionPersistencePort {
   ): Promise<{ readonly applied: boolean }>;
 
   pingDatabase(): Promise<boolean>;
+
+  getOperationalMetricsSnapshot?(now: Date): Promise<OperationalMetricsSnapshotDto>;
 }
 
 export interface UnknownReconcileCandidate {

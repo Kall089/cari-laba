@@ -30,6 +30,7 @@ export interface GetPriceQuery {
 
 export interface SimulatorStateStore {
   initialize(): Promise<void>;
+  ping(): Promise<boolean>;
   listListings(query: ListListingsQuery): Promise<ListListingsResult>;
   getPrice(query: GetPriceQuery): Promise<GetPriceResult>;
   updatePrice(input: UpdatePriceInput): Promise<UpdatePriceStoreResult>;

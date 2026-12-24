@@ -3,6 +3,7 @@ export {
   WorkerHealthMonitor,
   type WorkerHealthSnapshot,
   type WorkerLifecycleState,
+  type WorkerLivenessSnapshot,
 } from "./health/worker-health.ts";
 export { logWorkerEvent, type WorkerLogEntry, type WorkerLogLevel } from "./logger.ts";
 export {
@@ -24,6 +25,7 @@ export {
   BullMqPriceExecutionQueue,
   createWorkerRedisConnection,
   type PriceExecutionQueuePort,
+  type QueueJobCountsSnapshot,
 } from "./queues/price-execution-queue.ts";
 export {
   UnknownExecutionReconciler,

@@ -1,10 +1,21 @@
 import { createServer, type Server } from "node:http";
 
-import type { WorkerExecutionPersistencePort } from "@carilaba/domain";
+import type {
+  OperationalMetricsSnapshotDto,
+  WorkerExecutionPersistencePort,
+} from "@carilaba/domain";
 
 import type { PriceExecutionQueuePort } from "../queues/price-execution-queue.ts";
 
 export type WorkerLifecycleState = "STARTING" | "READY" | "STOPPING" | "STOPPED";
+
+export interface WorkerLivenessSnapshot {
+  readonly status: "ok" | "error";
+  readonly service: "carilaba-worker";
+  readonly state: WorkerLifecycleState;
+  readonly startedAt: string;
+  readonly timestamp: string;
+}
 
 export interface WorkerHealthSnapshot {
   readonly state: WorkerLifecycleState;
@@ -14,13 +25,28 @@ export interface WorkerHealthSnapshot {
   readonly lastReconcilerTickAt: string | null;
   readonly databaseOk: boolean;
   readonly redisOk: boolean;
+  readonly loopsHealthy: boolean;
   readonly healthy: boolean;
+  readonly metrics?: OperationalMetricsSnapshotDto;
 }
 
+const SECURITY_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
 export class WorkerHealthMonitor {
-  private readonly repo: Pick<WorkerExecutionPersistencePort, "pingDatabase">;
-  private readonly queue: Pick<PriceExecutionQueuePort, "pingRedis">;
+  private readonly repo: Pick<
+    WorkerExecutionPersistencePort,
+    "pingDatabase" | "getOperationalMetricsSnapshot"
+  >;
+  private readonly queue: Pick<PriceExecutionQueuePort, "pingRedis" | "getQueueCounts">;
+  private readonly now: () => Date;
   private readonly startedAt: Date;
+  private readonly publisherStaleAfterMs: number;
+  private readonly sweeperStaleAfterMs: number;
+  private readonly reconcilerStaleAfterMs: number;
 
   private state: WorkerLifecycleState = "STARTING";
   private lastPublisherTickAt: Date | null = null;
@@ -29,13 +55,23 @@ export class WorkerHealthMonitor {
   private httpServer: Server | null = null;
 
   constructor(options: {
-    readonly repo: Pick<WorkerExecutionPersistencePort, "pingDatabase">;
-    readonly queue: Pick<PriceExecutionQueuePort, "pingRedis">;
+    readonly repo: Pick<
+      WorkerExecutionPersistencePort,
+      "pingDatabase" | "getOperationalMetricsSnapshot"
+    >;
+    readonly queue: Pick<PriceExecutionQueuePort, "pingRedis" | "getQueueCounts">;
     readonly now?: () => Date;
+    readonly publisherStaleAfterMs?: number;
+    readonly sweeperStaleAfterMs?: number;
+    readonly reconcilerStaleAfterMs?: number;
   }) {
     this.repo = options.repo;
     this.queue = options.queue;
-    this.startedAt = (options.now ?? (() => new Date()))();
+    this.now = options.now ?? (() => new Date());
+    this.startedAt = this.now();
+    this.publisherStaleAfterMs = options.publisherStaleAfterMs ?? 30_000;
+    this.sweeperStaleAfterMs = options.sweeperStaleAfterMs ?? 180_000;
+    this.reconcilerStaleAfterMs = options.reconcilerStaleAfterMs ?? 30_000;
   }
 
   public setState(state: WorkerLifecycleState): void {
@@ -54,11 +90,71 @@ export class WorkerHealthMonitor {
     this.lastReconcilerTickAt = timestamp;
   }
 
+  public checkLiveness(): WorkerLivenessSnapshot {
+    const alive = this.state !== "STOPPED";
+    return {
+      status: alive ? "ok" : "error",
+      service: "carilaba-worker",
+      state: this.state,
+      startedAt: this.startedAt.toISOString(),
+      timestamp: this.now().toISOString(),
+    };
+  }
+
+  private areLoopsFresh(currentTime: Date): boolean {
+    const nowMs = currentTime.getTime();
+    if (
+      this.lastPublisherTickAt &&
+      nowMs - this.lastPublisherTickAt.getTime() > this.publisherStaleAfterMs
+    ) {
+      return false;
+    }
+    if (
+      this.lastSweeperTickAt &&
+      nowMs - this.lastSweeperTickAt.getTime() > this.sweeperStaleAfterMs
+    ) {
+      return false;
+    }
+    if (
+      this.lastReconcilerTickAt &&
+      nowMs - this.lastReconcilerTickAt.getTime() > this.reconcilerStaleAfterMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   public async checkHealth(): Promise<WorkerHealthSnapshot> {
+    const currentTime = this.now();
     const [databaseOk, redisOk] = await Promise.all([
-      this.repo.pingDatabase(),
-      this.queue.pingRedis(),
+      this.repo.pingDatabase().catch(() => false),
+      this.queue.pingRedis().catch(() => false),
     ]);
+
+    let metrics: OperationalMetricsSnapshotDto | undefined;
+    if (databaseOk && this.repo.getOperationalMetricsSnapshot) {
+      try {
+        const dbMetrics = await this.repo.getOperationalMetricsSnapshot(currentTime);
+        const queueCounts =
+          redisOk && this.queue.getQueueCounts
+            ? await this.queue.getQueueCounts().catch(() => null)
+            : null;
+        metrics = {
+          ...dbMetrics,
+          ...(queueCounts
+            ? {
+                queueWaitingCount: queueCounts.waiting,
+                queueActiveCount: queueCounts.active,
+                queueFailedCount: queueCounts.failed,
+              }
+            : {}),
+        };
+      } catch {
+        metrics = undefined;
+      }
+    }
+
+    const loopsHealthy = this.areLoopsFresh(currentTime);
 
     return {
       state: this.state,
@@ -70,7 +166,9 @@ export class WorkerHealthMonitor {
         : null,
       databaseOk,
       redisOk,
-      healthy: this.state === "READY" && databaseOk && redisOk,
+      loopsHealthy,
+      healthy: this.state === "READY" && databaseOk && redisOk && loopsHealthy,
+      ...(metrics ? { metrics } : {}),
     };
   }
 
@@ -80,23 +178,32 @@ export class WorkerHealthMonitor {
     }
 
     const server = createServer((req, res) => {
-      if (req.method === "GET" && (req.url === "/health" || req.url === "/")) {
+      const pathname = (req.url ?? "/").split("?")[0] ?? "/";
+
+      if (req.method === "GET" && pathname === "/health/live") {
+        const liveness = this.checkLiveness();
+        res.writeHead(liveness.status === "ok" ? 200 : 503, SECURITY_HEADERS);
+        res.end(JSON.stringify(liveness));
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        (pathname === "/health" || pathname === "/health/ready" || pathname === "/")
+      ) {
         void this.checkHealth()
           .then((snapshot) => {
-            res.writeHead(snapshot.healthy ? 200 : 503, {
-              "content-type": "application/json; charset=utf-8",
-              "cache-control": "no-store",
-            });
+            res.writeHead(snapshot.healthy ? 200 : 503, SECURITY_HEADERS);
             res.end(JSON.stringify(snapshot));
           })
           .catch(() => {
-            res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+            res.writeHead(503, SECURITY_HEADERS);
             res.end(JSON.stringify({ healthy: false }));
           });
         return;
       }
 
-      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+      res.writeHead(404, SECURITY_HEADERS);
       res.end(JSON.stringify({ error: "NOT_FOUND" }));
     });
 

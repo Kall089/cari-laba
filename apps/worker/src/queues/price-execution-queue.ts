@@ -12,6 +12,12 @@ import { Redis } from "ioredis";
 
 export type WorkerOutboxJobPayload = PriceExecutionOutboxPayload | DemoResetOutboxPayload;
 
+export interface QueueJobCountsSnapshot {
+  readonly waiting: number;
+  readonly active: number;
+  readonly failed: number;
+}
+
 /**
  * Minimal queue port decouples OutboxPublisher & ExecutionSweeper from BullMQ/Redis
  * for fast deterministic unit testing while using real BullMQ + Redis 7 in runtime.
@@ -21,6 +27,7 @@ export interface PriceExecutionQueuePort {
   enqueueDemoResetEvent(payload: DemoResetOutboxPayload): Promise<void>;
   hasActiveOrWaitingJob(eventId: string): Promise<boolean>;
   pingRedis(): Promise<boolean>;
+  getQueueCounts?(): Promise<QueueJobCountsSnapshot | null>;
   close(): Promise<void>;
 }
 
@@ -89,6 +96,19 @@ export class BullMqPriceExecutionQueue implements PriceExecutionQueuePort {
       return pong === "PONG";
     } catch {
       return false;
+    }
+  }
+
+  public async getQueueCounts(): Promise<QueueJobCountsSnapshot | null> {
+    try {
+      const counts = await this.queue.getJobCounts("waiting", "active", "failed");
+      return {
+        waiting: counts.waiting ?? 0,
+        active: counts.active ?? 0,
+        failed: counts.failed ?? 0,
+      };
+    } catch {
+      return null;
     }
   }
 
