@@ -356,6 +356,8 @@ export class PrismaDemoResetRepository
   public async initiateOrResumeReset(
     input: InitiateOrResumeResetInput,
   ): Promise<InitiateOrResumeResetResult> {
+    const normalizedCorrelationId = normalizeUuidCorrelationId(input.correlationId);
+
     try {
       const outcome = await this.prisma.$transaction(async (tx) => {
         // 1. Canonical lock root: workspaces FOR UPDATE
@@ -484,8 +486,6 @@ export class PrismaDemoResetRepository
           const nextSimA = normalizeProviderResumeState(existing.simulatorAState);
           const nextSimB = normalizeProviderResumeState(existing.simulatorBState);
 
-          const normalizedCorrelationId = normalizeUuidCorrelationId(input.correlationId);
-
           // Keep targetEpoch immutable on resume (NEVER double-increment reset_epoch)
           await tx.workspace.update({
             where: { id: input.workspaceId },
@@ -585,7 +585,7 @@ export class PrismaDemoResetRepository
               workspaceId: input.workspaceId,
               resetId: activeReset.resetId,
               targetEpoch: activeReset.targetEpoch,
-              correlationId: input.correlationId,
+              correlationId: normalizedCorrelationId,
               now: input.now,
             });
             return {
@@ -736,7 +736,7 @@ export class PrismaDemoResetRepository
                 entityId: exec.id,
                 proposalId: exec.proposalId,
                 executionId: exec.id,
-                correlationId: normalizeUuidCorrelationId(input.correlationId),
+                correlationId: normalizedCorrelationId,
                 resetEpoch: exec.resetEpoch,
                 payloadRedacted: {
                   reason: "fenced_by_demo_reset",
@@ -817,7 +817,6 @@ export class PrismaDemoResetRepository
         // NOTE: Active listing_reservations (including UNVERIFIED_QUARANTINE) stay held until Phase Two finalization.
 
         // 8. Persist durable demo_resets + outbox + audit
-        const normalizedCorrelationId = normalizeUuidCorrelationId(input.correlationId);
         const simAState: DemoResetProviderStageState = hasSimA ? "PENDING" : "SKIPPED";
         const simBState: DemoResetProviderStageState = hasSimB ? "PENDING" : "SKIPPED";
 

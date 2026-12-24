@@ -567,6 +567,31 @@ describeResetLive(
       });
       expect(execPhase1.status).toBe("EXPIRED");
 
+      // Regression: non-UUID X-Request-Id is normalized once per initiateOrResumeReset transaction
+      // so demo_resets, DEMO_RESET_STARTED, and EXECUTION_EXPIRED audit rows share one identical UUID correlationId.
+      const demoResetPhase1 = await prisma.demoReset.findUniqueOrThrow({
+        where: { workspaceId_resetId: { workspaceId: actorA.workspaceId, resetId } },
+      });
+      const startedAudit = await prisma.auditLog.findFirstOrThrow({
+        where: {
+          workspaceId: actorA.workspaceId,
+          entityId: demoResetPhase1.id,
+          event: "DEMO_RESET_STARTED",
+        },
+      });
+      const expiredExecAudit = await prisma.auditLog.findFirstOrThrow({
+        where: {
+          workspaceId: actorA.workspaceId,
+          executionId,
+          event: "EXECUTION_EXPIRED",
+        },
+      });
+      expect(demoResetPhase1.correlationId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      expect(startedAudit.correlationId).toBe(demoResetPhase1.correlationId);
+      expect(expiredExecAudit.correlationId).toBe(demoResetPhase1.correlationId);
+
       const oldOutboxPhase1 = await prisma.outboxEvent.findFirstOrThrow({
         where: { workspaceId: actorA.workspaceId, executionId },
       });
