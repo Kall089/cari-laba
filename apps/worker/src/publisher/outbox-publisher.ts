@@ -1,9 +1,11 @@
 import {
   computeOutboxBackoffMs,
+  demoResetOutboxPayloadSchema,
   OUTBOX_CLAIM_LEASE_MS,
   OUTBOX_PUBLISHER_BATCH_SIZE,
   OUTBOX_PUBLISHER_POLL_MS,
   priceExecutionOutboxPayloadSchema,
+  type DemoResetWorkerPersistencePort,
   type WorkerExecutionPersistencePort,
 } from "@carilaba/domain";
 
@@ -12,6 +14,7 @@ import type { PriceExecutionQueuePort } from "../queues/price-execution-queue.ts
 
 export interface OutboxPublisherOptions {
   readonly repo: WorkerExecutionPersistencePort;
+  readonly demoResetRepo?: DemoResetWorkerPersistencePort;
   readonly queue: PriceExecutionQueuePort;
   readonly pollIntervalMs?: number;
   readonly batchSize?: number;
@@ -39,6 +42,7 @@ export interface OutboxPublishBatchSummary {
  */
 export class OutboxPublisher {
   private readonly repo: WorkerExecutionPersistencePort;
+  private readonly demoResetRepo?: DemoResetWorkerPersistencePort;
   private readonly queue: PriceExecutionQueuePort;
   private readonly pollIntervalMs: number;
   private readonly batchSize: number;
@@ -52,6 +56,7 @@ export class OutboxPublisher {
 
   constructor(options: OutboxPublisherOptions) {
     this.repo = options.repo;
+    this.demoResetRepo = options.demoResetRepo;
     this.queue = options.queue;
     this.pollIntervalMs = options.pollIntervalMs ?? OUTBOX_PUBLISHER_POLL_MS;
     this.batchSize = options.batchSize ?? OUTBOX_PUBLISHER_BATCH_SIZE;
@@ -183,8 +188,88 @@ export class OutboxPublisher {
       }
     }
 
+    let claimedTotal = claimedRows.length;
+
+    if (this.demoResetRepo) {
+      const resetRows = await this.demoResetRepo.claimDueDemoResetOutboxBatch(
+        this.batchSize,
+        tickTime,
+        this.claimLeaseMs,
+      );
+      claimedTotal += resetRows.length;
+
+      for (const resetRow of resetRows) {
+        if (resetRow.demoResetStatus !== "RESETTING") {
+          await this.demoResetRepo.markDemoResetOutboxPublished(
+            resetRow.workspaceId,
+            resetRow.eventId,
+            resetRow.claimToken,
+            this.now(),
+          );
+          skippedNonQueued += 1;
+          continue;
+        }
+
+        try {
+          const payload = demoResetOutboxPayloadSchema.parse({
+            eventId: resetRow.eventId,
+            demoResetId: resetRow.demoResetId,
+            resetId: resetRow.resetId,
+          });
+
+          await this.queue.enqueueDemoResetEvent(payload);
+
+          const marked = await this.demoResetRepo.markDemoResetOutboxPublished(
+            resetRow.workspaceId,
+            resetRow.eventId,
+            resetRow.claimToken,
+            this.now(),
+          );
+
+          if (marked) {
+            published += 1;
+            logWorkerEvent({
+              event: "demo_reset_outbox_published",
+              workspaceId: resetRow.workspaceId,
+              eventId: resetRow.eventId,
+              metadata: {
+                demoResetId: resetRow.demoResetId,
+                resetId: resetRow.resetId,
+              },
+            });
+          }
+        } catch (error) {
+          failed += 1;
+          const nextDelayMs = computeOutboxBackoffMs(resetRow.attempts + 1);
+          const nextAttemptAt = new Date(this.now().getTime() + nextDelayMs);
+
+          await this.demoResetRepo.markDemoResetOutboxPublishFailure(
+            resetRow.workspaceId,
+            resetRow.eventId,
+            resetRow.claimToken,
+            "QUEUE_PUBLISH_FAILED",
+            nextAttemptAt,
+          );
+
+          logWorkerEvent({
+            level: "warn",
+            event: "demo_reset_outbox_publish_failed",
+            workspaceId: resetRow.workspaceId,
+            eventId: resetRow.eventId,
+            errorCode: "QUEUE_PUBLISH_FAILED",
+            message: error instanceof Error ? error.message : String(error),
+            metadata: {
+              demoResetId: resetRow.demoResetId,
+              attempts: resetRow.attempts + 1,
+              nextAttemptAt: nextAttemptAt.toISOString(),
+            },
+          });
+        }
+      }
+    }
+
     return {
-      claimed: claimedRows.length,
+      claimed: claimedTotal,
       published,
       skippedNonQueued,
       failed,

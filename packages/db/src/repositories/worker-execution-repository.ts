@@ -4,6 +4,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   buildAttemptIdempotencyKey,
   MAX_EXECUTION_ATTEMPTS,
+  OUTBOX_EVENT_TYPE_PRICE_EXECUTION,
   parseCanonicalProvider,
   parseDecimalRate,
   providerCapabilitySchema,
@@ -251,6 +252,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             SELECT o.event_id
             FROM outbox o
             WHERE o.status = 'PENDING'
+              AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
+              AND o.execution_id IS NOT NULL
               AND o.next_attempt_at <= ${now}
               AND (o.claim_token IS NULL OR o.claimed_at <= ${staleClaimCutoff})
             ORDER BY o.next_attempt_at ASC, o.created_at ASC
@@ -405,6 +408,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           AND e.execute_by > ${now}
           AND w.reset_state = 'ACTIVE'
           AND w.reset_epoch = e.reset_epoch
+          AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
           AND o.status = 'PUBLISHED'
           AND o.published_at IS NOT NULL
           AND o.published_at <= ${publishedBefore}
@@ -438,6 +442,14 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
       let expiredCount = 0;
       for (const candidate of candidates) {
         const applied = await this.prisma.$transaction(async (tx) => {
+          // Canonical lock hierarchy: lock workspace FOR SHARE before executions (MEDIUM-4 Cycle B).
+          await tx.$queryRaw(Prisma.sql`
+            SELECT id
+            FROM workspaces
+            WHERE id = ${candidate.workspace_id}::uuid
+            FOR SHARE
+          `);
+
           const rows = await tx.$queryRaw<RawLockedExecutionClaimRow[]>(Prisma.sql`
             SELECT
               id, workspace_id, proposal_id, proposal_item_id, approval_id, approval_item_id,
@@ -560,6 +572,14 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
       let transitioned = 0;
       for (const candidate of candidates) {
         const applied = await this.prisma.$transaction(async (tx) => {
+          // Canonical lock hierarchy: lock workspace FOR SHARE before executions (MEDIUM-4 Cycle B).
+          await tx.$queryRaw(Prisma.sql`
+            SELECT id
+            FROM workspaces
+            WHERE id = ${candidate.workspace_id}::uuid
+            FOR SHARE
+          `);
+
           const rows = await tx.$queryRaw<RawLockedExecutionClaimRow[]>(Prisma.sql`
             SELECT
               id, workspace_id, proposal_id, proposal_item_id, approval_id, approval_item_id,

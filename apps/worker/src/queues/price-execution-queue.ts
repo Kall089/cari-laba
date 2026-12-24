@@ -1,11 +1,16 @@
 import {
+  DEMO_RESET_JOB_NAME,
+  demoResetOutboxPayloadSchema,
   PRICE_EXECUTION_JOB_NAME,
   PRICE_EXECUTION_QUEUE_NAME,
   priceExecutionOutboxPayloadSchema,
+  type DemoResetOutboxPayload,
   type PriceExecutionOutboxPayload,
 } from "@carilaba/domain";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
+
+export type WorkerOutboxJobPayload = PriceExecutionOutboxPayload | DemoResetOutboxPayload;
 
 /**
  * Minimal queue port decouples OutboxPublisher & ExecutionSweeper from BullMQ/Redis
@@ -13,6 +18,7 @@ import { Redis } from "ioredis";
  */
 export interface PriceExecutionQueuePort {
   enqueuePriceExecutionEvent(payload: PriceExecutionOutboxPayload): Promise<void>;
+  enqueueDemoResetEvent(payload: DemoResetOutboxPayload): Promise<void>;
   hasActiveOrWaitingJob(eventId: string): Promise<boolean>;
   pingRedis(): Promise<boolean>;
   close(): Promise<void>;
@@ -31,11 +37,11 @@ export function createWorkerRedisConnection(redisUrl: string): Redis {
 
 export class BullMqPriceExecutionQueue implements PriceExecutionQueuePort {
   private readonly redis: Redis;
-  private readonly queue: Queue<PriceExecutionOutboxPayload>;
+  private readonly queue: Queue<WorkerOutboxJobPayload>;
 
   constructor(options: { readonly redisUrl: string; readonly queuePrefix?: string }) {
     this.redis = createWorkerRedisConnection(options.redisUrl);
-    this.queue = new Queue<PriceExecutionOutboxPayload>(PRICE_EXECUTION_QUEUE_NAME, {
+    this.queue = new Queue<WorkerOutboxJobPayload>(PRICE_EXECUTION_QUEUE_NAME, {
       connection: this.redis,
       prefix: options.queuePrefix ?? "carilaba",
       defaultJobOptions: {
@@ -46,13 +52,21 @@ export class BullMqPriceExecutionQueue implements PriceExecutionQueuePort {
     });
   }
 
-  public get rawQueue(): Queue<PriceExecutionOutboxPayload> {
+  public get rawQueue(): Queue<WorkerOutboxJobPayload> {
     return this.queue;
   }
 
   public async enqueuePriceExecutionEvent(payload: PriceExecutionOutboxPayload): Promise<void> {
     const validated = priceExecutionOutboxPayloadSchema.parse(payload);
     await this.queue.add(PRICE_EXECUTION_JOB_NAME, validated, {
+      jobId: validated.eventId,
+      attempts: 1,
+    });
+  }
+
+  public async enqueueDemoResetEvent(payload: DemoResetOutboxPayload): Promise<void> {
+    const validated = demoResetOutboxPayloadSchema.parse(payload);
+    await this.queue.add(DEMO_RESET_JOB_NAME, validated, {
       jobId: validated.eventId,
       attempts: 1,
     });

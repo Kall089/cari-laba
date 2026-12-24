@@ -82,6 +82,7 @@ function makeMockRepo(
 function makeMockQueue(overrides: Partial<PriceExecutionQueuePort> = {}): PriceExecutionQueuePort {
   return {
     enqueuePriceExecutionEvent: vi.fn(async () => undefined),
+    enqueueDemoResetEvent: vi.fn(async () => undefined),
     hasActiveOrWaitingJob: vi.fn(async () => false),
     pingRedis: vi.fn(async () => true),
     close: vi.fn(async () => undefined),

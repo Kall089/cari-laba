@@ -1,8 +1,10 @@
 import {
+  demoResetOutboxPayloadSchema,
   LOST_QUEUE_JOB_THRESHOLD_MS,
   OUTBOX_CLAIM_LEASE_MS,
   priceExecutionOutboxPayloadSchema,
   WORKER_SWEEPER_INTERVAL_MS,
+  type DemoResetWorkerPersistencePort,
   type WorkerExecutionPersistencePort,
 } from "@carilaba/domain";
 
@@ -11,6 +13,7 @@ import type { PriceExecutionQueuePort } from "../queues/price-execution-queue.ts
 
 export interface ExecutionSweeperOptions {
   readonly repo: WorkerExecutionPersistencePort;
+  readonly demoResetRepo?: DemoResetWorkerPersistencePort;
   readonly queue: PriceExecutionQueuePort;
   readonly sweepIntervalMs?: number;
   readonly claimLeaseMs?: number;
@@ -25,6 +28,9 @@ export interface ExecutionSweepSummary {
   readonly expiredLeaseUnknownCount: number;
   readonly releasedOutboxClaimsCount: number;
   readonly recoveredLostJobsCount: number;
+  readonly failedExpiredDemoResetsCount?: number;
+  readonly recoveredDemoResetLeasesCount?: number;
+  readonly recoveredLostDemoResetJobsCount?: number;
 }
 
 /**
@@ -39,6 +45,7 @@ export interface ExecutionSweepSummary {
  */
 export class ExecutionSweeper {
   private readonly repo: WorkerExecutionPersistencePort;
+  private readonly demoResetRepo?: DemoResetWorkerPersistencePort;
   private readonly queue: PriceExecutionQueuePort;
   private readonly sweepIntervalMs: number;
   private readonly claimLeaseMs: number;
@@ -53,6 +60,7 @@ export class ExecutionSweeper {
 
   constructor(options: ExecutionSweeperOptions) {
     this.repo = options.repo;
+    this.demoResetRepo = options.demoResetRepo;
     this.queue = options.queue;
     this.sweepIntervalMs = options.sweepIntervalMs ?? WORKER_SWEEPER_INTERVAL_MS;
     this.claimLeaseMs = options.claimLeaseMs ?? OUTBOX_CLAIM_LEASE_MS;
@@ -171,11 +179,81 @@ export class ExecutionSweeper {
       }
     }
 
+    let failedExpiredDemoResetsCount = 0;
+    let recoveredDemoResetLeasesCount = 0;
+    let recoveredLostDemoResetJobsCount = 0;
+
+    if (this.demoResetRepo) {
+      failedExpiredDemoResetsCount = await this.demoResetRepo.failExpiredDemoResets(
+        tickTime,
+        this.batchSize,
+      );
+
+      const recoveredLeases = await this.demoResetRepo.recoverExpiredDemoResetLeases(
+        tickTime,
+        this.batchSize,
+      );
+      recoveredDemoResetLeasesCount = recoveredLeases.length;
+      for (const recovered of recoveredLeases) {
+        logWorkerEvent({
+          level: "warn",
+          event: "sweeper_recovered_demo_reset_lease",
+          workspaceId: recovered.workspaceId,
+          eventId: recovered.eventId,
+          metadata: {
+            demoResetId: recovered.demoResetId,
+            resetId: recovered.resetId,
+          },
+        });
+      }
+
+      const lostResetCandidates =
+        await this.demoResetRepo.listResettingWithPublishedOutboxOlderThan(
+          tickTime,
+          publishedBefore,
+          this.batchSize,
+        );
+      for (const candidate of lostResetCandidates) {
+        try {
+          const existsInQueue = await this.queue.hasActiveOrWaitingJob(candidate.eventId);
+          if (existsInQueue) {
+            continue;
+          }
+          const payload = demoResetOutboxPayloadSchema.parse({
+            eventId: candidate.eventId,
+            demoResetId: candidate.demoResetId,
+            resetId: candidate.resetId,
+          });
+          await this.queue.enqueueDemoResetEvent(payload);
+          recoveredLostDemoResetJobsCount += 1;
+          logWorkerEvent({
+            level: "warn",
+            event: "sweeper_recovered_lost_demo_reset_job",
+            workspaceId: candidate.workspaceId,
+            eventId: candidate.eventId,
+            metadata: { demoResetId: candidate.demoResetId, resetId: candidate.resetId },
+          });
+        } catch (error) {
+          logWorkerEvent({
+            level: "warn",
+            event: "sweeper_lost_demo_reset_recovery_failed",
+            workspaceId: candidate.workspaceId,
+            eventId: candidate.eventId,
+            errorCode: "QUEUE_PUBLISH_FAILED",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
     if (
       expiredQueuedCount > 0 ||
       expiredLeaseUnknownCount > 0 ||
       releasedOutboxClaimsCount > 0 ||
-      recoveredLostJobsCount > 0
+      recoveredLostJobsCount > 0 ||
+      failedExpiredDemoResetsCount > 0 ||
+      recoveredDemoResetLeasesCount > 0 ||
+      recoveredLostDemoResetJobsCount > 0
     ) {
       logWorkerEvent({
         event: "execution_sweeper_cycle_completed",
@@ -184,8 +262,27 @@ export class ExecutionSweeper {
           expiredLeaseUnknownCount,
           releasedOutboxClaimsCount,
           recoveredLostJobsCount,
+          ...(this.demoResetRepo
+            ? {
+                failedExpiredDemoResetsCount,
+                recoveredDemoResetLeasesCount,
+                recoveredLostDemoResetJobsCount,
+              }
+            : {}),
         },
       });
+    }
+
+    if (this.demoResetRepo) {
+      return {
+        expiredQueuedCount,
+        expiredLeaseUnknownCount,
+        releasedOutboxClaimsCount,
+        recoveredLostJobsCount,
+        failedExpiredDemoResetsCount,
+        recoveredDemoResetLeasesCount,
+        recoveredLostDemoResetJobsCount,
+      };
     }
 
     return {

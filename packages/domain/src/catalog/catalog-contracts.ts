@@ -637,6 +637,7 @@ export interface SimulatorFaultPersistencePort {
     failListingId: string | null,
     updatedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void>;
 
   findFaultControlIdempotency(
@@ -786,6 +787,7 @@ export interface CatalogPersistencePort {
     plan: readonly SyncListingUpsertPlanItem[],
     syncedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<{ readonly syncedCount: number }>;
 
   markConnectionSyncSucceeded(
@@ -801,6 +803,7 @@ export interface CatalogPersistencePort {
     errorCode: string,
     failedAt: Date,
     tx?: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void>;
 }
 

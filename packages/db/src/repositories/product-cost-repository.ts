@@ -26,6 +26,7 @@ import {
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
 import { resolvePrismaClient } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 const COST_UPDATE_IDEMPOTENCY_OPERATION = "PATCH_PRODUCT_COST";
 const COST_UPDATE_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -125,9 +126,12 @@ export class PrismaProductCostRepository
     workspaceId: string,
     productId: string,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<LockedProductForCostUpdate | null> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       const rows = await client.$queryRaw<LockedProductRow[]>(Prisma.sql`
         SELECT id, workspace_id, status
         FROM products
@@ -329,6 +333,12 @@ export class PrismaProductCostRepository
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(
+        client,
+        input.workspaceId,
+        input.expectedResetEpoch,
+      );
+
       const lockedRows = await client.$queryRaw<LockedConnectionFeeRow[]>(Prisma.sql`
         SELECT id, workspace_id, fee_rate
         FROM marketplace_connections
@@ -432,6 +442,8 @@ export class PrismaProductCostRepository
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId);
+
       const proposalRows = await client.$queryRaw<LockedProposalRow[]>(Prisma.sql`
         SELECT id, workspace_id, version, status, reset_epoch, expires_at
         FROM proposals

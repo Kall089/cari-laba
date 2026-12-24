@@ -530,6 +530,7 @@ export interface RecommendationPersistencePort {
   createRecommendations(
     inputs: readonly CreatePriceRecommendationPersistenceInput[],
     tx: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<readonly PersistedPriceRecommendationRecord[]>;
 
   findRecommendationById(
@@ -553,6 +554,7 @@ export interface RecommendationPersistencePort {
     recommendationId: string,
     status: "STALE" | "EXPIRED",
     tx?: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<boolean>;
 }
 

@@ -1,10 +1,22 @@
-import { getPrismaClient, PrismaWorkerExecutionRepository, type PrismaClient } from "@carilaba/db";
-import { PRICE_EXECUTION_QUEUE_NAME, type PriceExecutionOutboxPayload } from "@carilaba/domain";
+import {
+  getPrismaClient,
+  PrismaDemoResetRepository,
+  PrismaWorkerExecutionRepository,
+  type PrismaClient,
+} from "@carilaba/db";
+import {
+  DEMO_RESET_JOB_NAME,
+  PRICE_EXECUTION_JOB_NAME,
+  PRICE_EXECUTION_QUEUE_NAME,
+  type DemoResetSimulatorPort,
+} from "@carilaba/domain";
 import {
   loadSimulatorClientConfig,
+  SimulatorDemoResetAdapter,
   SimulatorHttpClient,
   SimulatorMarketplaceAdapter,
   type MarketplaceAdapter,
+  type SimulatorControlAdapter,
 } from "@carilaba/integrations";
 import { Worker } from "bullmq";
 import type { Redis } from "ioredis";
@@ -12,11 +24,13 @@ import type { Redis } from "ioredis";
 import { loadWorkerConfig, type WorkerRuntimeConfig } from "./config.ts";
 import { WorkerHealthMonitor, type WorkerHealthSnapshot } from "./health/worker-health.ts";
 import { logWorkerEvent } from "./logger.ts";
+import { DemoResetProcessor } from "./processors/demo-reset-processor.ts";
 import { PriceExecutionProcessor } from "./processors/price-execution-processor.ts";
 import { OutboxPublisher } from "./publisher/outbox-publisher.ts";
 import {
   BullMqPriceExecutionQueue,
   createWorkerRedisConnection,
+  type WorkerOutboxJobPayload,
 } from "./queues/price-execution-queue.ts";
 import { UnknownExecutionReconciler } from "./reconciler/unknown-execution-reconciler.ts";
 import { ExecutionSweeper } from "./sweeper/execution-sweeper.ts";
@@ -25,6 +39,7 @@ export interface CreateWorkerRuntimeOptions {
   readonly config?: WorkerRuntimeConfig;
   readonly prisma?: PrismaClient;
   readonly adapter?: MarketplaceAdapter;
+  readonly demoResetSimulator?: DemoResetSimulatorPort;
   readonly now?: () => Date;
   readonly autoStartLoops?: boolean;
 }
@@ -32,11 +47,12 @@ export interface CreateWorkerRuntimeOptions {
 export interface PriceExecutionWorkerRuntime {
   readonly config: WorkerRuntimeConfig;
   readonly queue: BullMqPriceExecutionQueue;
-  readonly bullWorker: Worker<PriceExecutionOutboxPayload>;
+  readonly bullWorker: Worker<WorkerOutboxJobPayload>;
   readonly publisher: OutboxPublisher;
   readonly sweeper: ExecutionSweeper;
   readonly reconciler: UnknownExecutionReconciler;
   readonly processor: PriceExecutionProcessor;
+  readonly demoResetProcessor: DemoResetProcessor;
   readonly health: WorkerHealthMonitor;
   start(): Promise<void>;
   getHealthStatus(): Promise<WorkerHealthSnapshot>;
@@ -60,8 +76,12 @@ export function createPriceExecutionWorkerRuntime(
   const now = options.now ?? (() => new Date());
 
   let adapter: MarketplaceAdapter;
+  let defaultControlAdapter: SimulatorControlAdapter | null = null;
   if (options.adapter) {
     adapter = options.adapter;
+    if ("resetWorkspace" in options.adapter && "verifyResetReadBack" in options.adapter) {
+      defaultControlAdapter = options.adapter as unknown as SimulatorControlAdapter;
+    }
   } else {
     const simConfig = loadSimulatorClientConfig();
     if (!simConfig) {
@@ -69,10 +89,24 @@ export function createPriceExecutionWorkerRuntime(
         "Konfigurasi Simulator A/B (SIMULATOR_A_BASE_URL, SIMULATOR_B_BASE_URL, SIMULATOR_SERVICE_TOKEN) wajib disetel untuk menjalankan worker.",
       );
     }
-    adapter = new SimulatorMarketplaceAdapter(new SimulatorHttpClient(simConfig));
+    const simAdapter = new SimulatorMarketplaceAdapter(new SimulatorHttpClient(simConfig));
+    adapter = simAdapter;
+    defaultControlAdapter = simAdapter;
+  }
+
+  let demoResetSimulator: DemoResetSimulatorPort;
+  if (options.demoResetSimulator) {
+    demoResetSimulator = options.demoResetSimulator;
+  } else if (defaultControlAdapter) {
+    demoResetSimulator = new SimulatorDemoResetAdapter(defaultControlAdapter);
+  } else {
+    throw new Error(
+      "demoResetSimulator wajib disetel bila adapter kustom tidak mengimplementasikan SimulatorControlAdapter.",
+    );
   }
 
   const repo = new PrismaWorkerExecutionRepository(prisma);
+  const demoResetRepo = new PrismaDemoResetRepository(prisma);
   const queue = new BullMqPriceExecutionQueue({
     redisUrl: config.redisUrl,
     queuePrefix: config.queuePrefix,
@@ -85,9 +119,16 @@ export function createPriceExecutionWorkerRuntime(
     leaseDurationMs: config.lockDurationMs,
     now,
   });
+  const demoResetProcessor = new DemoResetProcessor({
+    repo: demoResetRepo,
+    simulator: demoResetSimulator,
+    leaseDurationMs: config.lockDurationMs,
+    now,
+  });
 
   const publisher = new OutboxPublisher({
     repo,
+    demoResetRepo,
     queue,
     pollIntervalMs: config.outboxPollIntervalMs,
     batchSize: config.outboxBatchSize,
@@ -98,6 +139,7 @@ export function createPriceExecutionWorkerRuntime(
 
   const sweeper = new ExecutionSweeper({
     repo,
+    demoResetRepo,
     queue,
     sweepIntervalMs: config.sweeperIntervalMs,
     claimLeaseMs: config.outboxClaimLeaseMs,
@@ -123,10 +165,21 @@ export function createPriceExecutionWorkerRuntime(
   });
 
   const workerRedis: Redis = createWorkerRedisConnection(config.redisUrl);
-  const bullWorker = new Worker<PriceExecutionOutboxPayload>(
+  const bullWorker = new Worker<WorkerOutboxJobPayload>(
     PRICE_EXECUTION_QUEUE_NAME,
     async (job) => {
-      await processor.processJobData(job.data);
+      if (job.name === DEMO_RESET_JOB_NAME) {
+        await demoResetProcessor.processJobData(job.data);
+      } else if (job.name === PRICE_EXECUTION_JOB_NAME) {
+        await processor.processJobData(job.data);
+      } else {
+        logWorkerEvent({
+          level: "warn",
+          event: "worker_unknown_job_name",
+          errorCode: "VALIDATION_ERROR",
+          metadata: { jobName: job.name },
+        });
+      }
     },
     {
       connection: workerRedis,
@@ -139,11 +192,12 @@ export function createPriceExecutionWorkerRuntime(
   );
 
   bullWorker.on("failed", (job, err) => {
+    const jobData = job?.data as Record<string, unknown> | undefined;
     logWorkerEvent({
       level: "error",
       event: "bullmq_job_failed",
-      executionId: job?.data?.executionId,
-      eventId: job?.data?.eventId,
+      executionId: typeof jobData?.executionId === "string" ? jobData.executionId : undefined,
+      eventId: typeof jobData?.eventId === "string" ? jobData.eventId : undefined,
       errorCode: "WORKER_JOB_FAILED",
       message: err.message,
     });
@@ -169,6 +223,7 @@ export function createPriceExecutionWorkerRuntime(
     sweeper,
     reconciler,
     processor,
+    demoResetProcessor,
     health,
 
     async start(): Promise<void> {

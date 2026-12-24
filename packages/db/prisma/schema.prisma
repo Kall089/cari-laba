@@ -231,6 +231,24 @@ enum BudgetPeriodStatus {
   @@map("budget_period_status")
 }
 
+enum DemoResetStatus {
+  RESETTING
+  COMPLETED
+  RESET_FAILED
+
+  @@map("demo_reset_status")
+}
+
+enum DemoResetProviderState {
+  PENDING
+  ACKED
+  VERIFIED
+  SKIPPED
+  FAILED
+
+  @@map("demo_reset_provider_state")
+}
+
 // ============================================================================
 // CORE-01 Models (Tables created by 20261220000000_core_01_auth_workspace)
 // ============================================================================
@@ -252,6 +270,7 @@ model User {
   createdProposals   Proposal[]
   approvals          Approval[]
   agentRuns          AgentRun[]
+  demoResets         DemoReset[]
   auditLogs          AuditLog[]
   idempotencyRecords IdempotencyRecord[]
 
@@ -276,6 +295,7 @@ model Workspace {
   products               Product[]
   proposals              Proposal[]
   agentRuns              AgentRun[]
+  demoResets             DemoReset[]
   auditLogs              AuditLog[]
   idempotencyRecords     IdempotencyRecord[]
   budgetLedgerEntries    GeminiBudgetLedger[]
@@ -816,10 +836,12 @@ model ListingReservation {
 }
 
 /// Single transactional outbox table per DG-2.2 (APPROVED 2026-12-20) with UNIQUE (workspace_id, event_id).
+/// Extended by ADR-014 (CORE-14) with nullable execution_id / demo_reset_id XOR constraint to share one queue.
 model OutboxEvent {
   eventId       String       @id @default(dbgenerated("gen_random_uuid()")) @map("event_id") @db.Uuid
   workspaceId   String       @map("workspace_id") @db.Uuid
-  executionId   String       @map("execution_id") @db.Uuid
+  executionId   String?      @map("execution_id") @db.Uuid
+  demoResetId   String?      @map("demo_reset_id") @db.Uuid
   type          String       @db.VarChar(80)
   payload       Json         @default("{}") @db.JsonB
   status        OutboxStatus @default(PENDING)
@@ -831,12 +853,53 @@ model OutboxEvent {
   claimToken    String?      @map("claim_token") @db.Uuid
   lastErrorCode String?      @map("last_error_code") @db.VarChar(80)
 
-  execution Execution @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+  execution Execution? @relation(fields: [workspaceId, executionId], references: [workspaceId, id], onDelete: Restrict)
+  demoReset DemoReset? @relation(fields: [workspaceId, demoResetId], references: [workspaceId, id], onDelete: Restrict)
 
   @@unique([workspaceId, eventId], map: "uq_outbox_workspace_event_id")
   @@index([workspaceId, executionId], map: "idx_outbox_workspace_execution")
+  @@index([workspaceId, demoResetId], map: "idx_outbox_workspace_demo_reset")
   @@index([status, nextAttemptAt], map: "idx_outbox_status_next_attempt")
   @@map("outbox")
+}
+
+/// Durable Two-Phase Demo Workspace Reset operation log (`ADR-014`, CORE-14).
+/// Active per-workspace uniqueness enforced by partial unique index `uq_demo_resets_active_workspace`.
+model DemoReset {
+  id                  String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId         String                 @map("workspace_id") @db.Uuid
+  resetId             String                 @map("reset_id") @db.Uuid
+  requestedBy         String?                @map("requested_by") @db.Uuid
+  correlationId       String                 @map("correlation_id") @db.Uuid
+  previousEpoch       BigInt                 @map("previous_epoch")
+  targetEpoch         BigInt                 @map("target_epoch")
+  status              DemoResetStatus        @default(RESETTING)
+  applicationState    String                 @default("COMPLETED") @map("application_state") @db.VarChar(24)
+  simulatorAState     DemoResetProviderState @default(PENDING) @map("simulator_a_state")
+  simulatorBState     DemoResetProviderState @default(PENDING) @map("simulator_b_state")
+  simulatorAAck       Json?                  @map("simulator_a_ack") @db.JsonB
+  simulatorBAck       Json?                  @map("simulator_b_ack") @db.JsonB
+  verificationSummary Json?                  @map("verification_summary") @db.JsonB
+  leaseToken          String?                @map("lease_token") @db.Uuid
+  leaseUntil          DateTime?              @map("lease_until") @db.Timestamptz(6)
+  deadlineAt          DateTime               @map("deadline_at") @db.Timestamptz(6)
+  errorCode           String?                @map("error_code") @db.VarChar(80)
+  errorMessageSafe    String?                @map("error_message_safe") @db.Text
+  startedAt           DateTime               @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt         DateTime?              @map("completed_at") @db.Timestamptz(6)
+  failedAt            DateTime?              @map("failed_at") @db.Timestamptz(6)
+  updatedAt           DateTime               @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace    Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  requester    User?         @relation(fields: [requestedBy], references: [id], onDelete: Restrict)
+  outboxEvents OutboxEvent[]
+
+  @@unique([workspaceId, id], map: "uq_demo_resets_workspace_id_id")
+  @@unique([workspaceId, resetId], map: "uq_demo_resets_workspace_reset_id")
+  @@index([workspaceId, startedAt(sort: Desc)], map: "idx_demo_resets_workspace_started")
+  @@index([status, deadlineAt], map: "idx_demo_resets_status_deadline")
+  @@index([status, leaseUntil], map: "idx_demo_resets_status_lease")
+  @@map("demo_resets")
 }
 
 /// Append-only audit trail enforcing DG-2.4 (actor_id nullable FK -> users ON DELETE RESTRICT).

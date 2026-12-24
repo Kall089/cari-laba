@@ -158,12 +158,16 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
     });
 
     const updateManyMock = vi.fn().mockResolvedValue({ count: 1 });
+    const queryRawMock = vi
+      .fn()
+      .mockResolvedValue([{ id: WS_A, reset_state: "ACTIVE", reset_epoch: 0n }]);
 
     const prisma = {
       priceRecommendation: {
         create: createMock,
         updateMany: updateManyMock,
       },
+      $queryRaw: queryRawMock,
       $transaction: vi.fn(async (fn: (txClient: unknown) => Promise<unknown>) => fn(prisma)),
     } as unknown as PrismaClient;
 
@@ -245,5 +249,73 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
     expect(() => parsePgNumericUnits(new Prisma.Decimal("1.2345"))).toThrow();
     expect(() => parsePgNumericUnits("1.2345")).toThrow();
     expect(() => parsePgNumericUnits(new Prisma.Decimal("0.0001"))).toThrow();
+  });
+
+  it("CORE-14 CP14-03: enforces transactional workspace active & epoch fencing inside createRecommendations", async () => {
+    const baseInput: CreatePriceRecommendationPersistenceInput = {
+      workspaceId: WS_A,
+      listingId: LISTING_A,
+      productId: PROD_A,
+      agentRunId: null,
+      mode: "EXPLICIT_PRICE",
+      targetMarginPct: null,
+      explicitPrice: 108_000n,
+      relativePricePct: null,
+      expectedPrice: 100_000n,
+      targetPrice: 108_000n,
+      feeRate: parseDecimalRate("0.19"),
+      unitCost: 71_000n,
+      currentContribution: 10_000n,
+      targetContribution: 16_480n,
+      currentMargin: parseDecimalRate("0.10"),
+      targetMargin: parseDecimalRate("0.152593"),
+      monthlyUnitsScaled: null,
+      monthlyDelta: null,
+      costVersion: 1,
+      snapshotVersion: 1,
+      costCompleteness: "COMPLETE",
+      currencyCode: "IDR",
+      assumptions: { feeOwnership: "CONNECTION_LEVEL_ADR_007" },
+      riskScenarios: [],
+      inputProvenance: { source: "OWNER_FORM" },
+      expiresAt: null,
+    };
+
+    const makeMockPrisma = (reset_state: string, reset_epoch: bigint) => {
+      const createMock = vi.fn();
+      const prisma = {
+        priceRecommendation: { create: createMock },
+        $queryRaw: vi.fn().mockResolvedValue([{ id: WS_A, reset_state, reset_epoch }]),
+        $transaction: vi.fn(async (fn: (txClient: unknown) => Promise<unknown>) => fn(prisma)),
+      } as unknown as PrismaClient;
+      return { prisma, createMock };
+    };
+
+    const resettingCase = makeMockPrisma("RESETTING", 1n);
+    const repoResetting = new PrismaPriceRecommendationRepository(resettingCase.prisma);
+    await expect(
+      new PrismaUnitOfWork(resettingCase.prisma).runInTransaction((tx) =>
+        repoResetting.createRecommendations([baseInput], tx, { expectedResetEpoch: 1n }),
+      ),
+    ).rejects.toMatchObject({ code: "RESET_BUSY", statusCode: 409 });
+    expect(resettingCase.createMock).not.toHaveBeenCalled();
+
+    const failedCase = makeMockPrisma("RESET_FAILED", 1n);
+    const repoFailed = new PrismaPriceRecommendationRepository(failedCase.prisma);
+    await expect(
+      new PrismaUnitOfWork(failedCase.prisma).runInTransaction((tx) =>
+        repoFailed.createRecommendations([baseInput], tx, { expectedResetEpoch: 1n }),
+      ),
+    ).rejects.toMatchObject({ code: "RESET_FAILED", statusCode: 503 });
+    expect(failedCase.createMock).not.toHaveBeenCalled();
+
+    const staleEpochCase = makeMockPrisma("ACTIVE", 2n);
+    const repoStale = new PrismaPriceRecommendationRepository(staleEpochCase.prisma);
+    await expect(
+      new PrismaUnitOfWork(staleEpochCase.prisma).runInTransaction((tx) =>
+        repoStale.createRecommendations([baseInput], tx, { expectedResetEpoch: 1n }),
+      ),
+    ).rejects.toMatchObject({ code: "RESET_EPOCH_MISMATCH", statusCode: 409 });
+    expect(staleEpochCase.createMock).not.toHaveBeenCalled();
   });
 });
