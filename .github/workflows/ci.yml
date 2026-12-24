@@ -86,6 +86,9 @@ jobs:
         run: npm ci
 
       - name: Validate Prisma schema
+        env:
+          DATABASE_URL: postgresql://validation:validation@localhost:5432/carilaba_validate?schema=public
+          DIRECT_URL: postgresql://validation:validation@localhost:5432/carilaba_validate?schema=public
         run: npm run db:validate --workspace=@carilaba/db
 
       - name: Check formatting
