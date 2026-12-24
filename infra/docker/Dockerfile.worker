@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1.7
+# ADR-001: CariLaba Price Execution Worker (Railway Singapore)
+FROM node:24-alpine AS base
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV WORKER_HEALTH_HOST=0.0.0.0
+ENV WORKER_HEALTH_PORT=4020
+ENV REAL_WRITE_ENABLED=false
+
+COPY package.json package-lock.json ./
+COPY apps/worker/package.json apps/worker/package.json
+COPY packages/db/package.json packages/db/package.json
+COPY packages/domain/package.json packages/domain/package.json
+COPY packages/integrations/package.json packages/integrations/package.json
+
+RUN npm ci --omit=dev --workspace=@carilaba/worker --workspace=@carilaba/db --workspace=@carilaba/domain --workspace=@carilaba/integrations --include-workspace-root
+
+COPY packages/domain packages/domain
+COPY packages/db packages/db
+COPY packages/integrations packages/integrations
+COPY apps/worker apps/worker
+
+RUN npx prisma generate --schema=packages/db/prisma/schema.prisma
+
+USER node
+
+EXPOSE 4020
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.WORKER_HEALTH_PORT || '4020') + '/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "--experimental-strip-types", "apps/worker/src/cli.ts"]
