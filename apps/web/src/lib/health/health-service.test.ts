@@ -156,5 +156,10 @@ describe("CORE-15 Web HealthService & Route Handlers", () => {
     expect(invalidUrl.ok).toBe(false);
     expect(invalidUrl.detail).toBe("invalid_redis_url");
     expect(JSON.stringify(invalidUrl)).not.toContain("not-a-url-secret-123");
+
+    const badPercent = await pingRedisTcp("redis://user:bad%ZZsecret@127.0.0.1:6379");
+    expect(badPercent.ok).toBe(false);
+    expect(badPercent.detail).toBe("invalid_redis_url");
+    expect(JSON.stringify(badPercent)).not.toContain("bad%ZZsecret");
   });
 });

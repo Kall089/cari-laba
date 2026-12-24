@@ -93,6 +93,32 @@ describe("CORE-15 WorkerHealthMonitor & Worker Config Fail-Closed", () => {
     }
   });
 
+  it("marks readiness unhealthy when a tracked background loop never records an initial tick past staleness window", async () => {
+    let currentTime = new Date("2026-12-24T10:00:00.000Z");
+    const monitor = new WorkerHealthMonitor({
+      repo: { pingDatabase: async () => true },
+      queue: { pingRedis: async () => true },
+      now: () => currentTime,
+      publisherStaleAfterMs: 10_000,
+      sweeperStaleAfterMs: 60_000,
+      reconcilerStaleAfterMs: 15_000,
+      trackLoopHeartbeats: true,
+    });
+    monitor.setState("READY");
+
+    // Within startup grace period (5s <= 10s), readiness is still healthy
+    currentTime = new Date("2026-12-24T10:00:05.000Z");
+    const initialSnap = await monitor.checkHealth();
+    expect(initialSnap.loopsHealthy).toBe(true);
+    expect(initialSnap.healthy).toBe(true);
+
+    // Past publisherStaleAfterMs with 0 ticks ever recorded -> fails readiness
+    currentTime = new Date("2026-12-24T10:00:15.000Z");
+    const stuckSnap = await monitor.checkHealth();
+    expect(stuckSnap.loopsHealthy).toBe(false);
+    expect(stuckSnap.healthy).toBe(false);
+  });
+
   it("loadWorkerConfig fails closed when REAL_WRITE_ENABLED=true", () => {
     expect(() =>
       loadWorkerConfig({

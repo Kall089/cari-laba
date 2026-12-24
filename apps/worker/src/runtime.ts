@@ -129,6 +129,7 @@ export function createPriceExecutionWorkerRuntime(
     publisherStaleAfterMs: Math.max(30_000, config.outboxPollIntervalMs * 10),
     sweeperStaleAfterMs: Math.max(180_000, config.sweeperIntervalMs * 3),
     reconcilerStaleAfterMs: Math.max(30_000, (config.unknownReconcileIntervalMs ?? 5_000) * 6),
+    trackLoopHeartbeats: options.autoStartLoops !== false,
   });
   const processor = new PriceExecutionProcessor({
     repo,

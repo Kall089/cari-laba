@@ -399,6 +399,7 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
     readonly outcome: "ok" | "error" | "circuit_open";
     readonly latencyMs: number;
     readonly correlationId?: string;
+    readonly statusCode?: number;
     readonly errorCode?: string;
     readonly inputTokens?: number;
     readonly outputTokens?: number;
@@ -472,6 +473,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
       options?.signal?.removeEventListener("abort", onParentAbort);
       this.recordProviderFailure();
 
+      this.emitTelemetry({
+        event: "gemini_generate_turn",
+        outcome: "error",
+        latencyMs: Math.max(0, this.now().getTime() - startMs),
+        ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+        errorCode: timedOutLocally ? "MODEL_TIMEOUT" : "MODEL_UNAVAILABLE",
+      });
+
       const rawCause = error instanceof Error ? error.message : "Network error";
       const safeDetail = scrubSecretFromText(rawCause, this.apiKey);
       throw new GeminiGatewayError({
@@ -489,6 +498,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
 
       if (response.status === 429) {
         const retryAfter = parseRetryAfterHeader(response.headers.get("retry-after"));
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: 429,
+          errorCode: "RATE_LIMITED",
+        });
         throw new GeminiGatewayError({
           code: "RATE_LIMITED",
           message:
@@ -500,6 +517,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
       }
 
       if (response.status === 401 || response.status === 403) {
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: response.status,
+          errorCode: "MODEL_UNAVAILABLE",
+        });
         throw new GeminiGatewayError({
           code: "MODEL_UNAVAILABLE",
           message:
@@ -510,6 +535,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
 
       if (response.status >= 500) {
         this.recordProviderFailure();
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: response.status,
+          errorCode: "MODEL_UNAVAILABLE",
+        });
         throw new GeminiGatewayError({
           code: "MODEL_UNAVAILABLE",
           message: `Layanan model AI mengalami gangguan (${response.status}). Gunakan mode Terpandu (FIXED).`,
@@ -518,6 +551,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
       }
 
       if (!response.ok) {
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: response.status,
+          errorCode: "MODEL_UNAVAILABLE",
+        });
         throw new GeminiGatewayError({
           code: "MODEL_UNAVAILABLE",
           message: `Permintaan ke layanan model AI gagal (${response.status}). Gunakan mode Terpandu (FIXED).`,
@@ -530,6 +571,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
         rawJson = await response.json();
       } catch {
         this.recordProviderFailure();
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: response.status,
+          errorCode: "MODEL_INVALID_JSON",
+        });
         throw new GeminiGatewayError({
           code: "MODEL_UNAVAILABLE",
           message: "Respons JSON dari layanan model AI tidak dapat dibaca.",
@@ -540,6 +589,14 @@ export class GeminiRestModelGateway implements AgentGeminiGatewayPort {
       const parsed = geminiGenerateContentResponseSchema.safeParse(rawJson);
       if (!parsed.success || !parsed.data.usageMetadata) {
         this.recordProviderFailure();
+        this.emitTelemetry({
+          event: "gemini_generate_turn",
+          outcome: "error",
+          latencyMs: Math.max(0, this.now().getTime() - startMs),
+          ...(options?.correlationId ? { correlationId: options.correlationId } : {}),
+          statusCode: response.status,
+          errorCode: "MODEL_MISSING_USAGE",
+        });
         throw new GeminiGatewayError({
           code: "MODEL_UNAVAILABLE",
           message:

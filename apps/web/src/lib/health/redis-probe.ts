@@ -42,17 +42,24 @@ export async function pingRedisTcp(
     return { ok: false, latencyMs: 0, detail: "invalid_redis_protocol" };
   }
 
-  const host = parsed.hostname;
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : 6379;
   if (!host || !Number.isSafeInteger(port) || port < 1 || port > 65_535) {
     return { ok: false, latencyMs: 0, detail: "invalid_redis_endpoint" };
   }
 
   const useTls = parsed.protocol === "rediss:";
-  const username = parsed.username ? decodeURIComponent(parsed.username) : "";
-  const password = parsed.password ? decodeURIComponent(parsed.password) : "";
+  let username = "";
+  let password = "";
+  try {
+    username = parsed.username ? decodeURIComponent(parsed.username) : "";
+    password = parsed.password ? decodeURIComponent(parsed.password) : "";
+  } catch {
+    return { ok: false, latencyMs: 0, detail: "invalid_redis_url" };
+  }
   const hasAuth = password.length > 0;
   const boundedTimeoutMs = Math.max(250, Math.min(timeoutMs, 10_000));
+  const MAX_RESP_BUFFER_BYTES = 4_096;
 
   return new Promise<RedisProbeResult>((resolve) => {
     let settled = false;
@@ -64,7 +71,7 @@ export async function pingRedisTcp(
       ? tls.connect({
           host,
           port,
-          servername: host,
+          ...(net.isIP(host) === 0 ? { servername: host } : {}),
           rejectUnauthorized: true,
         })
       : net.connect({ host, port });
@@ -76,6 +83,7 @@ export async function pingRedisTcp(
       settled = true;
       clearTimeout(timer);
       socket.removeAllListeners();
+      socket.on("error", () => {});
       socket.destroy();
       resolve(result);
     };
@@ -106,6 +114,14 @@ export async function pingRedisTcp(
 
     socket.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
+      if (buffer.length > MAX_RESP_BUFFER_BYTES) {
+        finish({
+          ok: false,
+          latencyMs: Math.max(0, Date.now() - startMs),
+          detail: "unexpected_redis_reply",
+        });
+        return;
+      }
       while (buffer.includes("\r\n")) {
         const idx = buffer.indexOf("\r\n");
         const line = buffer.slice(0, idx);

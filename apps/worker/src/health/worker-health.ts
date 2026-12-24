@@ -47,6 +47,7 @@ export class WorkerHealthMonitor {
   private readonly publisherStaleAfterMs: number;
   private readonly sweeperStaleAfterMs: number;
   private readonly reconcilerStaleAfterMs: number;
+  private readonly trackLoopHeartbeats: boolean;
 
   private state: WorkerLifecycleState = "STARTING";
   private lastPublisherTickAt: Date | null = null;
@@ -64,6 +65,7 @@ export class WorkerHealthMonitor {
     readonly publisherStaleAfterMs?: number;
     readonly sweeperStaleAfterMs?: number;
     readonly reconcilerStaleAfterMs?: number;
+    readonly trackLoopHeartbeats?: boolean;
   }) {
     this.repo = options.repo;
     this.queue = options.queue;
@@ -72,6 +74,7 @@ export class WorkerHealthMonitor {
     this.publisherStaleAfterMs = options.publisherStaleAfterMs ?? 30_000;
     this.sweeperStaleAfterMs = options.sweeperStaleAfterMs ?? 180_000;
     this.reconcilerStaleAfterMs = options.reconcilerStaleAfterMs ?? 30_000;
+    this.trackLoopHeartbeats = options.trackLoopHeartbeats ?? true;
   }
 
   public setState(state: WorkerLifecycleState): void {
@@ -102,23 +105,20 @@ export class WorkerHealthMonitor {
   }
 
   private areLoopsFresh(currentTime: Date): boolean {
+    if (!this.trackLoopHeartbeats) {
+      return true;
+    }
     const nowMs = currentTime.getTime();
-    if (
-      this.lastPublisherTickAt &&
-      nowMs - this.lastPublisherTickAt.getTime() > this.publisherStaleAfterMs
-    ) {
+    const publisherRef = this.lastPublisherTickAt ?? this.startedAt;
+    if (nowMs - publisherRef.getTime() > this.publisherStaleAfterMs) {
       return false;
     }
-    if (
-      this.lastSweeperTickAt &&
-      nowMs - this.lastSweeperTickAt.getTime() > this.sweeperStaleAfterMs
-    ) {
+    const sweeperRef = this.lastSweeperTickAt ?? this.startedAt;
+    if (nowMs - sweeperRef.getTime() > this.sweeperStaleAfterMs) {
       return false;
     }
-    if (
-      this.lastReconcilerTickAt &&
-      nowMs - this.lastReconcilerTickAt.getTime() > this.reconcilerStaleAfterMs
-    ) {
+    const reconcilerRef = this.lastReconcilerTickAt ?? this.startedAt;
+    if (nowMs - reconcilerRef.getTime() > this.reconcilerStaleAfterMs) {
       return false;
     }
     return true;

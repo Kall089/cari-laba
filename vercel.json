@@ -3,5 +3,6 @@
   "framework": "nextjs",
   "regions": ["sin1"],
   "installCommand": "npm ci",
-  "buildCommand": "npm run db:generate --workspace=@carilaba/db && npm run build:web"
+  "buildCommand": "npm run db:generate --workspace=@carilaba/db && npm run build:web",
+  "outputDirectory": "apps/web/.next"
 }

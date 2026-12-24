@@ -352,14 +352,27 @@ describe("CORE-15 End-to-End Security Hardening Audit (EV-02 / EV-12)", () => {
       assertBearerServiceAuth({ authorization: "Bearer expected-token-123" }, "expected-token-123"),
     ).not.toThrow();
 
-    // Global REAL_WRITE_ENABLED=true fails closed across Integrations, Web Auth Config, Worker Config, and Health Readiness
-    expect(() => assertRealMarketplaceWriteDisabled({ REAL_WRITE_ENABLED: "true" })).toThrow();
+    // Global REAL_WRITE_ENABLED fail-closed allowlist rejects true, 1, yes, on, enabled
+    for (const unsafeVal of ["true", "1", "yes", "on", "enabled"]) {
+      expect(() => assertRealMarketplaceWriteDisabled({ REAL_WRITE_ENABLED: unsafeVal })).toThrow();
+    }
+    expect(() => assertRealMarketplaceWriteDisabled({ REAL_WRITE_ENABLED: "false" })).not.toThrow();
+    expect(() => assertRealMarketplaceWriteDisabled({ REAL_WRITE_ENABLED: "0" })).not.toThrow();
+    expect(() => assertRealMarketplaceWriteDisabled({})).not.toThrow();
     expect(() =>
       resolveAuthRuntimeConfig({ NODE_ENV: "development", REAL_WRITE_ENABLED: "true" }),
     ).toThrow();
     expect(() =>
       loadWorkerConfig({ NODE_ENV: "development", REAL_WRITE_ENABLED: "true" }),
     ).toThrow();
+
+    // ADR-001 vercel.json monorepo outputDirectory & Singapore region check
+    const vercelJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "vercel.json"), "utf8")) as {
+      regions?: string[];
+      outputDirectory?: string;
+    };
+    expect(vercelJson.regions).toEqual(["sin1"]);
+    expect(vercelJson.outputDirectory).toBe("apps/web/.next");
 
     const readiness = await new HealthService({
       pingDatabase: async () => true,
