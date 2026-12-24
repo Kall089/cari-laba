@@ -835,3 +835,31 @@ export {
   type LostDemoResetJobCandidate,
   type RecoveredDemoResetLeaseRecord,
 } from "./demo-reset/demo-reset-contracts";
+
+export {
+  LOG_LEVELS,
+  parseLogLevel,
+  redactUnknownValue,
+  scrubSensitiveText,
+  SENSITIVE_KEY_PATTERN,
+  shouldEmitLogLevel,
+  type LogLevel,
+} from "./observability/redaction";
+
+export {
+  dependencyCheckStatusSchema,
+  dependencyProbeResultSchema,
+  healthStatusSchema,
+  operationalMetricsSnapshotSchema,
+  PRIVACY_DISCLOSURE_CONTRACT,
+  privacyDisclosureContractSchema,
+  webLivenessResponseSchema,
+  webReadinessResponseSchema,
+  type DependencyCheckStatus,
+  type DependencyProbeResultDto,
+  type HealthStatus,
+  type OperationalMetricsSnapshotDto,
+  type PrivacyDisclosureContractDto,
+  type WebLivenessResponseDto,
+  type WebReadinessResponseDto,
+} from "./observability/health-contracts";

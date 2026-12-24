@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
+
 import { after } from "next/server";
 import type { AgentRunScheduler } from "@carilaba/domain";
+
+import { logSecurityEvent } from "@/lib/security/logger";
 
 /**
  * Post-`202` async execution scheduler backed by Next.js `after()` (`ADR-008`, `DG-CORE-07-E`).
@@ -14,7 +18,19 @@ import type { AgentRunScheduler } from "@carilaba/domain";
 export class NextAfterAgentRunScheduler implements AgentRunScheduler {
   public schedule(task: () => Promise<void>): void {
     after(async () => {
-      await task();
+      try {
+        await task();
+      } catch (error) {
+        logSecurityEvent({
+          event: "agent_after_task_failed",
+          level: "error",
+          requestId: randomUUID(),
+          errorCode: "INTERNAL_ERROR",
+          metadata: {
+            error: error instanceof Error ? error : "unknown_after_task_failure",
+          },
+        });
+      }
     });
   }
 }

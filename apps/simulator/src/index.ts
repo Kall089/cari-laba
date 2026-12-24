@@ -23,7 +23,10 @@ export {
 export { createSimulatorRequestHandler, type SimulatorHandlerOptions } from "./routes/handler.ts";
 export {
   emitSimulatorLog,
+  scrubSimulatorSensitiveText,
+  serializeSimulatorLog,
   type SimulatorLogEvent,
+  type SimulatorLogLevel,
   type SimulatorLogObserver,
 } from "./routes/logger.ts";
 export {
