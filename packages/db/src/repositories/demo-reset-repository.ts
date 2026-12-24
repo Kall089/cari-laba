@@ -8,6 +8,7 @@ import {
   demoResetProviderAckSnapshotSchema,
   isAppError,
   isDemoResetDeadlineExceeded,
+  OUTBOX_EVENT_TYPE_PRICE_EXECUTION,
   type ClaimDemoResetForProcessingResult,
   type ClaimedDemoResetOutboxRecord,
   type DemoResetPersistencePort,
@@ -774,11 +775,11 @@ export class PrismaDemoResetRepository
           },
         });
 
-        // 7e. Fail pending old-epoch PRICE_EXECUTION outbox rows
+        // 7e. Fail pending old-epoch PRICE_EXECUTION_REQUESTED outbox rows
         await tx.outboxEvent.updateMany({
           where: {
             workspaceId: input.workspaceId,
-            type: "PRICE_EXECUTION",
+            type: OUTBOX_EVENT_TYPE_PRICE_EXECUTION,
             status: "PENDING",
           },
           data: {
@@ -1466,7 +1467,7 @@ export class PrismaDemoResetRepository
           WHERE workspace_id = ${input.workspaceId}::uuid
             AND id = ${input.demoResetId}::uuid
             AND status = 'RESETTING'
-            AND lease_token = ${input.leaseToken}
+            AND lease_token = ${input.leaseToken}::uuid
           FOR UPDATE
         `);
         const locked = lockedRows[0];

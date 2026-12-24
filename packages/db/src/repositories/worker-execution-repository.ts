@@ -4,6 +4,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   buildAttemptIdempotencyKey,
   MAX_EXECUTION_ATTEMPTS,
+  OUTBOX_EVENT_TYPE_PRICE_EXECUTION,
   parseCanonicalProvider,
   parseDecimalRate,
   providerCapabilitySchema,
@@ -251,7 +252,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             SELECT o.event_id
             FROM outbox o
             WHERE o.status = 'PENDING'
-              AND o.type = 'PRICE_EXECUTION'
+              AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
               AND o.execution_id IS NOT NULL
               AND o.next_attempt_at <= ${now}
               AND (o.claim_token IS NULL OR o.claimed_at <= ${staleClaimCutoff})
@@ -407,7 +408,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           AND e.execute_by > ${now}
           AND w.reset_state = 'ACTIVE'
           AND w.reset_epoch = e.reset_epoch
-          AND o.type = 'PRICE_EXECUTION'
+          AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
           AND o.status = 'PUBLISHED'
           AND o.published_at IS NOT NULL
           AND o.published_at <= ${publishedBefore}

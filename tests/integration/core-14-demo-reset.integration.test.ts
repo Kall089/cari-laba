@@ -510,7 +510,10 @@ describeResetLive(
         ).status,
       ).toBe(200);
 
-      // Mutate app listing prices, fault mode, and simulator price before reset
+      // Create active QUEUED execution + held reservation + RUNNING agent_run while listing is FRESH
+      const { runId, executionId } = await createApprovedQueuedExecution();
+
+      // Mutate app listing prices, fault mode, and simulator fault mode before Phase One reset
       await prisma.marketplaceListing.update({
         where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA1Id } },
         data: { price: 155_000n, freshness: "STALE" },
@@ -533,8 +536,6 @@ describeResetLive(
         { mode: "FAIL_BEFORE_WRITE", targetExternalListingId: null },
       );
 
-      // Create active QUEUED execution + held reservation + RUNNING agent_run before Phase One
-      const { runId, executionId } = await createApprovedQueuedExecution();
       const resetId = randomUUID();
 
       // Phase One: POST /api/demo/reset -> 202 Accepted
@@ -561,6 +562,12 @@ describeResetLive(
         where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: executionId } },
       });
       expect(execPhase1.status).toBe("EXPIRED");
+
+      const oldOutboxPhase1 = await prisma.outboxEvent.findFirstOrThrow({
+        where: { workspaceId: actorA.workspaceId, executionId },
+      });
+      expect(oldOutboxPhase1.status).toBe("FAILED");
+      expect(oldOutboxPhase1.lastErrorCode).toBe("RESET_EPOCH_MISMATCH");
 
       const runPhase1 = await prisma.agentRun.findUniqueOrThrow({
         where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: runId } },
@@ -821,7 +828,12 @@ describeResetLive(
               otherFixedPerUnit: "0",
               currencyCode: "IDR",
             },
-            source: { cogs: "OWNER_INPUT" },
+            source: {
+              cogs: "OWNER_INPUT",
+              packaging: "OWNER_INPUT",
+              sellerDiscount: "OWNER_INPUT",
+              otherFixedPerUnit: "OWNER_INPUT",
+            },
             assumptions: {},
           },
           { correlationId: randomUUID() },
@@ -882,6 +894,114 @@ describeResetLive(
         { params: Promise.resolve({ resetId: foreignResetId }) },
       );
       expect(notFoundRes.status).toBe(404);
+    }, 30_000);
+
+    it("verifies live automatic transient retry (DEFERRED_RETRY -> fresh PENDING outbox) and worker crash lease recovery via ExecutionSweeper", async () => {
+      const demoResetDeps = createDemoResetDependencies({
+        prisma,
+        auth: authDeps,
+        now: () => testNow,
+      });
+      const postReset = createDemoResetPostHandler(() => demoResetDeps);
+      const getResetStatus = createDemoResetStatusGetHandler(() => demoResetDeps);
+
+      // Part 1: Automatic transient retry before 120s deadline (HIGH-1 + releaseDemoResetLeaseForRetry ::uuid)
+      failSimBReset = true;
+      const retryResetId = randomUUID();
+      const initRes = await postReset(
+        new Request(`${ORIGIN}/api/demo/reset`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true, retryResetId),
+          body: JSON.stringify({ confirm: true, resetId: retryResetId }),
+        }),
+      );
+      expect(initRes.status).toBe(202);
+
+      await runtime.publisher.publishDueBatch();
+      // Wait for first worker run to hit Sim B transient error, release lease, and enqueue fresh PENDING retry outbox
+      await waitForCondition(async () => {
+        const pendingRetryRows = await prisma.outboxEvent.count({
+          where: {
+            workspaceId: actorA.workspaceId,
+            type: "DEMO_RESET",
+            status: "PENDING",
+          },
+        });
+        return simAResetCallCount === 1 && simBResetCallCount === 1 && pendingRetryRows === 1;
+      });
+
+      // Recover Simulator B and advance clock past 3s retry backoff (still well inside 120s deadline)
+      failSimBReset = false;
+      testNow = new Date(testNow.getTime() + 4_000);
+      const pubRetry = await runtime.publisher.publishDueBatch();
+      expect(pubRetry.published).toBe(1);
+
+      await waitForCondition(async () => {
+        const res = await getResetStatus(
+          new Request(`${ORIGIN}/api/demo/reset/${retryResetId}`, {
+            headers: makeHeaders(SESSION_TOKEN_A),
+          }),
+          { params: Promise.resolve({ resetId: retryResetId }) },
+        );
+        const dto = demoResetStatusResponseSchema.parse(await res.json());
+        return dto.status === "COMPLETED";
+      });
+      expect(simAResetCallCount).toBe(1);
+      expect(simBResetCallCount).toBe(2);
+
+      // Part 2: Worker crash recovery — simulate crashed worker leaving an expired lease on RESETTING row
+      testNow = new Date(testNow.getTime() + 5_000);
+      const crashResetId = randomUUID();
+      const crashInitRes = await postReset(
+        new Request(`${ORIGIN}/api/demo/reset`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true, crashResetId),
+          body: JSON.stringify({ confirm: true, resetId: crashResetId }),
+        }),
+      );
+      expect(crashInitRes.status).toBe(202);
+
+      // Mark initial outbox as published and simulate a worker crash that held a lease which has now expired
+      const crashRow = await prisma.demoReset.findUniqueOrThrow({
+        where: { workspaceId_resetId: { workspaceId: actorA.workspaceId, resetId: crashResetId } },
+      });
+      await prisma.outboxEvent.updateMany({
+        where: { workspaceId: actorA.workspaceId, demoResetId: crashRow.id, status: "PENDING" },
+        data: { status: "PUBLISHED", publishedAt: testNow },
+      });
+      await prisma.demoReset.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: crashRow.id } },
+        data: {
+          leaseToken: randomUUID(),
+          leaseUntil: new Date(testNow.getTime() + 10_000),
+        },
+      });
+
+      // Advance clock past leaseUntil (+15s) while staying inside 120s deadline -> ExecutionSweeper recovers lease
+      testNow = new Date(testNow.getTime() + 15_000);
+      const sweepSummary = await runtime.sweeper.runSweepCycle();
+      expect(sweepSummary.recoveredDemoResetLeasesCount).toBe(1);
+
+      // OutboxPublisher publishes the newly created PENDING recovery outbox row -> worker completes reset to epoch 2
+      const pubRecovery = await runtime.publisher.publishDueBatch();
+      expect(pubRecovery.published).toBe(1);
+
+      await waitForCondition(async () => {
+        const res = await getResetStatus(
+          new Request(`${ORIGIN}/api/demo/reset/${crashResetId}`, {
+            headers: makeHeaders(SESSION_TOKEN_A),
+          }),
+          { params: Promise.resolve({ resetId: crashResetId }) },
+        );
+        const dto = demoResetStatusResponseSchema.parse(await res.json());
+        return dto.status === "COMPLETED";
+      });
+
+      const wsAfterCrashRecovery = await prisma.workspace.findUniqueOrThrow({
+        where: { id: actorA.workspaceId },
+      });
+      expect(wsAfterCrashRecovery.resetState).toBe("ACTIVE");
+      expect(wsAfterCrashRecovery.resetEpoch).toBe(2n);
     }, 30_000);
   },
 );
