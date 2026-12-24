@@ -54,6 +54,11 @@ export function createProposalApprovePostHandler(
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "proposal_approve",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = proposalIdParamSchema.safeParse(rawId);

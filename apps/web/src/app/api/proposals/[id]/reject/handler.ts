@@ -52,6 +52,11 @@ export function createProposalRejectPostHandler(getDeps: () => ProposalRouteDepe
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "proposal_reject",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = proposalIdParamSchema.safeParse(rawId);

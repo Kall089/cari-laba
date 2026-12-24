@@ -2,6 +2,7 @@ import {
   getPrismaClient,
   PrismaApprovalExecutionRepository,
   PrismaProposalLifecycleRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
@@ -10,12 +11,14 @@ import {
   getDefaultAuthDependencies,
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 
 import { ApprovalExecutionService } from "./approval-execution-service";
 
 export interface ApprovalExecutionRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly approvalExecutionService: ApprovalExecutionService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface CreateApprovalExecutionDependenciesOptions {
@@ -48,9 +51,15 @@ export function createApprovalExecutionDependencies(
     ...(options.now ? { now: options.now } : {}),
   });
 
+  const mutationRateLimiter = new MutationRateLimiter({
+    store: new PrismaRateLimitRepository(prisma),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   return {
     auth,
     approvalExecutionService,
+    mutationRateLimiter,
   };
 }
 

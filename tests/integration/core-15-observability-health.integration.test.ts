@@ -4,6 +4,7 @@ import {
   createPrismaClient,
   PrismaAuditLogRepository,
   PrismaPriceRecommendationRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
   PrismaWorkerExecutionRepository,
 } from "@carilaba/db";
@@ -26,6 +27,7 @@ import { HealthService } from "@/lib/health/health-service";
 import { pingRedisTcp } from "@/lib/health/redis-probe";
 import { createProposalDependencies } from "@/lib/proposals/dependencies";
 import { PriceRecommendationService } from "@/lib/recommendations/price-recommendation-service";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 import { hashToken } from "@/lib/security/tokens";
 
 import {
@@ -483,5 +485,36 @@ describeCore15Live(
       expect(events).toContain("PROPOSAL_APPROVED");
       expect(events).toContain("EXECUTION_VERIFIED");
     }, 30_000);
+
+    it("enforces atomic PostgreSQL mutation rate limits under concurrent bursts with zero lost-updates", async () => {
+      const store = new PrismaRateLimitRepository(prisma);
+      const fixedNow = new Date("2026-12-24T12:00:10.000Z");
+      const limiter = new MutationRateLimiter({
+        store,
+        now: () => fixedNow,
+        rules: {
+          connection_sync: { limit: 10, windowMs: 60_000 },
+        },
+      });
+
+      const workspaceId = randomUUID();
+      const results = await Promise.allSettled(
+        Array.from({ length: 25 }, (_, index) =>
+          limiter.enforce(workspaceId, "connection_sync", `req-burst-${index}`),
+        ),
+      );
+
+      const allowed = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+
+      expect(allowed).toHaveLength(10);
+      expect(rejected).toHaveLength(15);
+      for (const item of rejected) {
+        const err = (item as PromiseRejectedResult).reason;
+        expect(err).toBeInstanceOf(AppError);
+        expect((err as AppError).code).toBe("RATE_LIMITED");
+        expect((err as AppError).statusCode).toBe(429);
+      }
+    });
   },
 );

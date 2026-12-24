@@ -1,6 +1,7 @@
 import {
   getPrismaClient,
   PrismaProposalLifecycleRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
@@ -17,12 +18,14 @@ import {
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
 import { logSecurityEvent } from "@/lib/security/logger";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 
 import { ProposalService } from "./proposal-service";
 
 export interface ProposalRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly proposalService: ProposalService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface CreateProposalDependenciesOptions {
@@ -79,9 +82,15 @@ export function createProposalDependencies(
     ...(options.now ? { now: options.now } : {}),
   });
 
+  const mutationRateLimiter = new MutationRateLimiter({
+    store: new PrismaRateLimitRepository(prisma),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   return {
     auth,
     proposalService,
+    mutationRateLimiter,
   };
 }
 
