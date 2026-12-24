@@ -349,6 +349,9 @@ const EVENT_SUMMARY_MAP: Readonly<Record<string, string>> = {
     "Lease worker habis sebelum konfirmasi hasil; menunggu rekonsiliasi read-back.",
   EXECUTION_UNVERIFIED_QUARANTINED:
     "Batas verifikasi read-back terlewati; listing dikarantina (UNVERIFIED) untuk rekonsiliasi manual.",
+  DEMO_RESET_STARTED: "Reset data demo dimulai dan mutasi epoch lama dikunci.",
+  DEMO_RESET_RESUMED: "Pemulihan reset data demo dilanjutkan menggunakan resetId yang sama.",
+  DEMO_RESET_FAILED: "Reset data demo gagal atau melewati batas waktu; workspace tetap terkunci.",
   DEMO_RESET_COMPLETED: "Reset data demo selesai dan snapshot workspace disinkronkan.",
 };
 

@@ -19,6 +19,7 @@ export { PrismaProposalLifecycleRepository } from "./repositories/proposal-persi
 export { PrismaApprovalExecutionRepository } from "./repositories/approval-execution-repository";
 export { PrismaWorkerExecutionRepository } from "./repositories/worker-execution-repository";
 export { PrismaActivityRepository } from "./repositories/activity-repository";
+export { PrismaDemoResetRepository } from "./repositories/demo-reset-repository";
 export {
   PrismaApprovalRepository,
   PrismaExecutionRepository,
