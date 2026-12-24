@@ -6,6 +6,11 @@ export {
 } from "./health/worker-health.ts";
 export { logWorkerEvent, type WorkerLogEntry, type WorkerLogLevel } from "./logger.ts";
 export {
+  DemoResetProcessor,
+  type DemoResetJobOutcome,
+  type DemoResetProcessorOptions,
+} from "./processors/demo-reset-processor.ts";
+export {
   PriceExecutionProcessor,
   type PriceExecutionJobOutcome,
   type PriceExecutionProcessorOptions,

@@ -813,6 +813,7 @@ export {
   type ClaimedDemoResetContext,
   type ClaimedDemoResetOutboxRecord,
   type DemoResetAcceptedResponseDto,
+  type DemoResetOutboxPayload,
   type DemoResetPersistencePort,
   type DemoResetProgressDto,
   type DemoResetProviderAckSnapshot,
