@@ -54,8 +54,39 @@ jobs:
             console.log("Internal documentation guardrail passed.");
           '
 
+      - name: Static secret and NEXT_PUBLIC boundary guardrail
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execSync } = require("node:child_process");
+            const files = execSync("git ls-files", { encoding: "utf8" })
+              .split(/\r?\n/)
+              .filter((f) => f && /\.(ts|tsx|js|mjs|json|yml|yaml|example)$/.test(f) && !f.endsWith(".test.ts") && !f.endsWith(".test.tsx"));
+            const patterns = [
+              { name: "google_api_key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+              { name: "private_key", re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+              { name: "github_pat", re: /\bghp_[0-9A-Za-z]{30,}\b/ },
+              { name: "next_public_secret", re: /\bNEXT_PUBLIC_[A-Z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|DATABASE_URL|REDIS_URL)\b/ },
+            ];
+            const hits = [];
+            for (const file of files) {
+              const content = fs.readFileSync(file, "utf8");
+              for (const p of patterns) {
+                if (p.re.test(content)) hits.push(`${file}:${p.name}`);
+              }
+            }
+            if (hits.length > 0) {
+              console.error("Static secret guardrail failed:", hits);
+              process.exit(1);
+            }
+            console.log("Static secret and NEXT_PUBLIC boundary guardrail passed.");
+          '
+
       - name: Install dependencies
         run: npm ci
+
+      - name: Validate Prisma schema
+        run: npm run db:validate --workspace=@carilaba/db
 
       - name: Check formatting
         run: npm run format:check
