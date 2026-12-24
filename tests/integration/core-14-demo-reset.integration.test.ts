@@ -538,15 +538,19 @@ describeResetLive(
 
       const resetId = randomUUID();
 
-      // Phase One: POST /api/demo/reset -> 202 Accepted
+      // Phase One: POST /api/demo/reset -> 202 Accepted (with valid non-UUID X-Request-Id proving UUID normalization on QUEUED audit logs)
       const resetRes = await postReset(
         new Request(`${ORIGIN}/api/demo/reset`, {
           method: "POST",
-          headers: makeHeaders(SESSION_TOKEN_A, true, resetId),
+          headers: {
+            ...makeHeaders(SESSION_TOKEN_A, true, resetId),
+            "x-request-id": "req-demo-reset-001",
+          },
           body: JSON.stringify({ confirm: true, resetId }),
         }),
       );
       expect(resetRes.status).toBe(202);
+      expect(resetRes.headers.get("x-request-id")).toBe("req-demo-reset-001");
       const acceptedDto = demoResetAcceptedResponseSchema.parse(await resetRes.json());
       expect(acceptedDto.status).toBe("RESETTING");
       expect(acceptedDto.resetEpoch).toBe(1);

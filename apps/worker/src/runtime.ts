@@ -6,6 +6,7 @@ import {
 } from "@carilaba/db";
 import {
   DEMO_RESET_JOB_NAME,
+  PRICE_EXECUTION_JOB_NAME,
   PRICE_EXECUTION_QUEUE_NAME,
   type DemoResetSimulatorPort,
 } from "@carilaba/domain";
@@ -169,8 +170,15 @@ export function createPriceExecutionWorkerRuntime(
     async (job) => {
       if (job.name === DEMO_RESET_JOB_NAME) {
         await demoResetProcessor.processJobData(job.data);
-      } else {
+      } else if (job.name === PRICE_EXECUTION_JOB_NAME) {
         await processor.processJobData(job.data);
+      } else {
+        logWorkerEvent({
+          level: "warn",
+          event: "worker_unknown_job_name",
+          errorCode: "VALIDATION_ERROR",
+          metadata: { jobName: job.name },
+        });
       }
     },
     {

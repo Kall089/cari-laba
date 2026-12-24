@@ -736,7 +736,7 @@ export class PrismaDemoResetRepository
                 entityId: exec.id,
                 proposalId: exec.proposalId,
                 executionId: exec.id,
-                correlationId: input.correlationId,
+                correlationId: normalizeUuidCorrelationId(input.correlationId),
                 resetEpoch: exec.resetEpoch,
                 payloadRedacted: {
                   reason: "fenced_by_demo_reset",
@@ -1776,34 +1776,39 @@ export class PrismaDemoResetRepository
     const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
     try {
       const rows = await this.prisma.$queryRaw<RawLostResetJobRow[]>(Prisma.sql`
-        SELECT DISTINCT ON (d.id)
-          o.event_id,
-          d.workspace_id,
-          d.id AS demo_reset_id,
-          d.reset_id,
-          o.published_at
-        FROM demo_resets d
-        INNER JOIN workspaces w
-          ON w.id = d.workspace_id
-        INNER JOIN outbox o
-          ON o.workspace_id = d.workspace_id AND o.demo_reset_id = d.id
-        WHERE d.status = 'RESETTING'
-          AND d.lease_token IS NULL
-          AND d.deadline_at > ${now}
-          AND w.reset_state = 'RESETTING'
-          AND o.type = ${DEMO_RESET_OUTBOX_EVENT_TYPE}
-          AND o.status = 'PUBLISHED'
-          AND o.published_at IS NOT NULL
-          AND o.published_at <= ${publishedBefore}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM outbox op
-            WHERE op.workspace_id = d.workspace_id
-              AND op.demo_reset_id = d.id
-              AND op.type = ${DEMO_RESET_OUTBOX_EVENT_TYPE}
-              AND op.status = 'PENDING'
-          )
-        ORDER BY d.id, o.created_at DESC
+        WITH latest_published AS (
+          SELECT DISTINCT ON (d.id)
+            o.event_id,
+            d.workspace_id,
+            d.id AS demo_reset_id,
+            d.reset_id,
+            o.published_at
+          FROM demo_resets d
+          INNER JOIN workspaces w
+            ON w.id = d.workspace_id
+          INNER JOIN outbox o
+            ON o.workspace_id = d.workspace_id AND o.demo_reset_id = d.id
+          WHERE d.status = 'RESETTING'
+            AND d.lease_token IS NULL
+            AND d.deadline_at > ${now}
+            AND w.reset_state = 'RESETTING'
+            AND o.type = ${DEMO_RESET_OUTBOX_EVENT_TYPE}
+            AND o.status = 'PUBLISHED'
+            AND o.published_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM outbox op
+              WHERE op.workspace_id = d.workspace_id
+                AND op.demo_reset_id = d.id
+                AND op.type = ${DEMO_RESET_OUTBOX_EVENT_TYPE}
+                AND op.status = 'PENDING'
+            )
+          ORDER BY d.id, o.created_at DESC
+        )
+        SELECT event_id, workspace_id, demo_reset_id, reset_id, published_at
+        FROM latest_published
+        WHERE published_at <= ${publishedBefore}
+        ORDER BY published_at ASC
         LIMIT ${safeLimit}
       `);
 
