@@ -649,14 +649,23 @@ export class ProposalService implements ProposalCreationPort {
     const verifiedItems: Array<{ readonly monthlyDelta: IdrAmount | null }> = [];
 
     if (runId !== null) {
-      // Deduplicate initial run recommendations per listingId (latest within run, non-noop only)
+      // ADR-010 §2.2 + PHC-05:
+      // - potensiAwal preserves the INITIAL non-noop recommendation per listingId in the run.
+      // - RECOMMEND-only potensi uses the LATEST non-noop recommendation per listingId in the run.
+      const initialRecByListing = new Map<
+        string,
+        (typeof data.initialRunRecommendations)[number]
+      >();
       const latestRecByListing = new Map<string, (typeof data.initialRunRecommendations)[number]>();
       for (const rec of data.initialRunRecommendations) {
         if (rec.expectedPrice !== rec.targetPrice) {
+          if (!initialRecByListing.has(rec.listingId)) {
+            initialRecByListing.set(rec.listingId, rec);
+          }
           latestRecByListing.set(rec.listingId, rec);
         }
       }
-      for (const rec of latestRecByListing.values()) {
+      for (const rec of initialRecByListing.values()) {
         potensiAwalItems.push({ monthlyDelta: rec.monthlyDelta });
       }
 
@@ -747,10 +756,10 @@ export class ProposalService implements ProposalCreationPort {
     const disetujuiAgg = sumNullableMonthlyDeltas(approvedItems);
     const terbuktiAgg = sumNullableMonthlyDeltas(verifiedItems);
 
-    const excludedWithoutValidVolumeCount =
-      potensiItems.length > 0
-        ? potensiAgg.excludedWithoutValidVolumeCount
-        : potensiAwalAgg.excludedWithoutValidVolumeCount;
+    const excludedWithoutValidVolumeCount = Math.max(
+      potensiAwalAgg.excludedWithoutValidVolumeCount,
+      potensiAgg.excludedWithoutValidVolumeCount,
+    );
 
     return {
       runId,

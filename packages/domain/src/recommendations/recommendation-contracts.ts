@@ -6,6 +6,7 @@ import type {
   ConnectionStatus,
   CostCompleteness,
   DataFreshness,
+  ListingReservationReason,
   ListingStatus,
   PricingMode,
   ProductStatus,
@@ -376,6 +377,8 @@ export interface RecommendationListingContext {
     readonly version: number;
     readonly freshness: DataFreshness;
     readonly observedAt: Date | null;
+    /** True when the listing is quarantined after UNVERIFIED execution and requires reconciliation (`ADR-013`). */
+    readonly requiresReconciliation?: boolean;
   };
   readonly product: {
     readonly id: string;
@@ -398,6 +401,11 @@ export interface RecommendationListingContext {
   readonly latestMonthlySalesStat: ListingSalesStatSnapshot | null;
   /** Optional provider price constraints supplied by adapter or caller; never fabricated. */
   readonly providerConstraints?: ProviderPriceConstraints | null;
+  /** Active execution-level reservation (`EXECUTION_ACTIVE`/`FAILED_RETRYABLE`/`UNKNOWN_RECONCILING`/`UNVERIFIED_QUARANTINE`), if any. */
+  readonly activeExecutionReservation?: {
+    readonly reason: ListingReservationReason;
+    readonly executionId: string | null;
+  } | null;
 }
 
 export interface ComputedPriceRecommendation {

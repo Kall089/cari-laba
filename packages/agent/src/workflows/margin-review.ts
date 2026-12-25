@@ -3,6 +3,8 @@ import {
   AppError,
   evaluateListingProfitability,
   formatDecimalRate,
+  formatNullableIdrToString,
+  formatScaledSalesUnits,
   isAppError,
   isMarginAtOrBelowThreshold,
   MARGIN_REVIEW_WORKFLOW_DEFAULTS,
@@ -10,6 +12,7 @@ import {
   MAX_RECOMMENDATION_LISTINGS,
   parseUnitIntervalDecimalRate,
   resolveAuthoritativeConnectionFeeRate,
+  RISK_SENSITIVITY_DISCLAIMER,
   type ActorContext,
   type AgentCatalogReadPort,
   type AgentClarificationOption,
@@ -1486,22 +1489,57 @@ export async function executeFixedWorkflow(
           requestedCount: batchResult.summary.requestedCount,
           readyCount: batchResult.summary.readyCount,
           rejectedCount: batchResult.summary.rejectedCount,
+          excludedWithoutValidVolumeCount:
+            batchResult.summary.aggregatedMonthlyImpact.excludedWithoutValidVolumeCount,
+          isSensitivitySimulation: true,
+          disclaimer: batchResult.summary.aggregatedMonthlyImpact.disclaimer,
           aggregatedMonthlyDelta:
             batchResult.summary.aggregatedMonthlyImpact.totalMonthlyDelta !== null
               ? batchResult.summary.aggregatedMonthlyImpact.totalMonthlyDelta.toString(10)
               : null,
         },
-        recommendations: readyItems.map((item) => ({
-          recommendationId: item.recommendation.id,
-          listingId: item.listingId,
-          expectedPrice: item.recommendation.expectedPrice.toString(10),
-          targetPrice: item.recommendation.targetPrice.toString(10),
-          currentMargin: formatDecimalRate(item.recommendation.currentMargin),
-          targetMargin: formatDecimalRate(item.recommendation.targetMargin),
-          costVersion: item.recommendation.costVersion,
-          costCompleteness: item.recommendation.costCompleteness,
-          targetAlreadyMet: item.targetAlreadyMet,
-        })),
+        recommendations: readyItems.map((item) => {
+          const rec = item.recommendation;
+          const breakEvenPrice =
+            typeof rec.assumptions.breakEvenPriceIdr === "string"
+              ? rec.assumptions.breakEvenPriceIdr
+              : null;
+          const breakEvenDropRate =
+            typeof rec.assumptions.breakEvenDropRate === "string"
+              ? rec.assumptions.breakEvenDropRate
+              : null;
+          return {
+            recommendationId: rec.id,
+            listingId: item.listingId,
+            mode: rec.mode,
+            expectedPrice: rec.expectedPrice.toString(10),
+            targetPrice: rec.targetPrice.toString(10),
+            unitCost: rec.unitCost.toString(10),
+            feeRate: formatDecimalRate(rec.feeRate),
+            breakEvenPrice,
+            currentContribution: rec.currentContribution.toString(10),
+            targetContribution: rec.targetContribution.toString(10),
+            currentMargin: formatDecimalRate(rec.currentMargin),
+            targetMargin: formatDecimalRate(rec.targetMargin),
+            monthlyUnits:
+              rec.monthlyUnitsScaled !== null
+                ? formatScaledSalesUnits(rec.monthlyUnitsScaled)
+                : null,
+            monthlyDelta: formatNullableIdrToString(rec.monthlyDelta),
+            breakEvenDropRate,
+            riskScenarios: rec.riskScenarios,
+            assumptions: rec.assumptions,
+            costVersion: rec.costVersion,
+            snapshotVersion: rec.snapshotVersion,
+            costCompleteness: rec.costCompleteness,
+            targetAlreadyMet: item.targetAlreadyMet,
+            isSensitivitySimulation: true,
+            disclaimer:
+              typeof rec.assumptions.riskDisclaimer === "string"
+                ? rec.assumptions.riskDisclaimer
+                : RISK_SENSITIVITY_DISCLAIMER,
+          };
+        }),
         rejected: rejectedItems.map((r) => ({
           listingId: r.listingId,
           errorCode: r.errorCode,

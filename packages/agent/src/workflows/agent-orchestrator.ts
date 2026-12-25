@@ -392,11 +392,20 @@ export async function executeAgentWorkflow(
     now: ctx.now,
   });
 
+  const structuredWorkflowPricing =
+    ctx.request.workflow?.pricing ??
+    (ctx.request.workflow?.targetMarginPct
+      ? {
+          mode: "TARGET_MARGIN" as const,
+          targetMargin: ctx.request.workflow.targetMarginPct,
+        }
+      : undefined);
+
   const toolExecutor = new AgentToolExecutor({
     actor: ctx.actor,
     runId: ctx.runId,
     userMessage: ctx.request.message,
-    structuredWorkflowPricing: ctx.request.workflow?.pricing,
+    structuredWorkflowPricing,
     correlationId: ctx.correlationId,
     catalogPort: ctx.catalogPort,
     salesPort: ctx.salesPort,

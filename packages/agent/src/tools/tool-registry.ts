@@ -22,6 +22,7 @@ import {
   proposePriceChangeToolInputSchema,
   recommendPriceToolInputSchema,
   resolveAuthoritativeConnectionFeeRate,
+  RISK_SENSITIVITY_DISCLAIMER,
   type ActorContext,
   type AgentActivityReadPort,
   type AgentCatalogReadPort,
@@ -1237,6 +1238,7 @@ export class AgentToolExecutor {
     this.registry.addInteger(batch.summary.readyCount);
     this.registry.addInteger(batch.summary.rejectedCount);
     const agg = batch.summary.aggregatedMonthlyImpact;
+    this.registry.addInteger(agg.excludedWithoutValidVolumeCount);
     if (
       agg.includedCount > 0 &&
       agg.totalCurrentMonthlyContribution !== null &&
@@ -1265,9 +1267,64 @@ export class AgentToolExecutor {
         this.registry.addDecimalRatePercent(rec.currentMargin);
         this.registry.addDecimalRatePercent(rec.targetMargin);
         this.registry.addDecimalRatePercent(rec.feeRate);
+        this.registry.addInteger(rec.costVersion);
+        this.registry.addInteger(rec.snapshotVersion);
         if (rec.monthlyDelta !== null) {
           this.registry.addIdr(rec.monthlyDelta);
         }
+
+        const monthlyUnits =
+          rec.monthlyUnitsScaled !== null ? formatScaledSalesUnits(rec.monthlyUnitsScaled) : null;
+        registerNumericStringIntoRegistry(this.registry, monthlyUnits);
+
+        const breakEvenPrice =
+          typeof rec.assumptions.breakEvenPriceIdr === "string"
+            ? rec.assumptions.breakEvenPriceIdr
+            : null;
+        registerIdrString(this.registry, breakEvenPrice);
+
+        const breakEvenDropRate =
+          typeof rec.assumptions.breakEvenDropRate === "string"
+            ? rec.assumptions.breakEvenDropRate
+            : null;
+        registerDecimalRateString(this.registry, breakEvenDropRate);
+
+        for (const scenario of rec.riskScenarios) {
+          if (typeof scenario.volumeDropRate === "string") {
+            registerDecimalRateString(this.registry, scenario.volumeDropRate);
+          }
+          if (typeof scenario.scenarioUnits === "string") {
+            registerNumericStringIntoRegistry(this.registry, scenario.scenarioUnits);
+          }
+          if (typeof scenario.scenarioMonthlyContribution === "string") {
+            registerIdrString(this.registry, scenario.scenarioMonthlyContribution);
+          }
+          if (typeof scenario.scenarioMonthlyDelta === "string") {
+            registerIdrString(this.registry, scenario.scenarioMonthlyDelta);
+          }
+        }
+
+        const volumePeriodStart =
+          typeof rec.assumptions.volumePeriodStart === "string"
+            ? rec.assumptions.volumePeriodStart
+            : null;
+        const volumePeriodEnd =
+          typeof rec.assumptions.volumePeriodEnd === "string"
+            ? rec.assumptions.volumePeriodEnd
+            : null;
+        const volumePeriod =
+          volumePeriodStart && volumePeriodEnd ? `${volumePeriodStart}..${volumePeriodEnd}` : null;
+        const volumeSource =
+          typeof rec.assumptions.volumeSource === "string" ? rec.assumptions.volumeSource : null;
+        const volumeObservedAt =
+          typeof rec.assumptions.volumeObservedAt === "string"
+            ? rec.assumptions.volumeObservedAt
+            : null;
+        const isEstimatedVolume = rec.assumptions.isEstimatedVolume === true;
+        const disclaimer =
+          typeof rec.assumptions.riskDisclaimer === "string"
+            ? rec.assumptions.riskDisclaimer
+            : RISK_SENSITIVITY_DISCLAIMER;
 
         itemsPayload.push({
           listingId: item.listingId,
@@ -1277,13 +1334,27 @@ export class AgentToolExecutor {
           expectedPrice: formatIdrToString(rec.expectedPrice),
           targetPrice: formatIdrToString(rec.targetPrice),
           targetAlreadyMet: item.targetAlreadyMet,
+          unitCost: formatIdrToString(rec.unitCost),
+          feeRate: formatDecimalRate(rec.feeRate),
+          breakEvenPrice,
           currentMargin: formatDecimalRate(rec.currentMargin),
           targetMargin: formatDecimalRate(rec.targetMargin),
           currentContribution: formatIdrToString(rec.currentContribution),
           targetContribution: formatIdrToString(rec.targetContribution),
+          monthlyUnits,
           monthlyDelta: formatNullableIdrToString(rec.monthlyDelta),
+          volumePeriod,
+          volumeSource,
+          volumeObservedAt,
+          isEstimatedVolume,
+          breakEvenDropRate,
+          riskScenarios: rec.riskScenarios,
+          assumptions: rec.assumptions,
           costCompleteness: rec.costCompleteness,
           costVersion: rec.costVersion,
+          snapshotVersion: rec.snapshotVersion,
+          isSensitivitySimulation: true,
+          disclaimer,
         });
 
         summaryLines.push(
@@ -1319,6 +1390,9 @@ export class AgentToolExecutor {
         mode: batch.mode,
         readyCount: batch.summary.readyCount,
         rejectedCount: batch.summary.rejectedCount,
+        excludedWithoutValidVolumeCount: agg.excludedWithoutValidVolumeCount,
+        isSensitivitySimulation: true,
+        disclaimer: agg.disclaimer,
         aggregatedMonthlyImpactStatus:
           agg.includedCount > 0 && agg.totalMonthlyDelta !== null ? "AVAILABLE" : "UNAVAILABLE",
         aggregatedMonthlyDelta:

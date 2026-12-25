@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import {
   createPrismaClient,
   PrismaPriceRecommendationRepository,
@@ -376,6 +378,280 @@ describePg(
       expect(assessment.isStale).toBe(true);
       expect(assessment.reasons).toContain("status_already_stale");
       expect(assessment.reasons).toContain("connection_fee_rate_changed");
+    });
+
+    it("Phase C (PHC-01): rejects requiresReconciliation and active EXECUTION reservation with 409 LISTING_BUSY, while allowing PENDING_PROPOSAL reservation", async () => {
+      await seedDemoAuthWorkspaces();
+      const catalog = await seedDemoCatalogFixtures(prisma);
+
+      // Normalize connection fee & listing state
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.connectionA1Id },
+        },
+        data: { feeRate: "0.190000", status: "CONNECTED" },
+      });
+      await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.listingA1Id } },
+        data: {
+          price: 100_000n,
+          version: 1,
+          status: "ACTIVE",
+          freshness: "FRESH",
+          requiresReconciliation: false,
+        },
+      });
+      await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.listingA2Id } },
+        data: {
+          price: 100_000n,
+          version: 1,
+          status: "ACTIVE",
+          freshness: "FRESH",
+          requiresReconciliation: true,
+        },
+      });
+
+      // 1) listingA2 with requiresReconciliation=true -> 409 LISTING_BUSY
+      const ctxQuarantined = await recRepo.loadListingContextsForRecommendation(
+        catalog.workspaceAId,
+        [catalog.listingA2Id],
+      );
+      expect(ctxQuarantined.get(catalog.listingA2Id)?.listing.requiresReconciliation).toBe(true);
+      const evalQuarantined = evaluateBatchPriceRecommendations({
+        workspaceId: catalog.workspaceAId,
+        listingIds: [catalog.listingA2Id],
+        contextsByListingId: ctxQuarantined,
+        pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      });
+      expect(evalQuarantined[0]?.outcome).toBe("REJECTED");
+      if (evalQuarantined[0]?.outcome === "REJECTED") {
+        expect(evalQuarantined[0].errorCode).toBe("LISTING_BUSY");
+        expect(evalQuarantined[0].details[0]?.issue).toBe("listing_requires_reconciliation");
+      }
+
+      // 2) listingA1 with PENDING_PROPOSAL reservation ONLY -> still READY (ADR-010 §2.3)
+      const ctxInitialA1 = await recRepo.loadListingContextsForRecommendation(
+        catalog.workspaceAId,
+        [catalog.listingA1Id],
+      );
+      const evalInitial = evaluateBatchPriceRecommendations({
+        workspaceId: catalog.workspaceAId,
+        listingIds: [catalog.listingA1Id],
+        contextsByListingId: ctxInitialA1,
+        pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      });
+      expect(evalInitial[0]?.outcome).toBe("READY");
+      const recReady = evalInitial[0]!.outcome === "READY" ? evalInitial[0]!.recommendation : null;
+      expect(recReady).not.toBeNull();
+
+      const pendingProposal = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: randomUUID(),
+          version: 1,
+          status: "PENDING",
+          source: "FORM",
+          summary: {},
+          expiresAt: new Date(Date.now() + 15 * 60_000),
+          resetEpoch: 0n,
+          createdBy: catalog.ownerAId,
+        },
+      });
+      const recRow = await prisma.priceRecommendation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          productId: recReady!.productId,
+          mode: "TARGET_MARGIN",
+          targetMarginPct: "0.150000",
+          expectedPrice: recReady!.expectedPrice,
+          targetPrice: recReady!.targetPrice,
+          feeRate: "0.190000",
+          unitCost: recReady!.unitCost,
+          currentContribution: recReady!.currentContribution,
+          targetContribution: recReady!.targetContribution,
+          currentMargin: "0.100000",
+          targetMargin: "0.150000",
+          costVersion: recReady!.costVersion,
+          snapshotVersion: recReady!.snapshotVersion,
+          costCompleteness: "COMPLETE",
+          currencyCode: "IDR",
+          assumptions: {},
+          riskScenarios: [],
+          inputProvenance: { source: "OWNER_FORM", resetEpoch: "0" },
+          status: "READY",
+        },
+      });
+      const proposalItem = await prisma.proposalItem.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: pendingProposal.id,
+          recommendationId: recRow.id,
+          listingId: catalog.listingA1Id,
+          expectedPrice: recReady!.expectedPrice,
+          targetPrice: recReady!.targetPrice,
+          costVersion: recReady!.costVersion,
+          snapshotVersion: recReady!.snapshotVersion,
+          effectiveFeeRate: "0.190000",
+        },
+      });
+      await prisma.listingReservation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          holderType: "PROPOSAL",
+          proposalId: pendingProposal.id,
+          proposalItemId: proposalItem.id,
+          reason: "PENDING_PROPOSAL",
+          resetEpoch: 0n,
+        },
+      });
+
+      const ctxPendingProposal = await recRepo.loadListingContextsForRecommendation(
+        catalog.workspaceAId,
+        [catalog.listingA1Id],
+      );
+      expect(ctxPendingProposal.get(catalog.listingA1Id)?.activeExecutionReservation).toBeNull();
+      const evalPending = evaluateBatchPriceRecommendations({
+        workspaceId: catalog.workspaceAId,
+        listingIds: [catalog.listingA1Id],
+        contextsByListingId: ctxPendingProposal,
+        pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      });
+      expect(evalPending[0]?.outcome).toBe("READY");
+
+      // 3) Release proposal reservation & insert real approved Execution + active EXECUTION reservation -> 409 LISTING_BUSY
+      await prisma.listingReservation.updateMany({
+        where: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          releasedAt: null,
+        },
+        data: { releasedAt: new Date(), releaseReason: "SUPERSEDED" },
+      });
+      const approval = await prisma.approval.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: pendingProposal.id,
+          proposalVersion: 1,
+          actorId: catalog.ownerAId,
+          decision: "APPROVED",
+          selectedItemsHash: "hash-phc-01",
+        },
+      });
+      const approvalItem = await prisma.approvalItem.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          approvalId: approval.id,
+          proposalId: pendingProposal.id,
+          proposalItemId: proposalItem.id,
+          listingId: catalog.listingA1Id,
+        },
+      });
+      const execution = await prisma.execution.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: pendingProposal.id,
+          proposalItemId: proposalItem.id,
+          approvalId: approval.id,
+          approvalItemId: approvalItem.id,
+          listingId: catalog.listingA1Id,
+          status: "EXECUTING",
+          executeBy: new Date(Date.now() + 15 * 60_000),
+          expectedPrice: recReady!.expectedPrice,
+          targetPrice: recReady!.targetPrice,
+          resetEpoch: 0n,
+        },
+      });
+      await prisma.listingReservation.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          holderType: "EXECUTION",
+          executionId: execution.id,
+          reason: "EXECUTION_ACTIVE",
+          resetEpoch: 0n,
+        },
+      });
+
+      const ctxExecReserved = await recRepo.loadListingContextsForRecommendation(
+        catalog.workspaceAId,
+        [catalog.listingA1Id],
+      );
+      expect(ctxExecReserved.get(catalog.listingA1Id)?.activeExecutionReservation?.reason).toBe(
+        "EXECUTION_ACTIVE",
+      );
+      const evalExec = evaluateBatchPriceRecommendations({
+        workspaceId: catalog.workspaceAId,
+        listingIds: [catalog.listingA1Id],
+        contextsByListingId: ctxExecReserved,
+        pricing: parseRecommendationPricingInput({ mode: "TARGET_MARGIN", targetMargin: "0.15" }),
+        provenance: { source: "OWNER_FORM" },
+        workspaceResetEpoch: 0n,
+      });
+      expect(evalExec[0]?.outcome).toBe("REJECTED");
+      if (evalExec[0]?.outcome === "REJECTED") {
+        expect(evalExec[0].errorCode).toBe("LISTING_BUSY");
+        expect(evalExec[0].details[0]?.issue).toBe("listing_execution_reserved");
+      }
+    });
+
+    it("Phase C (PHC-08): loads latest MONTH sales stat deterministically with trimmed case-insensitive period_type", async () => {
+      await seedDemoAuthWorkspaces();
+      const catalog = await seedDemoCatalogFixtures(prisma);
+
+      await prisma.listingSalesStat.deleteMany({
+        where: { workspaceId: catalog.workspaceAId, listingId: catalog.listingA1Id },
+      });
+
+      const periodStart = new Date("2026-11-01T00:00:00.000Z");
+      const periodEnd = new Date("2026-11-30T00:00:00.000Z");
+
+      // Older stat row
+      await prisma.listingSalesStat.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          periodType: "MONTH",
+          periodStart,
+          periodEnd,
+          units: "100.000",
+          source: "PROVIDER_SYNC",
+          observedAt: new Date("2026-12-01T00:00:00.000Z"),
+          createdAt: new Date("2026-12-01T00:00:00.000Z"),
+        },
+      });
+
+      // Newer stat row with identical periodEnd & observedAt, trimmed lowercase ' month '
+      await prisma.listingSalesStat.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA1Id,
+          periodType: " month ",
+          periodStart,
+          periodEnd,
+          units: "250.000",
+          source: "ESTIMATED_OWNER",
+          observedAt: new Date("2026-12-01T00:00:00.000Z"),
+          createdAt: new Date("2026-12-02T00:00:00.000Z"),
+        },
+      });
+
+      const contexts = await recRepo.loadListingContextsForRecommendation(catalog.workspaceAId, [
+        catalog.listingA1Id,
+      ]);
+      const stat = contexts.get(catalog.listingA1Id)?.latestMonthlySalesStat;
+      expect(stat).not.toBeNull();
+      expect(stat?.unitsScaled).toBe(250_000n);
+      expect(stat?.source).toBe("ESTIMATED_OWNER");
+      expect(stat?.isEstimated).toBe(true);
     });
   },
 );
