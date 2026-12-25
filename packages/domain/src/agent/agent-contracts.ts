@@ -553,6 +553,7 @@ export interface CreateAgentRunPersistenceResult {
   readonly initialEvent: AgentEventDetailsRecord;
   readonly supersededRunId: string | null;
   readonly reapedRunIds: readonly string[];
+  readonly parentClarificationContext?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface TransitionAgentRunStatusInput {

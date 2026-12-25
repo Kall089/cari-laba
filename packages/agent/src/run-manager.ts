@@ -305,23 +305,6 @@ export class AgentRunManager {
       });
     }
 
-    // Consume daily paid-run slot (40/UTC day) ONLY for AGENT requests requiring outbound Gemini (`GEMINI_BUDGET.md §1.2`).
-    if (request.mode === "AGENT" && agentRequiresLlm && this.budgetLedgerPort !== null) {
-      const dailySlot = await this.budgetLedgerPort.consumeDailyPaidRunSlot({
-        billingProject: this.billingProject,
-        dailyCap: this.dailyPaidRunCap,
-        now,
-      });
-      if (!dailySlot.allowed) {
-        throw new AppError({
-          code: "BUDGET_LIMIT",
-          message:
-            "Kuota harian penggunaan AI telah tercapai. Kamu tetap bisa menggunakan analisis terpandu (Tanpa AI).",
-          retryAfter: dailySlot.retryAfterSeconds,
-        });
-      }
-    }
-
     const sanitizedContext: Record<string, unknown> = {
       resetEpoch: actor.resetEpoch.toString(10),
       workflowType:
@@ -334,8 +317,9 @@ export class AgentRunManager {
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     };
 
-    // CP06-F01: Stale reaping, global per-user active cap (max 2), live workspace check,
-    // replyToRunId supersede, and QUEUED run + seq=1 event execute in ONE serialized transaction.
+    // CP06-F01 & PHD-09: Stale reaping, global per-user active cap (max 2), live workspace check,
+    // replyToRunId supersede, QUEUED run + seq=1 event, AND daily paid-run slot consumption execute
+    // inside ONE atomic transaction so rejected pre-run requests NEVER burn a daily Gemini slot.
     const created = await this.unitOfWork.runInTransaction(async (tx) => {
       const run = await this.runRepo.createRunWithInitialEvent(
         {
@@ -368,6 +352,26 @@ export class AgentRunManager {
         },
         tx,
       );
+
+      // Consume daily paid-run slot (40/UTC day) ONLY after concurrency/reset/replyToRunId pass (`PHD-09`, `GEMINI_BUDGET.md §1.2`).
+      if (request.mode === "AGENT" && agentRequiresLlm && this.budgetLedgerPort !== null) {
+        const dailySlot = await this.budgetLedgerPort.consumeDailyPaidRunSlot(
+          {
+            billingProject: this.billingProject,
+            dailyCap: this.dailyPaidRunCap,
+            now,
+          },
+          tx,
+        );
+        if (!dailySlot.allowed) {
+          throw new AppError({
+            code: "BUDGET_LIMIT",
+            message:
+              "Kuota harian penggunaan AI telah tercapai. Kamu tetap bisa menggunakan analisis terpandu (Tanpa AI).",
+            retryAfter: dailySlot.retryAfterSeconds,
+          });
+        }
+      }
 
       await this.auditLogRepo.append(
         {
@@ -407,6 +411,7 @@ export class AgentRunManager {
           request,
           options.correlationId,
           sanitizedContext,
+          created.parentClarificationContext ?? null,
         );
       });
     } catch {
@@ -481,6 +486,7 @@ export class AgentRunManager {
       correlationId,
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     },
+    priorClarificationContext: Readonly<Record<string, unknown>> | null = null,
   ): Promise<void> {
     const startedAt = this.now();
     const claimed = await this.runRepo.claimQueuedRun(actor.workspaceId, runId, startedAt);
@@ -545,6 +551,7 @@ export class AgentRunManager {
                 actor,
                 runId,
                 request,
+                priorClarificationContext,
                 correlationId,
                 gateway: this.geminiGateway,
                 budgetLedger: this.budgetLedgerPort,
