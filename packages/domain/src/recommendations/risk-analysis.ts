@@ -227,12 +227,15 @@ export function analyzeListingRiskSensitivity(
   );
 
   // Break-even volume drop = 1 - (currentContributionPerUnit / targetContributionPerUnit)
-  // Valid only when positive baseline units, positive current contribution, and positive target contribution (nonzero denominator).
+  // Valid only when positive baseline units, positive current contribution, positive target
+  // contribution, and targetContribution >= currentContribution (on price cuts, even 0% drop
+  // reduces monthly contribution so no volume drop can break even).
   let breakEvenDropRate: DecimalRate | null = null;
   if (
     baselineUnitsScaled > 0n &&
     currentContributionPerUnit > 0n &&
-    targetContributionPerUnit > 0n
+    targetContributionPerUnit > 0n &&
+    targetContributionPerUnit >= currentContributionPerUnit
   ) {
     const ratioScaled = divideBigInt(
       currentContributionPerUnit * DECIMAL_RATE_SCALE_FACTOR,

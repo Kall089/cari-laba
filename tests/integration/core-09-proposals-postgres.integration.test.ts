@@ -648,6 +648,22 @@ describe.skipIf(!RUN_PG_TESTS)("CORE-09 Proposals & Summary Live PostgreSQL 16 I
         resetEpoch: actorA.resetEpoch,
       },
     });
+    // Pre-generate valid READY recommendations BEFORE Kopi B enters UNVERIFIED_QUARANTINE
+    // (simulates TOCTOU race between recommendation generation and proposal creation)
+    const preQuarantineRecs = await catalogDeps.recommendationService.generateRecommendations(
+      actorA,
+      {
+        listingIds: [listingKopiAId, listingKopiBId],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.16" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      { correlationId: randomUUID() },
+    );
+    const readyIds = preQuarantineRecs.items
+      .filter((i): i is Extract<typeof i, { outcome: "READY" }> => i.outcome === "READY")
+      .map((i) => i.recommendation.id);
+    expect(readyIds).toHaveLength(2);
+
     await prisma.listingReservation.create({
       data: {
         workspaceId: actorA.workspaceId,
@@ -659,21 +675,26 @@ describe.skipIf(!RUN_PG_TESTS)("CORE-09 Proposals & Summary Live PostgreSQL 16 I
       },
     });
 
-    // Attempting to create a new proposal including Kopi B MUST fail closed with 409 LISTING_BUSY
-    // and must NOT supersede p2 on Kopi A!
-    const freshRecs = await catalogDeps.recommendationService.generateRecommendations(
+    // Layer 1 (Phase C PHC-01): Generating fresh recommendations AFTER Kopi B is quarantined
+    // rejects Kopi B immediately with 409 LISTING_BUSY
+    const postQuarantineRecs = await catalogDeps.recommendationService.generateRecommendations(
       actorA,
       {
         listingIds: [listingKopiAId, listingKopiBId],
-        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.16" },
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.17" },
         provenance: { source: "OWNER_FORM" },
       },
       { correlationId: randomUUID() },
     );
-    const readyIds = freshRecs.items
-      .filter((i): i is Extract<typeof i, { outcome: "READY" }> => i.outcome === "READY")
-      .map((i) => i.recommendation.id);
+    const kopiBPostItem = postQuarantineRecs.items.find((i) => i.listingId === listingKopiBId);
+    expect(kopiBPostItem?.outcome).toBe("REJECTED");
+    if (kopiBPostItem?.outcome === "REJECTED") {
+      expect(kopiBPostItem.errorCode).toBe("LISTING_BUSY");
+      expect(kopiBPostItem.details[0]?.issue).toBe("listing_execution_reserved");
+    }
 
+    // Layer 2 (TOCTOU defense): Attempting to create a new proposal from pre-quarantine READY recs
+    // including Kopi B MUST STILL fail closed with 409 LISTING_BUSY and must NOT supersede p2 on Kopi A!
     const repo = new PrismaProposalLifecycleRepository(prisma);
     const uow = new PrismaUnitOfWork(prisma);
     await expect(
@@ -908,5 +929,126 @@ describe.skipIf(!RUN_PG_TESTS)("CORE-09 Proposals & Summary Live PostgreSQL 16 I
     expect(summaryRes.status).toBe(200);
     const summary = summaryResponseDtoSchema.parse(await summaryRes.json());
     expect(summary.lowMarginListingCount).toBe(1);
+  });
+
+  it("Phase C (PHC-08 + PHC-05): fences RECOMMEND-only ?runId by inputProvenance.resetEpoch (404 after reset) and keeps initial vs latest recs distinct for potensiAwal vs potensi", async () => {
+    const h = createHandlers();
+
+    const listing = await prisma.marketplaceListing.findFirstOrThrow({
+      where: { workspaceId: actorA.workspaceId, status: "ACTIVE" },
+    });
+    const cost = await prisma.productCost.findFirstOrThrow({
+      where: { workspaceId: actorA.workspaceId, productId: listing.productId },
+      orderBy: { version: "desc" },
+    });
+
+    // Create a RECOMMEND-only agent run whose sanitizedContext is empty {} (no resetEpoch key)
+    const staleRun = await prisma.agentRun.create({
+      data: {
+        workspaceId: actorA.workspaceId,
+        userId: actorA.userId,
+        mode: "FIXED",
+        status: "COMPLETED",
+        userMessage: "Rekomendasikan harga target margin 15%",
+        sanitizedContext: {},
+        startedAt: currentNow,
+        endedAt: currentNow,
+      },
+    });
+
+    // Two sequential recommendations for the same listing in the same run (epoch 0)
+    await prisma.priceRecommendation.create({
+      data: {
+        workspaceId: actorA.workspaceId,
+        listingId: listing.id,
+        productId: listing.productId,
+        agentRunId: staleRun.id,
+        mode: "TARGET_MARGIN",
+        targetMarginPct: "0.150000",
+        expectedPrice: 100_000n,
+        targetPrice: 112_000n,
+        feeRate: "0.190000",
+        unitCost: 75_000n,
+        currentContribution: 6_000n,
+        targetContribution: 15_720n,
+        currentMargin: "0.060000",
+        targetMargin: "0.140357",
+        monthlyUnits: "100.00",
+        monthlyDelta: 972_000n,
+        costVersion: cost.version,
+        snapshotVersion: 1,
+        costCompleteness: "COMPLETE",
+        currencyCode: "IDR",
+        assumptions: {},
+        riskScenarios: [],
+        inputProvenance: { source: "USER_MESSAGE", resetEpoch: "0" },
+        status: "READY",
+        createdAt: new Date("2026-12-21T10:00:00.000Z"),
+      },
+    });
+    await prisma.priceRecommendation.create({
+      data: {
+        workspaceId: actorA.workspaceId,
+        listingId: listing.id,
+        productId: listing.productId,
+        agentRunId: staleRun.id,
+        mode: "EXPLICIT_PRICE",
+        explicitPrice: 120_000n,
+        expectedPrice: 100_000n,
+        targetPrice: 120_000n,
+        feeRate: "0.190000",
+        unitCost: 75_000n,
+        currentContribution: 6_000n,
+        targetContribution: 22_200n,
+        currentMargin: "0.060000",
+        targetMargin: "0.185000",
+        monthlyUnits: "100.00",
+        monthlyDelta: 1_620_000n,
+        costVersion: cost.version,
+        snapshotVersion: 1,
+        costCompleteness: "COMPLETE",
+        currencyCode: "IDR",
+        assumptions: {},
+        riskScenarios: [],
+        inputProvenance: { source: "USER_MESSAGE", resetEpoch: "0" },
+        status: "READY",
+        createdAt: new Date("2026-12-21T10:01:00.000Z"),
+      },
+    });
+
+    // At resetEpoch 0: potensiAwal uses initial rec (972_000), potensi uses latest rec (1_620_000)
+    const beforeResetRes = await h.getSummary(
+      new Request(`${ORIGIN}/api/summary?runId=${staleRun.id}`, {
+        headers: makeHeaders(SESSION_TOKEN_A),
+      }),
+    );
+    expect(beforeResetRes.status).toBe(200);
+    const beforeResetSummary = summaryResponseDtoSchema.parse(await beforeResetRes.json());
+    expect(beforeResetSummary.potensiAwal).toBe("972000");
+    expect(beforeResetSummary.potensi).toBe("1620000");
+    expect(beforeResetSummary.disetujui).toBe("0");
+    expect(beforeResetSummary.terbukti).toBe("0");
+
+    // Advance workspace resetEpoch to 1 -> RECOMMEND-only run from epoch 0 MUST return 404 NOT_FOUND
+    await prisma.workspace.update({
+      where: { id: actorA.workspaceId },
+      data: { resetEpoch: 1n },
+    });
+    // Reflect live session resolution reading the updated workspace.resetEpoch
+    actorA = { ...actorA, resetEpoch: 1n };
+    authDeps = makeAuthDeps(
+      new Map([
+        [SESSION_TOKEN_A, actorA],
+        [SESSION_TOKEN_B, actorB],
+      ]),
+    );
+    const hAfterReset = createHandlers();
+
+    const afterResetRes = await hAfterReset.getSummary(
+      new Request(`${ORIGIN}/api/summary?runId=${staleRun.id}`, {
+        headers: makeHeaders(SESSION_TOKEN_A),
+      }),
+    );
+    expect(afterResetRes.status).toBe(404);
   });
 });

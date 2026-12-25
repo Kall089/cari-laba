@@ -269,20 +269,21 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
       const connectionIds = Array.from(new Set(listings.map((l) => l.connectionId)));
       const foundListingIds = listings.map((l) => l.id);
 
-      const [products, connections, latestCostRows, latestSalesRows] = await Promise.all([
-        client.product.findMany({
-          where: {
-            workspaceId,
-            id: { in: productIds },
-          },
-        }),
-        client.marketplaceConnection.findMany({
-          where: {
-            workspaceId,
-            id: { in: connectionIds },
-          },
-        }),
-        client.$queryRaw<RawLatestProductCostRow[]>(Prisma.sql`
+      const [products, connections, latestCostRows, latestSalesRows, activeExecReservations] =
+        await Promise.all([
+          client.product.findMany({
+            where: {
+              workspaceId,
+              id: { in: productIds },
+            },
+          }),
+          client.marketplaceConnection.findMany({
+            where: {
+              workspaceId,
+              id: { in: connectionIds },
+            },
+          }),
+          client.$queryRaw<RawLatestProductCostRow[]>(Prisma.sql`
           SELECT DISTINCT ON (product_id)
             id,
             workspace_id,
@@ -305,7 +306,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
             AND product_id IN (${Prisma.join(productIds.map((id) => Prisma.sql`${id}::uuid`))})
           ORDER BY product_id ASC, version DESC
         `),
-        client.$queryRaw<RawLatestSalesStatRow[]>(Prisma.sql`
+          client.$queryRaw<RawLatestSalesStatRow[]>(Prisma.sql`
           SELECT DISTINCT ON (listing_id)
             id,
             workspace_id,
@@ -320,10 +321,23 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
           FROM listing_sales_stats
           WHERE workspace_id = ${workspaceId}::uuid
             AND listing_id IN (${Prisma.join(foundListingIds.map((id) => Prisma.sql`${id}::uuid`))})
-            AND UPPER(period_type) = 'MONTH'
-          ORDER BY listing_id ASC, period_end DESC, period_start DESC, observed_at DESC NULLS LAST
+            AND UPPER(BTRIM(period_type)) = 'MONTH'
+          ORDER BY listing_id ASC, period_end DESC, period_start DESC, observed_at DESC NULLS LAST, created_at DESC, id DESC
         `),
-      ]);
+          client.listingReservation.findMany({
+            where: {
+              workspaceId,
+              listingId: { in: foundListingIds },
+              holderType: "EXECUTION",
+              releasedAt: null,
+            },
+            select: {
+              listingId: true,
+              reason: true,
+              executionId: true,
+            },
+          }),
+        ]);
 
       const productById = new Map(products.map((p) => [p.id, p]));
       const connectionById = new Map(connections.map((c) => [c.id, c]));
@@ -367,6 +381,13 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
         });
       }
 
+      const execReservationByListingId = new Map(
+        activeExecReservations.map((r) => [
+          r.listingId,
+          { reason: r.reason, executionId: r.executionId },
+        ]),
+      );
+
       for (const listing of listings) {
         const product = productById.get(listing.productId);
         const connection = connectionById.get(listing.connectionId);
@@ -390,6 +411,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
             version: listing.version,
             freshness: listing.freshness,
             observedAt: listing.observedAt,
+            requiresReconciliation: listing.requiresReconciliation,
           },
           product: {
             id: product.id,
@@ -413,6 +435,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
           },
           latestCost: costByProductId.get(product.id) ?? null,
           latestMonthlySalesStat: salesByListingId.get(listing.id) ?? null,
+          activeExecutionReservation: execReservationByListingId.get(listing.id) ?? null,
         });
       }
 

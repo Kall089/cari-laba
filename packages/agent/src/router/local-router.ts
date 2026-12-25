@@ -290,25 +290,33 @@ export function routeLocalFixedRequest(input: {
     const resolvedTargetStr =
       target.status === "valid" ? target.rate : MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct;
 
-    // CP07-F04: Reject impossible threshold/target inversion when both are explicit (or explicit target < effective max).
-    if (threshold.status === "valid" && target.status === "valid") {
-      const maxRate = parseUnitIntervalDecimalRate(resolvedMaxStr, "maxMarginPct");
-      const targetRate = parseUnitIntervalDecimalRate(resolvedTargetStr, "targetMarginPct");
-      if (compareRates(targetRate, maxRate) < 0) {
-        return {
-          kind: "clarification_needed",
-          clarificationKind: "pricing_parameter",
-          reason: "target_below_threshold",
-          detail: `Target margin (${target.raw}%) lebih rendah dari ambang batas (${threshold.raw}%). Pastikan target margin >= ambang batas margin.`,
-        };
-      }
-    }
-
     let action: MarginReviewAction = "ANALYSIS_ONLY";
     if (PROPOSE_ACTION_PATTERN.test(trimmed)) {
       action = "PROPOSE";
     } else if (RECOMMEND_ACTION_PATTERN.test(trimmed) || target.status === "valid") {
       action = "RECOMMEND";
+    }
+
+    // CP07-F04 + PHC-07: Reject impossible threshold/target inversion when both are explicit OR
+    // when RECOMMEND/PROPOSE pairs an explicit parameter with a workflow default such that target < max.
+    if (
+      (threshold.status === "valid" && target.status === "valid") ||
+      (action !== "ANALYSIS_ONLY" && (threshold.status === "valid" || target.status === "valid"))
+    ) {
+      const maxRate = parseUnitIntervalDecimalRate(resolvedMaxStr, "maxMarginPct");
+      const targetRate = parseUnitIntervalDecimalRate(resolvedTargetStr, "targetMarginPct");
+      if (compareRates(targetRate, maxRate) < 0) {
+        const displayTarget =
+          target.status === "valid" ? `${target.raw}%` : "15% (default workflow)";
+        const displayThreshold =
+          threshold.status === "valid" ? `${threshold.raw}%` : "10% (default workflow)";
+        return {
+          kind: "clarification_needed",
+          clarificationKind: "pricing_parameter",
+          reason: "target_below_threshold",
+          detail: `Target margin (${displayTarget}) lebih rendah dari ambang batas (${displayThreshold}). Pastikan target margin >= ambang batas margin.`,
+        };
+      }
     }
 
     return {

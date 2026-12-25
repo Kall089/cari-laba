@@ -341,14 +341,26 @@ export const marginReviewWorkflowInputSchema = z
       }
     }
 
-    // CP07-F04: Reject threshold/target inversion when both maxMarginPct and target margin are explicit.
+    // CP07-F04 + PHC-07: Reject threshold/target inversion when both are explicit OR when one uses
+    // workflow defaults in RECOMMEND/PROPOSE without explicit listingIds or non-TARGET_MARGIN pricing.
     const explicitTargetStr =
       val.targetMarginPct ??
       (val.pricing?.mode === "TARGET_MARGIN" ? val.pricing.targetMargin : undefined);
-    if (val.maxMarginPct !== undefined && explicitTargetStr !== undefined) {
+    const shouldCheckDefaultInversion =
+      val.action !== "ANALYSIS_ONLY" &&
+      val.listingIds === undefined &&
+      (val.pricing === undefined || val.pricing.mode === "TARGET_MARGIN") &&
+      (val.maxMarginPct !== undefined || explicitTargetStr !== undefined);
+    if (
+      (val.maxMarginPct !== undefined && explicitTargetStr !== undefined) ||
+      shouldCheckDefaultInversion
+    ) {
       try {
-        const maxRate = parseUnitIntervalDecimalRate(val.maxMarginPct, "maxMarginPct");
-        const targetRate = parseUnitIntervalDecimalRate(explicitTargetStr, "targetMarginPct");
+        const effectiveMaxStr = val.maxMarginPct ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.maxMarginPct;
+        const effectiveTargetStr =
+          explicitTargetStr ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct;
+        const maxRate = parseUnitIntervalDecimalRate(effectiveMaxStr, "maxMarginPct");
+        const targetRate = parseUnitIntervalDecimalRate(effectiveTargetStr, "targetMarginPct");
         if (compareRates(targetRate, maxRate) < 0) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,

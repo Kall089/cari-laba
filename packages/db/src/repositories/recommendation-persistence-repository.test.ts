@@ -78,6 +78,7 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
             version: 1,
             freshness: "FRESH",
             observedAt: NOW,
+            requiresReconciliation: false,
           },
         ]),
       },
@@ -106,6 +107,9 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
           },
         ]),
       },
+      listingReservation: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
       $queryRaw: queryRaw,
     } as unknown as PrismaClient;
 
@@ -115,6 +119,8 @@ describe("CORE-06 CP-04 — PrismaPriceRecommendationRepository Unit & Contract 
     expect(map.size).toBe(1);
     const ctx = map.get(LISTING_A)!;
     expect(ctx.listing.price).toBe(100_000n);
+    expect(ctx.listing.requiresReconciliation).toBe(false);
+    expect(ctx.activeExecutionReservation).toBeNull();
     expect(ctx.latestCost?.version).toBe(2);
     expect(ctx.latestCost?.cogs).toBe(65_000n);
     expect(ctx.latestCost?.adsPerUnit).toBeNull();

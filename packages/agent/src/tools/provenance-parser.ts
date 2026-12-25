@@ -56,15 +56,15 @@ export function extractExplicitIdrMentions(message: string): ReadonlyMap<string,
     }
   };
 
-  // 1. Millions: "1,2jt", "1.25 juta", "Rp 1,5 jt"
-  const millionRegex = /(?:rp\.?\s*)?(\d{1,4})(?:[.,](\d{1,6}))?\s*(?:jt|juta)\b/gi;
+  // 1. Millions: "1,2jt", "1.25 juta", "Rp 1,5 jt" (anchored to prevent partial-matching grouped numbers)
+  const millionRegex = /(?<![\d.,])(?:rp\.?\s*)?(\d{1,4})(?:[.,](\d{1,6}))?\s*(?:jt|juta)\b/gi;
   for (const match of message.matchAll(millionRegex)) {
     const canonical = parseScaledIndonesianUnitToIdr(match[1] ?? "", match[2], 1_000_000n);
     register(canonical, match[0]);
   }
 
-  // 2. Thousands: "110rb", "110 ribu", "110k", "108,5rb", "Rp 95rb"
-  const thousandRegex = /(?:rp\.?\s*)?(\d{1,6})(?:[.,](\d{1,3}))?\s*(?:rb|ribu|k)\b/gi;
+  // 2. Thousands: "110rb", "110 ribu", "110k", "108,5rb", "Rp 95rb" (anchored against "10.500rb" partial match)
+  const thousandRegex = /(?<![\d.,])(?:rp\.?\s*)?(\d{1,6})(?:[.,](\d{1,3}))?\s*(?:rb|ribu|k)\b/gi;
   for (const match of message.matchAll(thousandRegex)) {
     const canonical = parseScaledIndonesianUnitToIdr(match[1] ?? "", match[2], 1_000n);
     register(canonical, match[0]);
@@ -117,6 +117,27 @@ const POSITIVE_RELATIVE_CONTEXT_PATTERN =
 const NEGATIVE_RELATIVE_CONTEXT_PATTERN =
   /(?:turun(?:kan)?|kurang(?:i|kan)?|potong|diskon|decrease|-)\s*(?:harga\s+)?(?:sebesar\s+)?$/i;
 
+function extractClauseBefore(message: string, matchIndex: number): string {
+  const windowStart = Math.max(0, matchIndex - 80);
+  const slice = message.slice(windowStart, matchIndex);
+  const boundaryMatches = [...slice.matchAll(/(?:[.?!;\n,]|\b(?:lalu|kemudian|dan)\b)/gi)];
+  const lastBoundary = boundaryMatches[boundaryMatches.length - 1];
+  if (!lastBoundary || lastBoundary.index === undefined) {
+    return slice;
+  }
+  return slice.slice(lastBoundary.index + lastBoundary[0].length);
+}
+
+function lastIndexOfRegex(text: string, regex: RegExp): number {
+  let last = -1;
+  for (const m of text.matchAll(regex)) {
+    if (m.index !== undefined) {
+      last = m.index;
+    }
+  }
+  return last;
+}
+
 function canonicalRateKey(rateStr: string): string | null {
   try {
     return formatDecimalRate(parseDecimalRate(rateStr, "rate"));
@@ -127,17 +148,19 @@ function canonicalRateKey(rateStr: string): string | null {
 
 /**
  * Extracts explicit percentage mentions valid as `TARGET_MARGIN` (`(0, 1)`), excluding percentages
- * immediately preceded ONLY by threshold filter phrases (`di bawah 10%`, `< 10%`) so `AM05`
- * never confuses filter threshold with target margin.
+ * immediately preceded ONLY by threshold filter phrases (`di bawah 10%`, `< 10%`) or directional
+ * price-change clauses (`Naikkan harga Kaos A 10%`) so `AM05` & `PHC-02` never confuse modes.
  */
 export function extractExplicitTargetMarginMentions(message: string): ReadonlyMap<string, string> {
   const mentions = new Map<string, string>();
-  const percentRegex = /([+-]?\d{1,2}(?:[.,]\d{1,4})?)\s*%/g;
+  // Anchored with (?<![\d.,]) so 3-digit percentages like "115%" never partial-match "15%".
+  const percentRegex = /(?<![\d.,])([+-]?\d{1,2}(?:[.,]\d{1,4})?)\s*%/g;
 
   for (const match of message.matchAll(percentRegex)) {
     const rawNum = match[1] ?? "";
     const matchIndex = match.index ?? 0;
     const prefixWindow = message.slice(Math.max(0, matchIndex - 32), matchIndex);
+    const clause = extractClauseBefore(message, matchIndex);
 
     // Explicit +/- sign indicates relative change, not target margin
     if (rawNum.startsWith("+") || rawNum.startsWith("-")) {
@@ -149,11 +172,23 @@ export function extractExplicitTargetMarginMentions(message: string): ReadonlyMa
       continue;
     }
 
-    // Directional relative verbs ("naikkan harga 10%", "turunkan 5%") without "margin" are relative changes
+    const lastMarginIdx = lastIndexOfRegex(clause, /\b(?:margin|untung|profitabilitas)\b/gi);
+    const lastPriceIdx = lastIndexOfRegex(clause, /\bharga\b/gi);
+    const hasDirectionalVerb =
+      /\b(?:naik(?:kan)?|tambah(?:kan)?|tingkat(?:kan)?|turun(?:kan)?|kurang(?:i|kan)?|potong|diskon|increase|decrease)\b/i.test(
+        clause,
+      );
+
+    // Clause-level relative price change ("Naikkan harga Kaos A 10%", "Turunkan harga 5%") is NOT target margin
+    if (hasDirectionalVerb && lastPriceIdx > lastMarginIdx) {
+      continue;
+    }
+
+    // Bare adjacent directional verb ("naikkan 10%", "turunkan 5%") without margin qualifier is NOT target margin
     if (
       (POSITIVE_RELATIVE_CONTEXT_PATTERN.test(prefixWindow) ||
         NEGATIVE_RELATIVE_CONTEXT_PATTERN.test(prefixWindow)) &&
-      !/margin\s*$/i.test(prefixWindow)
+      lastMarginIdx === -1
     ) {
       continue;
     }
@@ -173,42 +208,56 @@ export function extractExplicitTargetMarginMentions(message: string): ReadonlyMa
 
 /**
  * Extracts explicit signed relative percentage changes (`RELATIVE_PRICE`) from user input:
- * e.g. `"+10%"`, `"-5%"`, `"naik 10%"`, `"naikkan harga sebesar 10%"`, `"turun 5%"`.
+ * e.g. `"+10%"`, `"-5%"`, `"naikkan harga 10%"`, `"naikkan harga Kaos A 10%"`, `"turunkan harga 5%"`.
+ * Rejects margin-target clauses (`"Naikkan margin jadi 15%"`, `"Naikkan untung Kaos jadi 15%"`),
+ * 3-digit truncated percentages (`"120%"`), and ambiguous bare `"Naikkan 10%"` (`PHC-02`).
  */
 export function extractExplicitRelativeChangeMentions(
   message: string,
 ): ReadonlyMap<string, string> {
   const mentions = new Map<string, string>();
-  const percentRegex = /([+-])?\s*(\d{1,2}(?:[.,]\d{1,4})?)\s*%/g;
+  // Anchored with (?<![\d.,]) so 3-digit percentages like "120%" never partial-match "20%".
+  const percentRegex = /(?<![\d.,])([+-])?\s*(\d{1,2}(?:[.,]\d{1,4})?)\s*%/g;
 
   for (const match of message.matchAll(percentRegex)) {
     const explicitSign = match[1];
     const absNum = match[2] ?? "";
     const matchIndex = match.index ?? 0;
     const prefixWindow = message.slice(Math.max(0, matchIndex - 40), matchIndex);
+    const clause = extractClauseBefore(message, matchIndex);
 
-    // Never classify explicit "margin 15%" as relative price change unless explicit +/- sign
-    if (!explicitSign && /margin\s*(?:ke|menjadi|target)?\s*$/i.test(prefixWindow)) {
+    const lastMarginIdx = lastIndexOfRegex(clause, /\b(?:margin|untung|profitabilitas)\b/gi);
+    const lastPriceIdx = lastIndexOfRegex(clause, /\bharga\b/gi);
+
+    // Never classify margin/profit target clauses ("Naikkan margin jadi 15%", "Naikkan untung Kaos jadi 15%")
+    // as relative price change unless explicit +/- sign was supplied.
+    if (!explicitSign && lastMarginIdx >= 0 && lastMarginIdx > lastPriceIdx) {
+      continue;
+    }
+
+    if (!explicitSign && THRESHOLD_PREFIX_PATTERN.test(prefixWindow)) {
       continue;
     }
 
     let sign: "+" | "-" | null = null;
     if (explicitSign === "+" || explicitSign === "-") {
       sign = explicitSign;
-    } else if (NEGATIVE_RELATIVE_CONTEXT_PATTERN.test(prefixWindow)) {
-      sign = "-";
-    } else if (POSITIVE_RELATIVE_CONTEXT_PATTERN.test(prefixWindow)) {
-      sign = "+";
-    } else if (
-      /(?:naik(?:kan)?|tambah(?:kan)?)\b[^.?!\n]{0,40}$/i.test(prefixWindow) &&
-      !THRESHOLD_PREFIX_PATTERN.test(prefixWindow)
-    ) {
-      sign = "+";
-    } else if (
-      /(?:turun(?:kan)?|kurang(?:i|kan)?|potong)\b[^.?!\n]{0,40}$/i.test(prefixWindow) &&
-      !THRESHOLD_PREFIX_PATTERN.test(prefixWindow)
-    ) {
-      sign = "-";
+    } else if (lastPriceIdx >= 0) {
+      // Unsigned directional relative changes require explicit "harga" in the clause so ambiguous
+      // bare "Naikkan 10%" triggers clarification per BUSINESS_RULES §8.6.
+      const lastPosVerb = lastIndexOfRegex(
+        clause,
+        /\b(?:naik(?:kan)?|tambah(?:kan)?|tingkat(?:kan)?|increase)\b/gi,
+      );
+      const lastNegVerb = lastIndexOfRegex(
+        clause,
+        /\b(?:turun(?:kan)?|kurang(?:i|kan)?|potong|diskon|decrease)\b/gi,
+      );
+      if (lastNegVerb > lastPosVerb) {
+        sign = "-";
+      } else if (lastPosVerb > lastNegVerb) {
+        sign = "+";
+      }
     }
 
     if (!sign) {

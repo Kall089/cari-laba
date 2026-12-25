@@ -2259,10 +2259,47 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
             status: true,
             expiresAt: true,
             monthlyDelta: true,
+            inputProvenance: true,
           },
         });
 
-        initialRunRecommendations = runRecs;
+        // PHC-08: Also enforce resetEpoch fencing on RECOMMEND-only runs via inputProvenance.resetEpoch
+        const currentEpochStr = params.currentResetEpoch.toString(10);
+        let otherEpochRecCount = 0;
+        const activeEpochRunRecs: SummaryPersistenceData["initialRunRecommendations"][number][] =
+          [];
+        for (const rec of runRecs) {
+          const prov = toRecordObject(rec.inputProvenance);
+          const recordedEpoch =
+            prov.resetEpoch !== undefined && prov.resetEpoch !== null
+              ? String(prov.resetEpoch)
+              : null;
+          if (recordedEpoch !== null && recordedEpoch !== currentEpochStr) {
+            otherEpochRecCount += 1;
+            continue;
+          }
+          activeEpochRunRecs.push({
+            listingId: rec.listingId,
+            expectedPrice: rec.expectedPrice,
+            targetPrice: rec.targetPrice,
+            status: rec.status,
+            expiresAt: rec.expiresAt,
+            monthlyDelta: rec.monthlyDelta,
+          });
+        }
+
+        if (
+          otherEpochRecCount > 0 &&
+          activeEpochRunRecs.length === 0 &&
+          currentEpochProposalCount === 0
+        ) {
+          throw new AppError({
+            code: "NOT_FOUND",
+            message: "Agent run tidak berada pada sesi reset aktif workspace ini.",
+          });
+        }
+
+        initialRunRecommendations = activeEpochRunRecs;
       }
 
       const proposals = await this.prisma.proposal.findMany({
