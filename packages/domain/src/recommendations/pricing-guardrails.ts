@@ -5,6 +5,7 @@ import {
   computeBreakEvenPrice,
   computeTargetMarginPrice,
   computeUnitContribution,
+  isMarginBelowThreshold,
 } from "../finance/profitability";
 import {
   DECIMAL_RATE_ONE_SCALED,
@@ -361,8 +362,11 @@ export function evaluateListingPriceRecommendation(
       rawComputedPrice = computed.rawTargetPriceCeil;
 
       // BUSINESS_RULES §6.5 / §9.6: if current margin already meets/exceeds target, do NOT force increase
-      targetAlreadyMet =
-        current.exactContributionScaled >= expectedPrice * pricing.targetMargin.scaled;
+      targetAlreadyMet = !isMarginBelowThreshold(
+        current.exactContributionScaled,
+        expectedPrice,
+        pricing.targetMargin,
+      );
       targetPrice = targetAlreadyMet ? expectedPrice : computed.targetPrice;
       break;
     }

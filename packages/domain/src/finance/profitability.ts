@@ -38,10 +38,12 @@ import {
  * - Break-even price: `{IDR}` integer Rupiah = `ceil(C / (1 - r))`
  * - Target price: `{IDR}` integer Rupiah = `ceilStep(C / (1 - r - m), step)` (default `step = 1000n`)
  *
- * Fee-ownership boundary (`OPEN-FEE-OWNERSHIP`):
- * Every calculation function requires an explicitly supplied, validated `effectiveFeeRate`
- * rather than resolving connection vs listing override precedence internally.
+ * Fee-ownership boundary (`ADR-007` / `DG-CORE-05-FEE` `ACCEPTED`):
+ * Callers resolve the single authoritative connection-level `marketplace_connections.fee_rate`
+ * via `resolveAuthoritativeConnectionFeeRate` and supply it explicitly as `effectiveFeeRate`.
  */
+
+const VOLUME_UNITS_SCALE_FACTOR = 1_000n;
 
 function assertIdrCurrency(currencyCode: string | undefined, field: string): void {
   if (currencyCode !== undefined && currencyCode !== "IDR") {
@@ -363,8 +365,8 @@ export interface EvaluateListingProfitabilityInput {
     | "currencyCode"
   >;
   /**
-   * Explicitly supplied effective marketplace fee rate `r` (D6{1}).
-   * Caller supplies this until `OPEN-FEE-OWNERSHIP` ratifies connection vs listing resolution.
+   * Explicitly supplied effective marketplace fee rate `r` (D6{1}), resolved from the
+   * authoritative connection-level `marketplace_connections.fee_rate` (`ADR-007`).
    */
   readonly effectiveFeeRate: DecimalRate;
   readonly targetMargin?: DecimalRate;
@@ -481,10 +483,11 @@ export function evaluateListingProfitability(
       currencyCode: costRecord.currencyCode,
     });
 
-    // Exact inequality without rounding artifacts:
-    // (P * (1 - r) - C) / P >= m  <=>  exactContributionScaled >= P * m.scaled
-    targetAlreadyMet =
-      current.exactContributionScaled >= input.sellingPrice * input.targetMargin.scaled;
+    targetAlreadyMet = !isMarginBelowThreshold(
+      current.exactContributionScaled,
+      input.sellingPrice,
+      input.targetMargin,
+    );
     suggestedPrice = targetAlreadyMet ? input.sellingPrice : target.targetPrice;
   }
 
@@ -509,5 +512,242 @@ export function evaluateListingProfitability(
     targetAlreadyMet,
     suggestedPrice,
     currencyCode: costRecord.currencyCode,
+  });
+}
+
+function assertValidRateObject(rate: DecimalRate, field: string): void {
+  if (!rate || typeof rate.scaled !== "bigint" || rate.scale !== DECIMAL_RATE_SCALE) {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message: `Nilai rasio ${field} tidak valid.`,
+      details: [{ field, issue: "invalid_decimal_rate" }],
+    });
+  }
+}
+
+/**
+ * Exact unrounded margin threshold comparison (`<=`):
+ * `(P * (1 - r) - C) / P <= threshold`  <=>  `exactContributionScaled <= P * threshold.scaled`.
+ * Prevents intermediate NUMERIC(9,6) rounding from misclassifying boundary listings.
+ */
+export function isMarginAtOrBelowThreshold(
+  exactContributionScaled: bigint,
+  sellingPrice: IdrAmount,
+  thresholdRate: DecimalRate,
+): boolean {
+  assertPositiveIdrAmount(sellingPrice, "sellingPrice", "Harga jual");
+  assertValidRateObject(thresholdRate, "thresholdRate");
+  return exactContributionScaled <= sellingPrice * thresholdRate.scaled;
+}
+
+/**
+ * Exact unrounded strict margin threshold comparison (`<`):
+ * `(P * (1 - r) - C) / P < threshold`  <=>  `exactContributionScaled < P * threshold.scaled`.
+ * Used for `ADR-010` workspace counter `lowMarginListingCount` (`margin < 10%`) and `targetAlreadyMet`.
+ */
+export function isMarginBelowThreshold(
+  exactContributionScaled: bigint,
+  sellingPrice: IdrAmount,
+  thresholdRate: DecimalRate,
+): boolean {
+  assertPositiveIdrAmount(sellingPrice, "sellingPrice", "Harga jual");
+  assertValidRateObject(thresholdRate, "thresholdRate");
+  return exactContributionScaled < sellingPrice * thresholdRate.scaled;
+}
+
+export interface WeightedAggregateMarginItem {
+  readonly listingId?: string;
+  /** Selling price P in {IDR} (> 0n). */
+  readonly sellingPrice: IdrAmount;
+  /** Exact unrounded contribution numerator ({IDR} * 10^6) from `computeUnitContribution`. */
+  readonly exactContributionScaled: bigint;
+  /**
+   * Observed sales volume scaled by `10^3` (matching `NUMERIC(18,3)`).
+   * `null` means sales volume is unavailable and is explicitly excluded (NEVER coerced to 0).
+   */
+  readonly unitsScaled: bigint | null;
+  readonly currencyCode?: CurrencyCode;
+  readonly unit?: string;
+  readonly periodType?: string | null;
+}
+
+export interface ComputeWeightedAggregateMarginInput {
+  readonly items: readonly WeightedAggregateMarginItem[];
+  /** Expected aligned period type for included items (default `"MONTH"`). */
+  readonly expectedPeriodType?: string;
+  /** Whether all included items must share the same product unit when units are provided (default `true`). */
+  readonly requireCompatibleUnits?: boolean;
+}
+
+export interface WeightedAggregateMarginResult {
+  readonly currencyCode: CurrencyCode;
+  readonly periodType: string;
+  readonly includedCount: number;
+  readonly excludedWithoutValidVolumeCount: number;
+  readonly excludedListingIds: readonly string[];
+  /** Weighted aggregate contribution = round_half_up(Σ(contribution_i * units_i)) in {IDR}; null if no included items. */
+  readonly aggregateContribution: IdrAmount | null;
+  /** Weighted aggregate sales value = round_half_up(Σ(price_i * units_i)) in {IDR}; null if no included items. */
+  readonly aggregateSalesValue: IdrAmount | null;
+  /**
+   * Weighted aggregate contribution margin = Σ(contribution_i * units_i) / Σ(price_i * units_i) in D6{1}.
+   * Computed directly from exact scaled sums without intermediate rounding or simple-average distortion.
+   * Null when `includedCount === 0` or total weighted sales value is `0`.
+   */
+  readonly aggregateMargin: DecimalRate | null;
+}
+
+/**
+ * Computes exact volume-weighted aggregate contribution margin across compatible listings:
+ * `aggregate_margin = Σ(contribution_i * units_i) / Σ(price_i * units_i)`.
+ *
+ * Enforces `MVP_CORE_MAXIMIZATION.md §4.7`:
+ * - Never computes a simple arithmetic mean of listing percentages.
+ * - Rejects incompatible currencies (non-IDR), misaligned periods, negative volumes, or incompatible units.
+ * - Explicitly excludes listings with missing (`null`) sales volume without coercing `null` to `0`.
+ */
+export function computeWeightedAggregateMargin(
+  input: ComputeWeightedAggregateMarginInput,
+): WeightedAggregateMarginResult {
+  const expectedPeriodType = (input.expectedPeriodType ?? "MONTH").trim().toUpperCase();
+  if (expectedPeriodType.length === 0) {
+    throw new AppError({
+      code: "COST_INVALID",
+      message: "Periode acuan agregasi margin tertimbang wajib diisi.",
+      details: [{ field: "expectedPeriodType", issue: "period_missing" }],
+    });
+  }
+  const requireCompatibleUnits = input.requireCompatibleUnits ?? true;
+
+  let includedCount = 0;
+  let excludedWithoutValidVolumeCount = 0;
+  const excludedListingIds: string[] = [];
+
+  // Exact scaled accumulators:
+  // - weightedContributionNum: ({IDR} * 10^6) * ({units} * 10^3) = {IDR} * {units} * 10^9
+  // - weightedSalesNum: {IDR} * ({units} * 10^3) = {IDR} * {units} * 10^3
+  let weightedContributionNum = 0n;
+  let weightedSalesNum = 0n;
+  let baselineUnit: string | null = null;
+
+  for (let i = 0; i < input.items.length; i += 1) {
+    const item = input.items[i]!;
+    const fieldPrefix = `items[${i}]`;
+
+    assertIdrCurrency(item.currencyCode, `${fieldPrefix}.currencyCode`);
+    assertPositiveIdrAmount(item.sellingPrice, `${fieldPrefix}.sellingPrice`, "Harga jual");
+    if (typeof item.exactContributionScaled !== "bigint") {
+      throw new AppError({
+        code: "COST_INVALID",
+        message: "Nilai kontribusi terukur tidak valid.",
+        details: [{ field: `${fieldPrefix}.exactContributionScaled`, issue: "invalid_bigint" }],
+      });
+    }
+
+    if (item.unitsScaled === null) {
+      excludedWithoutValidVolumeCount += 1;
+      if (item.listingId) {
+        excludedListingIds.push(item.listingId);
+      }
+      continue;
+    }
+
+    if (typeof item.unitsScaled !== "bigint" || item.unitsScaled < 0n) {
+      throw new AppError({
+        code: "COST_INVALID",
+        message: "Volume penjualan tidak boleh bernilai negatif.",
+        details: [{ field: `${fieldPrefix}.unitsScaled`, issue: "negative_volume_units" }],
+      });
+    }
+
+    // Fail-closed period alignment: every included volume row must carry an explicit, matching periodType.
+    const normalizedPeriod =
+      typeof item.periodType === "string" ? item.periodType.trim().toUpperCase() : "";
+    if (normalizedPeriod.length === 0) {
+      throw new AppError({
+        code: "COST_INVALID",
+        message: "Periode volume penjualan wajib tersedia untuk agregasi margin tertimbang.",
+        details: [{ field: `${fieldPrefix}.periodType`, issue: "period_missing" }],
+      });
+    }
+    if (normalizedPeriod !== expectedPeriodType) {
+      throw new AppError({
+        code: "COST_INVALID",
+        message: `Periode penjualan tidak selaras (diharapkan ${expectedPeriodType}, ditemukan ${normalizedPeriod}).`,
+        details: [{ field: `${fieldPrefix}.periodType`, issue: "period_mismatch" }],
+      });
+    }
+
+    // Fail-closed unit compatibility: when requireCompatibleUnits is true (default),
+    // every included row must declare a non-empty, matching product unit.
+    if (requireCompatibleUnits) {
+      const normalizedUnit = typeof item.unit === "string" ? item.unit.trim().toLowerCase() : "";
+      if (normalizedUnit.length === 0) {
+        throw new AppError({
+          code: "COST_INVALID",
+          message: "Satuan unit produk wajib tersedia untuk agregasi margin tertimbang.",
+          details: [{ field: `${fieldPrefix}.unit`, issue: "unit_missing" }],
+        });
+      }
+      if (baselineUnit === null) {
+        baselineUnit = normalizedUnit;
+      } else if (baselineUnit !== normalizedUnit) {
+        throw new AppError({
+          code: "COST_INVALID",
+          message: "Satuan unit produk tidak kompatibel untuk agregasi margin tertimbang.",
+          details: [{ field: `${fieldPrefix}.unit`, issue: "unit_mismatch" }],
+        });
+      }
+    }
+
+    includedCount += 1;
+    weightedContributionNum += item.exactContributionScaled * item.unitsScaled;
+    weightedSalesNum += item.sellingPrice * item.unitsScaled;
+  }
+
+  if (includedCount === 0) {
+    return Object.freeze({
+      currencyCode: "IDR",
+      periodType: expectedPeriodType,
+      includedCount: 0,
+      excludedWithoutValidVolumeCount,
+      excludedListingIds: Object.freeze(excludedListingIds),
+      aggregateContribution: null,
+      aggregateSalesValue: null,
+      aggregateMargin: null,
+    });
+  }
+
+  const aggregateContribution = assertIdrRange(
+    divideBigInt(
+      weightedContributionNum,
+      DECIMAL_RATE_SCALE_FACTOR * VOLUME_UNITS_SCALE_FACTOR,
+      "HALF_UP",
+    ),
+    "aggregateContribution",
+  );
+  const aggregateSalesValue = assertIdrRange(
+    divideBigInt(weightedSalesNum, VOLUME_UNITS_SCALE_FACTOR, "HALF_UP"),
+    "aggregateSalesValue",
+  );
+
+  // Dimensional check: ({IDR} * {units} * 10^9) / ({IDR} * {units} * 10^3) = 10^6 (D6{1})
+  const aggregateMargin =
+    weightedSalesNum > 0n
+      ? makeMarginRate(
+          divideBigInt(weightedContributionNum, weightedSalesNum, "HALF_UP"),
+          "aggregateMargin",
+        )
+      : null;
+
+  return Object.freeze({
+    currencyCode: "IDR",
+    periodType: expectedPeriodType,
+    includedCount,
+    excludedWithoutValidVolumeCount,
+    excludedListingIds: Object.freeze(excludedListingIds),
+    aggregateContribution,
+    aggregateSalesValue,
+    aggregateMargin,
   });
 }

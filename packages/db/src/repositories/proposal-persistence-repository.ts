@@ -5,14 +5,15 @@ import {
   AppError,
   assertProposalItemsSnapshotsCurrent,
   computeExecutionCanRetry,
-  computeFixedUnitCost,
-  computeUnitContribution,
+  DECIMAL_RATE_SCALE,
   deriveAggregateWorkspaceFreshness,
   deriveProposalAggregateStatus,
+  evaluateListingProfitability,
   formatDecimalRate,
   formatIdrToString,
   formatScaledSalesUnits,
   isAppError,
+  isMarginBelowThreshold,
   LOW_MARGIN_THRESHOLD_SCALED,
   MAX_EXECUTION_ATTEMPTS,
   MAX_PROPOSAL_ITEMS,
@@ -280,6 +281,7 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
     client: PrismaClientOrTransaction,
     workspaceId: string,
     productIds: readonly string[],
+    options: { readonly skipInvalidCurrency?: boolean } = {},
   ): Promise<Map<string, ProductCostRecord>> {
     const map = new Map<string, ProductCostRecord>();
     if (productIds.length === 0) {
@@ -312,7 +314,15 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
     `);
 
     for (const row of rows) {
-      map.set(row.product_id, mapRawCostRow(row));
+      if (options.skipInvalidCurrency) {
+        try {
+          map.set(row.product_id, mapRawCostRow(row));
+        } catch {
+          // Corrupted non-IDR cost row skipped safely in summary read counters
+        }
+      } else {
+        map.set(row.product_id, mapRawCostRow(row));
+      }
     }
     return map;
   }
@@ -2340,9 +2350,15 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
             price: true,
             currencyCode: true,
             freshness: true,
+            product: {
+              select: {
+                unit: true,
+              },
+            },
             connection: {
               select: {
                 id: true,
+                workspaceId: true,
                 status: true,
                 feeRate: true,
               },
@@ -2356,6 +2372,7 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         this.prisma,
         params.workspaceId,
         activeProductIds,
+        { skipInvalidCurrency: true },
       );
 
       let incompleteCostCount = 0;
@@ -2366,6 +2383,10 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         }
       }
 
+      const lowMarginThresholdRate: DecimalRate = {
+        scaled: LOW_MARGIN_THRESHOLD_SCALED,
+        scale: DECIMAL_RATE_SCALE,
+      };
       let lowMarginListingCount = 0;
       const listingFreshnesses: DataFreshness[] = [];
       for (const listing of activeListings) {
@@ -2383,25 +2404,36 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           continue;
         }
         try {
-          const fixedUnitCost = computeFixedUnitCost(cost);
-          if (fixedUnitCost === null) {
-            continue;
-          }
-          const feeRate = parseDecimalRate(
+          const parsedFeeRate = parseDecimalRate(
             listing.connection.feeRate.toFixed(6),
             "connection.feeRate",
           );
-          const contribution = computeUnitContribution({
+          const feeRate = resolveAuthoritativeConnectionFeeRate(
+            {
+              id: listing.connection.id,
+              workspaceId: listing.connection.workspaceId,
+              feeRate: parsedFeeRate,
+            },
+            params.workspaceId,
+          );
+          const evaluation = evaluateListingProfitability({
             sellingPrice: listing.price,
-            fixedUnitCost,
+            costRecord: cost,
             effectiveFeeRate: feeRate,
-            currencyCode: toCurrencyCode(listing.currencyCode),
+            listingCurrencyCode: toCurrencyCode(listing.currencyCode),
+            productUnit: listing.product.unit,
           });
-          if (contribution.exactContributionScaled < listing.price * LOW_MARGIN_THRESHOLD_SCALED) {
+          if (
+            isMarginBelowThreshold(
+              evaluation.current.exactContributionScaled,
+              evaluation.current.sellingPrice,
+              lowMarginThresholdRate,
+            )
+          ) {
             lowMarginListingCount += 1;
           }
         } catch {
-          // Invalid cost/fee rows are not fabricated into low-margin counts
+          // Invalid cost/fee/currency rows are never fabricated into low-margin counts
         }
       }
 

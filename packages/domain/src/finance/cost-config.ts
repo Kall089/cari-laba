@@ -280,15 +280,17 @@ export function evaluateProductCostInput(input: PatchProductCostRequest): Evalua
   }
 
   // BR-COST-005: prevent embedding proportional marketplace fee rates inside fixed unit costs.
+  // Normalize separators (`_`, `-`, `.`) permitted by ASSUMPTION_KEY_PATTERN so snake_case/kebab-case
+  // variants (e.g. `fee_rate`, `marketplace-fee-rate`, `includes_marketplace_fee`) cannot bypass checks.
   for (const [key, value] of Object.entries(input.assumptions)) {
-    const lowered = key.toLowerCase();
-    if (FORBIDDEN_FEE_DOUBLE_COUNT_KEYS.has(lowered)) {
+    const normalizedKey = key.toLowerCase().replace(/[_.-]/g, "");
+    if (FORBIDDEN_FEE_DOUBLE_COUNT_KEYS.has(normalizedKey)) {
       details.push({
         field: `assumptions.${key}`,
         issue: "marketplace_fee_rate_must_not_be_in_fixed_cost",
       });
     }
-    if (FORBIDDEN_FEE_DOUBLE_COUNT_BOOL_KEYS.has(lowered) && value === true) {
+    if (FORBIDDEN_FEE_DOUBLE_COUNT_BOOL_KEYS.has(normalizedKey) && value === true) {
       details.push({
         field: `assumptions.${key}`,
         issue: "marketplace_fee_double_count_forbidden",
@@ -353,8 +355,15 @@ export function computeFixedUnitCost(
     | "completeness"
   >,
 ): IdrAmount | null {
-  if (record.completeness === "INCOMPLETE" || record.cogs === null || record.cogs <= 0n) {
+  if (record.completeness === "INCOMPLETE" || record.cogs === null) {
     return null;
+  }
+  if (record.cogs <= 0n) {
+    throw new AppError({
+      code: "COST_INVALID",
+      message: "COGS produk harus lebih besar dari nol untuk biaya lengkap atau perkiraan.",
+      details: [{ field: "cost.cogs", issue: "cogs_must_be_positive" }],
+    });
   }
   return computeFixedUnitCostFromComponents(record);
 }

@@ -544,19 +544,51 @@ describePg(
       const repo = new PrismaAgentToolReadRepository(prisma);
       const now = new Date("2026-12-21T08:00:00.000Z");
 
-      // Sales summary: remove sales stats for listingA2 so null !== "0" is proven
+      // Sales summary: remove sales stats for listingA2 and insert ONLY a WEEK stat -> 30d MUST return null (REV-02)
       await prisma.listingSalesStat.deleteMany({
         where: { workspaceId: catalog.workspaceAId, listingId: catalog.listingA2Id },
       });
-      const salesA = await repo.getSalesSummary(catalog.workspaceAId, { period: "30d" });
-      const itemA2 = salesA.items.find((i) => i.listingId === catalog.listingA2Id);
-      expect(itemA2).toBeDefined();
-      expect(itemA2?.unitsSold).toBeNull();
-      expect(salesA.items.every((i) => i.listingId !== catalog.listingB1Id)).toBe(true);
+      await prisma.listingSalesStat.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA2Id,
+          periodStart: new Date("2026-12-14T00:00:00.000Z"),
+          periodEnd: new Date("2026-12-20T00:00:00.000Z"),
+          periodType: "WEEK",
+          units: "15.500",
+          source: "SIMULATOR_SYNTHETIC",
+          observedAt: now,
+        },
+      });
+      const salesA30d = await repo.getSalesSummary(catalog.workspaceAId, { period: "30d" });
+      const itemA2For30d = salesA30d.items.find((i) => i.listingId === catalog.listingA2Id);
+      expect(itemA2For30d).toBeDefined();
+      expect(itemA2For30d?.unitsSold).toBeNull();
+      expect(itemA2For30d?.periodType).toBeNull();
+      expect(salesA30d.items.every((i) => i.listingId !== catalog.listingB1Id)).toBe(true);
 
-      // Cost config: COMPLETE for productA1, INCOMPLETE for productA2, cross-tenant null for productB1
+      const salesA7d = await repo.getSalesSummary(catalog.workspaceAId, { period: "7d" });
+      const itemA2For7d = salesA7d.items.find((i) => i.listingId === catalog.listingA2Id);
+      expect(itemA2For7d?.unitsSold).toBe("15.5");
+      expect(itemA2For7d?.periodType).toBe("WEEK");
+
+      // REV-08: preserve string[] ESTIMATE assumption bases in getProductCostConfig
+      await prisma.productCost.updateMany({
+        where: { workspaceId: catalog.workspaceAId, productId: catalog.productA1Id },
+        data: {
+          completeness: "ESTIMATED",
+          assumptions: {
+            adsPerUnit: ["ROAS 30 hari", "Rata-rata kampanye utama"],
+            sampleDays: 30,
+          },
+        },
+      });
+
+      // Cost config: ESTIMATED with array assumption preserved for productA1, INCOMPLETE for productA2, cross-tenant null for productB1
       const costA1 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA1Id);
-      expect(costA1?.costCompleteness).toBe("COMPLETE");
+      expect(costA1?.costCompleteness).toBe("ESTIMATED");
+      expect(costA1?.cost?.assumptions.adsPerUnit).toBe("ROAS 30 hari; Rata-rata kampanye utama");
+      expect(costA1?.cost?.assumptions.sampleDays).toBe("30");
       const costA2 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA2Id);
       expect(costA2?.costCompleteness).toBe("INCOMPLETE");
       const crossCost = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productB1Id);

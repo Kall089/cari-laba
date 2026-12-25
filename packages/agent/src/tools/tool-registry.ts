@@ -2,18 +2,19 @@ import {
   AGENT_MAX_TOOL_CALLS_PER_RUN,
   AppError,
   calculateMarginsToolInputSchema,
-  compareRates,
   DEFAULT_TOOL_PAGE_LIMIT,
   evaluateListingProfitability,
   formatDecimalRate,
   formatIdrToString,
   formatNullableIdrToString,
+  formatScaledSalesUnits,
   getActivityToolInputSchema,
   getCostConfigToolInputSchema,
   getProductsToolInputSchema,
   getProposalStatusToolInputSchema,
   getSalesSummaryToolInputSchema,
   isAppError,
+  isMarginAtOrBelowThreshold,
   MVP_TOOL_NAMES,
   parseDecimalRate,
   parseIdrString,
@@ -297,15 +298,7 @@ function registerNumericStringIntoRegistry(
     return;
   }
   if (/^[+-]?\d+\.\d+$/.test(trimmed)) {
-    const clean = trimmed.replace(/\.0+$/, "");
-    // Register exact integer/decimal token if integer or decimal units (e.g. sales units "12.5")
-    if (!clean.includes(".")) {
-      try {
-        registry.addInteger(BigInt(clean));
-      } catch {
-        // Ignore
-      }
-    }
+    registry.addDecimalString(trimmed);
   }
 }
 
@@ -622,6 +615,7 @@ export class AgentToolExecutor {
     const sanitizedProducts: Array<Record<string, unknown>> = [];
     const summaryLines: string[] = [];
     let skippedIncomplete = 0;
+    let skippedInvalid = 0;
 
     for (const product of filteredProducts) {
       const cleanName = this.trackLabel(product.name);
@@ -663,16 +657,22 @@ export class AgentToolExecutor {
         let computedContribution: string | null = null;
         let belowThreshold = true;
 
-        if (ctx && ctx.listing.price !== null) {
-          if (ctx.latestCost && ctx.latestCost.completeness !== "INCOMPLETE") {
+        if (ctx && ctx.listing.price !== null && ctx.listing.price > 0n) {
+          if (
+            ctx.latestCost &&
+            ctx.latestCost.completeness !== "INCOMPLETE" &&
+            ctx.latestCost.cogs !== null
+          ) {
             let feeRate = null;
+            let feeWasMissing = false;
             try {
               feeRate = resolveAuthoritativeConnectionFeeRate(
                 ctx.connection,
                 this.actor.workspaceId,
               );
-            } catch {
+            } catch (error) {
               feeRate = null;
+              feeWasMissing = isAppError(error) && error.code === "COST_INCOMPLETE";
             }
             if (feeRate !== null) {
               try {
@@ -690,14 +690,35 @@ export class AgentToolExecutor {
                 this.registry.addDecimalRatePercent(evaluation.current.margin);
                 computedMarginPct = formatDecimalRate(evaluation.current.margin);
                 computedContribution = formatIdrToString(evaluation.current.contribution);
-                if (maxMarginRate && compareRates(evaluation.current.margin, maxMarginRate) >= 0) {
+                if (
+                  maxMarginRate &&
+                  !isMarginAtOrBelowThreshold(
+                    evaluation.current.exactContributionScaled,
+                    evaluation.current.sellingPrice,
+                    maxMarginRate,
+                  )
+                ) {
                   belowThreshold = false;
                 }
-              } catch {
-                // Incomplete/invalid cost skipped safely
-                skippedIncomplete += 1;
-                this.sawIncompleteCost = true;
+              } catch (error) {
+                if (isAppError(error) && error.code === "COST_INCOMPLETE") {
+                  skippedIncomplete += 1;
+                  this.sawIncompleteCost = true;
+                } else {
+                  skippedInvalid += 1;
+                  this.sawStaleOrUnavailableData = true;
+                }
                 belowThreshold = maxMarginRate === null;
+              }
+            } else {
+              if (feeWasMissing) {
+                skippedIncomplete += 1;
+              } else {
+                skippedInvalid += 1;
+              }
+              this.sawStaleOrUnavailableData = true;
+              if (maxMarginRate) {
+                belowThreshold = false;
               }
             }
           } else {
@@ -706,6 +727,12 @@ export class AgentToolExecutor {
             if (maxMarginRate) {
               belowThreshold = false;
             }
+          }
+        } else {
+          skippedInvalid += 1;
+          this.sawStaleOrUnavailableData = true;
+          if (maxMarginRate) {
+            belowThreshold = false;
           }
         }
 
@@ -738,16 +765,23 @@ export class AgentToolExecutor {
         sku: cleanSku,
         unit: product.unit,
         costCompleteness: productCompleteness,
+        hasMoreListings: product.hasMoreListings,
         listings: renderedListings,
       });
     }
 
     this.registry.addInteger(sanitizedProducts.length);
     this.registry.addInteger(skippedIncomplete);
+    this.registry.addInteger(skippedInvalid);
     summaryLines.push(`Ditemukan ${sanitizedProducts.length} produk aktif yang sesuai cakupan.`);
     if (skippedIncomplete > 0) {
       summaryLines.push(
-        `${skippedIncomplete} listing memiliki biaya belum lengkap (INCOMPLETE) sehingga dilewati dari evaluasi margin.`,
+        `${skippedIncomplete} listing memiliki biaya atau fee koneksi belum lengkap sehingga dilewati dari evaluasi margin.`,
+      );
+    }
+    if (skippedInvalid > 0) {
+      summaryLines.push(
+        `${skippedInvalid} listing memiliki harga, fee, biaya, atau mata uang tidak valid/belum tersedia sehingga dilewati dari evaluasi margin.`,
       );
     }
 
@@ -767,6 +801,7 @@ export class AgentToolExecutor {
         untrustedFieldsNote: UNTRUSTED_DATA_NOTE,
         returnedCount: sanitizedProducts.length,
         skippedIncompleteCount: skippedIncomplete,
+        skippedInvalidCount: skippedInvalid,
         hasMore: page.hasMore,
         nextCursor: page.nextCursor,
         items: sanitizedProducts,
@@ -820,6 +855,7 @@ export class AgentToolExecutor {
         connectionDisplayName: cleanConn,
         provider: item.provider,
         unitsSold: item.unitsSold,
+        periodType: item.periodType,
         periodStart: item.periodStart,
         periodEnd: item.periodEnd,
         source: item.source,
@@ -996,9 +1032,13 @@ export class AgentToolExecutor {
         skipped.push({ listingId, productName: cleanName, reason: "INACTIVE_ENTITY" });
         continue;
       }
-      if (ctx.listing.price === null) {
+      if (ctx.listing.price === null || ctx.listing.price <= 0n) {
         this.sawStaleOrUnavailableData = true;
-        skipped.push({ listingId, productName: cleanName, reason: "MISSING_PRICE" });
+        skipped.push({
+          listingId,
+          productName: cleanName,
+          reason: ctx.listing.price === null ? "MISSING_PRICE" : "INVALID_PRICE",
+        });
         continue;
       }
       if (!ctx.latestCost || ctx.latestCost.completeness === "INCOMPLETE") {
@@ -1007,28 +1047,54 @@ export class AgentToolExecutor {
         continue;
       }
       let feeRate = null;
+      let feeRateErrorReason: "MISSING_FEE_RATE" | "INVALID_FEE_RATE" = "MISSING_FEE_RATE";
       try {
         feeRate = resolveAuthoritativeConnectionFeeRate(ctx.connection, this.actor.workspaceId);
-      } catch {
+      } catch (error) {
         feeRate = null;
+        feeRateErrorReason =
+          isAppError(error) && error.code === "COST_INCOMPLETE"
+            ? "MISSING_FEE_RATE"
+            : "INVALID_FEE_RATE";
       }
       if (feeRate === null) {
         this.sawStaleOrUnavailableData = true;
-        skipped.push({ listingId, productName: cleanName, reason: "MISSING_FEE_RATE" });
+        skipped.push({ listingId, productName: cleanName, reason: feeRateErrorReason });
         continue;
       }
 
-      const evalResult = evaluateListingProfitability({
-        sellingPrice: ctx.listing.price,
-        costRecord: ctx.latestCost,
-        effectiveFeeRate: feeRate,
-        listingCurrencyCode: ctx.listing.currencyCode,
-        productUnit: ctx.product.unit,
-      });
+      let evalResult;
+      try {
+        evalResult = evaluateListingProfitability({
+          sellingPrice: ctx.listing.price,
+          costRecord: ctx.latestCost,
+          effectiveFeeRate: feeRate,
+          listingCurrencyCode: ctx.listing.currencyCode,
+          productUnit: ctx.product.unit,
+        });
+      } catch (error) {
+        if (isAppError(error) && error.code === "COST_INCOMPLETE") {
+          this.sawIncompleteCost = true;
+          skipped.push({ listingId, productName: cleanName, reason: "COST_INCOMPLETE" });
+          continue;
+        }
+        if (
+          isAppError(error) &&
+          (error.code === "COST_INVALID" || error.code === "VALIDATION_ERROR")
+        ) {
+          this.sawStaleOrUnavailableData = true;
+          skipped.push({ listingId, productName: cleanName, reason: "COST_INVALID" });
+          continue;
+        }
+        throw error;
+      }
 
       this.sawMarginCalculation = true;
       if (evalResult.isEstimated) {
         this.sawEstimatedCost = true;
+      }
+      if (ctx.listing.freshness !== "FRESH") {
+        this.sawStaleOrUnavailableData = true;
       }
 
       this.registry.addIdr(evalResult.current.sellingPrice);
@@ -1039,6 +1105,19 @@ export class AgentToolExecutor {
       this.registry.addDecimalRatePercent(evalResult.effectiveFeeRate);
       this.registry.addDecimalRatePercent(evalResult.current.margin);
       this.registry.addInteger(ctx.latestCost.version);
+      this.registry.addInteger(ctx.listing.version);
+
+      const priceObservedAt = ctx.listing.observedAt ? ctx.listing.observedAt.toISOString() : null;
+      const monthlySalesUnits = ctx.latestMonthlySalesStat
+        ? formatScaledSalesUnits(ctx.latestMonthlySalesStat.unitsScaled)
+        : null;
+      registerNumericStringIntoRegistry(this.registry, monthlySalesUnits);
+      const salesPeriod = ctx.latestMonthlySalesStat
+        ? `${ctx.latestMonthlySalesStat.periodStart}..${ctx.latestMonthlySalesStat.periodEnd}`
+        : null;
+      const salesVolumeSource = ctx.latestMonthlySalesStat
+        ? ctx.latestMonthlySalesStat.source
+        : null;
 
       results.push({
         listingId,
@@ -1047,15 +1126,28 @@ export class AgentToolExecutor {
         variantLabel: ctx.listing.variantLabel
           ? sanitizeDisplayText(ctx.listing.variantLabel)
           : null,
+        connectionId: ctx.connection.id,
+        provider: ctx.connection.provider,
         connectionDisplayName: cleanConn,
+        currencyCode: evalResult.currencyCode,
         sellingPrice: formatIdrToString(evalResult.current.sellingPrice),
         unitCost: formatIdrToString(evalResult.fixedUnitCost),
         feeRate: formatDecimalRate(evalResult.effectiveFeeRate),
+        feeAmount: formatIdrToString(evalResult.current.feeAmount),
         contributionPerUnit: formatIdrToString(evalResult.current.contribution),
         margin: formatDecimalRate(evalResult.current.margin),
         breakEvenPrice: formatIdrToString(evalResult.breakEven.breakEvenPrice),
         costCompleteness: evalResult.costCompleteness,
+        isEstimated: evalResult.isEstimated,
+        assumptions: evalResult.assumptions,
         costVersion: ctx.latestCost.version,
+        snapshotVersion: ctx.listing.version,
+        priceObservedAt,
+        freshness: ctx.listing.freshness,
+        monthlySalesUnits,
+        salesPeriod,
+        salesVolumeSource,
+        asOf: priceObservedAt,
       });
 
       summaryLines.push(

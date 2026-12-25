@@ -32,6 +32,9 @@ export const ESTIMATED_COST_DISCLAIMER =
 export const INCOMPLETE_COST_DISCLAIMER =
   "Listing dengan biaya wajib belum lengkap (INCOMPLETE) dilewati dan tidak pernah dihitung sebagai biaya Rp0.";
 
+export const STALE_DATA_DISCLAIMER =
+  "Sebagian listing memiliki status kesegaran data non-FRESH (STALE/CONFLICT/UNKNOWN); lakukan sinkronisasi ulang sebelum membuat proposal perubahan harga.";
+
 export const PROPOSAL_DEFERRED_CORE09_DISCLAIMER =
   "Pembuatan draf proposal otomatis belum aktif pada fase ini (menunggu integrasi CORE-09); belum ada proposal atau perubahan harga eksternal yang dibuat.";
 
@@ -199,6 +202,25 @@ export class TrustedNumberRegistry {
 
   public addIdr(amount: IdrAmount): void {
     this.addInteger(amount);
+  }
+
+  public addDecimalString(raw: string): void {
+    const trimmed = raw.trim().replace(",", ".");
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      return;
+    }
+    const isNegative = trimmed.startsWith("-");
+    const unsigned = trimmed.replace(/^[+-]/, "");
+    const [intPart = "0", fracPart = ""] = unsigned.split(".");
+    const normalizedInt = intPart.replace(/^0+(?=\d)/, "");
+    const normalizedFrac = fracPart.replace(/0+$/, "");
+    const magnitude =
+      normalizedFrac.length > 0 ? `${normalizedInt}.${normalizedFrac}` : normalizedInt;
+    if (magnitude === "0") {
+      this.allowedTokens.add("0");
+      return;
+    }
+    this.allowedTokens.add(isNegative ? `-${magnitude}` : magnitude);
   }
 
   public addDecimalRatePercent(rate: DecimalRate): void {

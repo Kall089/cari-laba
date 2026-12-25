@@ -215,15 +215,21 @@ export {
   computeBreakEvenPrice,
   computeTargetMarginPrice,
   computeUnitContribution,
+  computeWeightedAggregateMargin,
   evaluateListingProfitability,
+  isMarginAtOrBelowThreshold,
+  isMarginBelowThreshold,
   type BreakEvenPriceResult,
   type ComputeBreakEvenPriceInput,
   type ComputeTargetMarginPriceInput,
   type ComputeUnitContributionInput,
+  type ComputeWeightedAggregateMarginInput,
   type EvaluateListingProfitabilityInput,
   type ListingProfitabilityEvaluation,
   type TargetMarginPriceResult,
   type UnitContributionResult,
+  type WeightedAggregateMarginItem,
+  type WeightedAggregateMarginResult,
 } from "./finance/profitability";
 
 export {

@@ -6,9 +6,11 @@ import {
   formatDecimalRate,
   formatIdrToString,
   formatNullableIdrToString,
+  formatScaledSalesUnits,
   formatUtcDayKey,
   isAppError,
   parseDecimalRate,
+  resolveAuthoritativeConnectionFeeRate,
   type AgentActivityReadPort,
   type AgentBudgetLedgerPort,
   type AgentCostConfigReadPort,
@@ -38,6 +40,7 @@ import {
   resolvePrismaClient,
   type PrismaClientOrTransaction,
 } from "../unit-of-work";
+import { parsePgNumericUnits } from "./recommendation-persistence-repository";
 import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function isConsentGranted(consentAt: Date | null, revokedAt: Date | null): boolean {
@@ -778,6 +781,9 @@ export class PrismaAgentToolReadRepository
     try {
       const resolvedConnId = await this.resolveConnectionFilterId(workspaceId, input.connectionId);
 
+      const desiredPeriodTokens =
+        input.period === "7d" ? ["7D", "WEEK", "7_DAYS"] : ["30D", "MONTH", "30_DAYS"];
+
       const listings = await this.prisma.marketplaceListing.findMany({
         where: {
           workspaceId,
@@ -790,6 +796,12 @@ export class PrismaAgentToolReadRepository
           product: { select: { id: true, name: true } },
           connection: { select: { id: true, displayName: true, provider: true } },
           salesStats: {
+            where: {
+              periodType: {
+                in: desiredPeriodTokens,
+                mode: "insensitive",
+              },
+            },
             orderBy: [{ periodEnd: "desc" }, { createdAt: "desc" }],
             take: 5,
           },
@@ -805,19 +817,25 @@ export class PrismaAgentToolReadRepository
         });
       }
 
-      const desiredPeriodTokens =
-        input.period === "7d" ? ["7D", "WEEK", "7_DAYS"] : ["30D", "MONTH", "30_DAYS"];
-
       let withDataCount = 0;
       const items: ListingSalesSummaryItem[] = listings.map((listing) => {
-        const matchedStat =
-          listing.salesStats.find((s) =>
-            desiredPeriodTokens.includes(s.periodType.toUpperCase()),
-          ) ??
-          (input.period === "30d" ? listing.salesStats[0] : undefined) ??
-          null;
+        let matchedStat: (typeof listing.salesStats)[number] | null = null;
+        let formattedUnitsSold: string | null = null;
 
-        if (matchedStat) {
+        for (const candidate of listing.salesStats) {
+          if (!desiredPeriodTokens.includes(candidate.periodType.trim().toUpperCase())) {
+            continue;
+          }
+          const unitsScaled = parsePgNumericUnits(candidate.units);
+          if (unitsScaled === null || unitsScaled < 0n) {
+            continue;
+          }
+          matchedStat = candidate;
+          formattedUnitsSold = formatScaledSalesUnits(unitsScaled);
+          break;
+        }
+
+        if (matchedStat && formattedUnitsSold !== null) {
           withDataCount += 1;
         }
 
@@ -829,7 +847,7 @@ export class PrismaAgentToolReadRepository
           connectionId: listing.connection.id,
           connectionDisplayName: listing.connection.displayName,
           provider: listing.connection.provider,
-          unitsSold: matchedStat ? matchedStat.units.toString() : null,
+          unitsSold: formattedUnitsSold,
           periodStart: matchedStat ? matchedStat.periodStart.toISOString().slice(0, 10) : null,
           periodEnd: matchedStat ? matchedStat.periodEnd.toISOString().slice(0, 10) : null,
           periodType: matchedStat ? matchedStat.periodType : null,
@@ -905,7 +923,20 @@ export class PrismaAgentToolReadRepository
       ) {
         for (const [k, v] of Object.entries(latestCost.assumptions as Record<string, unknown>)) {
           if (typeof v === "string") {
-            assumptionsRecord[k] = v;
+            const trimmed = v.trim();
+            if (trimmed.length > 0) {
+              assumptionsRecord[k] = trimmed;
+            }
+          } else if (Array.isArray(v)) {
+            const joined = v
+              .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+              .map((item) => item.trim())
+              .join("; ");
+            if (joined.length > 0) {
+              assumptionsRecord[k] = joined;
+            }
+          } else if (typeof v === "number" || typeof v === "boolean") {
+            assumptionsRecord[k] = String(v);
           }
         }
       }
@@ -933,15 +964,27 @@ export class PrismaAgentToolReadRepository
               createdAt: latestCost.createdAt.toISOString(),
             }
           : null,
-        listingConnections: product.listings.map((l) => ({
-          listingId: l.id,
-          connectionId: l.connection.id,
-          connectionDisplayName: l.connection.displayName,
-          provider: l.connection.provider,
-          feeRate: l.connection.feeRate
-            ? formatDecimalRate(parseDecimalRate(l.connection.feeRate.toFixed(6), "feeRate"))
-            : null,
-        })),
+        listingConnections: product.listings.map((l) => {
+          let validatedFeeRate: string | null = null;
+          if (l.connection.feeRate !== null) {
+            const resolved = resolveAuthoritativeConnectionFeeRate(
+              {
+                id: l.connection.id,
+                workspaceId,
+                feeRate: parseDecimalRate(l.connection.feeRate.toFixed(6), "connection.feeRate"),
+              },
+              workspaceId,
+            );
+            validatedFeeRate = formatDecimalRate(resolved);
+          }
+          return {
+            listingId: l.id,
+            connectionId: l.connection.id,
+            connectionDisplayName: l.connection.displayName,
+            provider: l.connection.provider,
+            feeRate: validatedFeeRate,
+          };
+        }),
       };
     } catch (error) {
       if (isAppError(error)) {

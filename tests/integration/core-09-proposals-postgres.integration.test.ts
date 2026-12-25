@@ -815,4 +815,98 @@ describe.skipIf(!RUN_PG_TESTS)("CORE-09 Proposals & Summary Live PostgreSQL 16 I
     expect(wsSummary.incompleteCostCount).toBeGreaterThanOrEqual(1); // Seeded Madu has incomplete cost
     expect(wsSummary.potensi).toBe("0");
   });
+
+  it("Phase B (REV-09 + OBS-05): enforces exact unrounded < 10% boundary in GET /api/summary lowMarginListingCount and skips corrupted non-IDR cost rows safely", async () => {
+    const h = createHandlers();
+
+    // Isolate Workspace A active listings by archiving seeded products first
+    await prisma.product.updateMany({
+      where: { workspaceId: actorA.workspaceId },
+      data: { status: "ARCHIVED" },
+    });
+
+    const conn = await prisma.marketplaceConnection.findFirstOrThrow({
+      where: { workspaceId: actorA.workspaceId, status: "CONNECTED" },
+    });
+    await prisma.marketplaceConnection.update({
+      where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: conn.id } },
+      data: { feeRate: "0.000000" },
+    });
+
+    const createBoundaryProduct = async (input: {
+      name: string;
+      price: bigint;
+      cogs: bigint;
+      currencyCode?: string;
+    }) => {
+      const product = await prisma.product.create({
+        data: {
+          workspaceId: actorA.workspaceId,
+          name: input.name,
+          unit: "pcs",
+          status: "ACTIVE",
+        },
+      });
+      await prisma.productCost.create({
+        data: {
+          workspaceId: actorA.workspaceId,
+          productId: product.id,
+          version: 1,
+          cogs: input.cogs,
+          completeness: "COMPLETE",
+          source: { cogs: "OWNER_INPUT" },
+          assumptions: {},
+          currencyCode: input.currencyCode ?? "IDR",
+          createdBy: actorA.userId,
+        },
+      });
+      await prisma.marketplaceListing.create({
+        data: {
+          workspaceId: actorA.workspaceId,
+          connectionId: conn.id,
+          productId: product.id,
+          externalListingId: `ext-${randomUUID()}`,
+          title: input.name,
+          price: input.price,
+          currencyCode: "IDR",
+          status: "ACTIVE",
+          freshness: "FRESH",
+          version: 1,
+        },
+      });
+    };
+
+    // 1) Exact 9.9999666...% (rounds to 0.100000 in NUMERIC(9,6) but strictly < 10%) -> MUST COUNT
+    await createBoundaryProduct({
+      name: "Strictly Below 10%",
+      price: 3_000_000n,
+      cogs: 2_700_001n,
+    });
+    // 2) Exact 10.000000% -> MUST NOT COUNT (ADR-010 strict < 10%)
+    await createBoundaryProduct({
+      name: "Exact 10%",
+      price: 100_000n,
+      cogs: 90_000n,
+    });
+    // 3) Exact 10.0000333...% (rounds to 0.100000 in NUMERIC(9,6) and > 10%) -> MUST NOT COUNT
+    await createBoundaryProduct({
+      name: "Strictly Above 10%",
+      price: 3_000_000n,
+      cogs: 2_699_999n,
+    });
+    // 4) Corrupted non-IDR cost row -> MUST NOT 500 GET /api/summary (OBS-05)
+    await createBoundaryProduct({
+      name: "Corrupt USD Cost",
+      price: 100_000n,
+      cogs: 95_000n,
+      currencyCode: "USD",
+    });
+
+    const summaryRes = await h.getSummary(
+      new Request(`${ORIGIN}/api/summary`, { headers: makeHeaders(SESSION_TOKEN_A) }),
+    );
+    expect(summaryRes.status).toBe(200);
+    const summary = summaryResponseDtoSchema.parse(await summaryRes.json());
+    expect(summary.lowMarginListingCount).toBe(1);
+  });
 });
