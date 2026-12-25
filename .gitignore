@@ -115,3 +115,14 @@ Thumbs.db
 !.vscode/extensions.json
 *.swp
 *.swo
+
+# Graphify generated artifacts
+graphify-out/
+
+# Graphify local cache and metadata
+.graphify_analysis.json
+.graphify_build.json
+.graphify_labels.json
+.graphify_labels.json.sig
+.graphify_partition_cache.json
+.graphify_root
