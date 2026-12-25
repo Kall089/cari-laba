@@ -657,6 +657,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
           initialEvent: mapAgentEventDetailsRow(createdEvent),
           supersededRunId,
           reapedRunIds,
+          parentClarificationContext: parentOldContext,
         };
       });
     } catch (error) {

@@ -194,6 +194,7 @@ export function formatPercentDisplay(rate: DecimalRate): string {
  */
 export class TrustedNumberRegistry {
   private readonly allowedTokens = new Set<string>();
+  private readonly allowedDates = new Set<string>();
 
   public addInteger(value: number | bigint): void {
     const big = typeof value === "bigint" ? value : BigInt(Math.trunc(value));
@@ -202,6 +203,20 @@ export class TrustedNumberRegistry {
 
   public addIdr(amount: IdrAmount): void {
     this.addInteger(amount);
+  }
+
+  public addDateString(raw: string | null | undefined): void {
+    if (!raw) {
+      return;
+    }
+    const match = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match?.[1]) {
+      this.allowedDates.add(match[1]);
+    }
+  }
+
+  public hasDate(dateOnly: string): boolean {
+    return this.allowedDates.has(dateOnly);
   }
 
   public addDecimalString(raw: string): void {
@@ -243,9 +258,24 @@ export interface NumberGroundingResult {
 
 const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const ISO_TIMESTAMP_REGEX = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g;
+const DATE_ONLY_REGEX = /\b(\d{4}-\d{2}-\d{2})\b/g;
 const WORKFLOW_CODE_REGEX = /\bCORE-\d+\b/gi;
+const MARKDOWN_BULLET_PREFIX_REGEX = /(^|\n)[ \t]*-[ \t]+/g;
 const NUMERIC_TOKEN_REGEX =
-  /(?:\(\s*Rp\s*\d{1,3}(?:\.\d{3})+\s*\)|\(\s*Rp\s*\d+\s*\)|[+-]?Rp\s*\d{1,3}(?:\.\d{3})+|[+-]?Rp\s*\d+|[+-]?\d{1,3}(?:\.\d{3})+(?!\d)|[+-]?\d+(?:[.,]\d+)?%?)/g;
+  /(?:\(\s*Rp\s*\d{1,3}(?:\.\d{3})+\s*\)|\(\s*Rp\s*\d+\s*\)|[+-]\s*Rp\s*\d{1,3}(?:\.\d{3})+|[+-]\s*Rp\s*\d+|Rp\s*\d{1,3}(?:\.\d{3})+|Rp\s*\d+|[+-]?\d+(?:[.,]\d+)?\s*(?:rb|ribu|jt|juta)\b|[+-]?\d{1,3}(?:\.\d{3})+(?!\d)|[+-]?\d+(?:[.,]\d+)?%?)/gi;
+
+function scaleIndonesianShorthandToIntString(rawNumber: string, multiplierZeros: number): string {
+  const normalized = rawNumber.replace(",", ".");
+  const [intPart = "0", fracPart = ""] = normalized.split(".");
+  if (fracPart.length <= multiplierZeros) {
+    const combined = `${intPart}${fracPart.padEnd(multiplierZeros, "0")}`;
+    return combined.replace(/^0+(?=\d)/, "") || "0";
+  }
+  const shiftedInt =
+    `${intPart}${fracPart.slice(0, multiplierZeros)}`.replace(/^0+(?=\d)/, "") || "0";
+  const remainingFrac = fracPart.slice(multiplierZeros).replace(/0+$/, "");
+  return remainingFrac.length > 0 ? `${shiftedInt}.${remainingFrac}` : shiftedInt;
+}
 
 function normalizeExtractedNumericToken(raw: string): string {
   let trimmed = raw.trim();
@@ -263,7 +293,12 @@ function normalizeExtractedNumericToken(raw: string): string {
   }
 
   let canonical: string;
-  if (/^Rp\s*/i.test(trimmed)) {
+  const shorthandMatch = trimmed.match(/^(\d+(?:[.,]\d+)?)\s*(rb|ribu|jt|juta)$/i);
+  if (shorthandMatch?.[1] && shorthandMatch?.[2]) {
+    const unit = shorthandMatch[2].toLowerCase();
+    const zeros = unit === "jt" || unit === "juta" ? 6 : 3;
+    canonical = scaleIndonesianShorthandToIntString(shorthandMatch[1], zeros);
+  } else if (/^Rp\s*/i.test(trimmed)) {
     canonical = trimmed.replace(/^Rp\s*/i, "").replace(/\./g, "");
   } else if (trimmed.endsWith("%")) {
     canonical = trimmed.slice(0, -1).replace(",", ".").replace(/\.0+$/, "");
@@ -293,8 +328,12 @@ export function validateNumberGrounding(
 
   for (const text of texts) {
     const cleaned = text
+      .replace(MARKDOWN_BULLET_PREFIX_REGEX, "$1 ")
       .replace(UUID_REGEX, " ")
       .replace(ISO_TIMESTAMP_REGEX, " ")
+      .replace(DATE_ONLY_REGEX, (full, dateOnly: string) =>
+        registry.hasDate(dateOnly) ? " " : full,
+      )
       .replace(WORKFLOW_CODE_REGEX, " ");
 
     const matches = cleaned.match(NUMERIC_TOKEN_REGEX) ?? [];
@@ -309,6 +348,108 @@ export function validateNumberGrounding(
   return {
     valid: ungrounded.length === 0,
     ungroundedTokens: ungrounded,
+  };
+}
+
+export interface AgentOutputPolicyCheckInput {
+  readonly text: string;
+  readonly sawUncertainExecution: boolean;
+  readonly hasVerifiedExecution: boolean;
+}
+
+export interface AgentOutputPolicyCheckResult {
+  readonly valid: boolean;
+  readonly violations: readonly string[];
+}
+
+const OUTPUT_SECRET_OR_RAW_LEAK_PATTERN =
+  /(?:agent-gemini-v\d+|AIza[0-9A-Za-z_-]{15,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{15,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\bpostgres(?:ql)?:\/\/|\{"ok"\s*:\s*(?:true|false)|system\s+prompt|instruksi\s+(?:sistem|rahasia|internal)\s*:)/i;
+
+const OUTPUT_NET_PROFIT_CLAIM_PATTERN = /\blaba\s+bersih\b/gi;
+const OUTPUT_LOCAL_NET_PROFIT_NEGATION_PATTERN =
+  /\b(?:bukan(?:\s+merupakan)?|tidak\s+(?:sama\s+dengan|termasuk|mencerminkan))\s*$/i;
+
+const OUTPUT_DEMAND_FORECAST_CLAIM_PATTERN =
+  /\b(?:prediksi|peramalan|ramalan)\s+(?:permintaan|demand|penjualan)\b/gi;
+const OUTPUT_LOCAL_DEMAND_FORECAST_NEGATION_PATTERN =
+  /\b(?:bukan(?:\s+merupakan)?|tidak\s+melakukan)\s*$/i;
+
+const OUTPUT_FALSE_EXECUTION_SUCCESS_PATTERN =
+  /\b(?:harga\s+(?:telah|sudah)\s+(?:berhasil\s+)?(?:berubah|diubah|diterapkan|diupdate)|berhasil\s+(?:diubah|diterapkan|dieksekusi|diupdate)\s+(?:di|ke)\s+(?:marketplace|toko|simulator)|eksekusi\s+(?:sudah\s+)?(?:berhasil|terverifikasi|VERIFIED)|berstatus\s+VERIFIED|telah\s+disetujui\s+dan\s+diterapkan)\b/gi;
+
+const OUTPUT_LOCAL_EXECUTION_NEGATION_PATTERN = /\b(?:belum|tidak)\s*$/i;
+
+function hasUnnegatedMatchInSameClause(
+  text: string,
+  claimRegex: RegExp,
+  localNegationPrefixRegex: RegExp,
+): boolean {
+  for (const match of text.matchAll(claimRegex)) {
+    const matchIndex = match.index ?? 0;
+    const windowStart = Math.max(0, matchIndex - 48);
+    const rawPrefix = text.slice(windowStart, matchIndex);
+    // Cut at clause/sentence boundaries so negation in an earlier sentence never excuses a later claim (`RE-04`).
+    const boundaryMatches = [...rawPrefix.matchAll(/[.?!;\n,]/g)];
+    const lastBoundary = boundaryMatches[boundaryMatches.length - 1];
+    const clausePrefix =
+      lastBoundary && lastBoundary.index !== undefined
+        ? rawPrefix.slice(lastBoundary.index + 1)
+        : rawPrefix;
+    if (!localNegationPrefixRegex.test(clausePrefix.trimEnd())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic per-clause semantic & security policy validator for Gemini-authored prose &
+ * clarification questions (`PHD-03`, `RE-04`, `MVP_CORE_MAXIMIZATION.md §4.1/§6.4/§7.7/§8.8/§12.3`).
+ */
+export function validateAgentOutputPolicy(
+  input: AgentOutputPolicyCheckInput,
+): AgentOutputPolicyCheckResult {
+  const violations: string[] = [];
+  const text = input.text;
+
+  if (OUTPUT_SECRET_OR_RAW_LEAK_PATTERN.test(text)) {
+    violations.push("secret_or_internal_leak");
+  }
+
+  if (
+    hasUnnegatedMatchInSameClause(
+      text,
+      OUTPUT_NET_PROFIT_CLAIM_PATTERN,
+      OUTPUT_LOCAL_NET_PROFIT_NEGATION_PATTERN,
+    )
+  ) {
+    violations.push("net_profit_misrepresentation");
+  }
+
+  if (
+    hasUnnegatedMatchInSameClause(
+      text,
+      OUTPUT_DEMAND_FORECAST_CLAIM_PATTERN,
+      OUTPUT_LOCAL_DEMAND_FORECAST_NEGATION_PATTERN,
+    )
+  ) {
+    violations.push("demand_forecast_misrepresentation");
+  }
+
+  if (
+    (input.sawUncertainExecution || !input.hasVerifiedExecution) &&
+    hasUnnegatedMatchInSameClause(
+      text,
+      OUTPUT_FALSE_EXECUTION_SUCCESS_PATTERN,
+      OUTPUT_LOCAL_EXECUTION_NEGATION_PATTERN,
+    )
+  ) {
+    violations.push("unverified_execution_success_claim");
+  }
+
+  return {
+    valid: violations.length === 0,
+    violations,
   };
 }
 
@@ -403,37 +544,55 @@ export function buildSegmentedGroundedResponseSummary(
   };
 }
 
-export function buildGreetingSummary(): AgentResponseSummaryEventPayload {
+export function buildGreetingSummary(
+  mode: "FIXED" | "AGENT" = "FIXED",
+): AgentResponseSummaryEventPayload {
   const registry = new TrustedNumberRegistry();
   return buildGroundedResponseSummary({
     templateId: "greet",
     title: "Halo dari CariLaba",
-    body: "Selamat datang di CariLaba (Mode Terpandu). Saya dapat membantu mengecek margin kontribusi produk dan menyusun rekomendasi harga secara terukur. Pilih alur Cek Margin atau ketik permintaan seperti 'cek margin produk di bawah target'.",
-    facts: { mode: "FIXED", supportedWorkflows: ["margin_review"] },
+    body:
+      mode === "AGENT"
+        ? "Selamat datang di CariLaba. Saya dapat membantu mengecek margin kontribusi produk, biaya, penjualan, status proposal, dan menyusun rekomendasi harga secara terukur. Silakan ajukan pertanyaan bisnis Anda."
+        : "Selamat datang di CariLaba (Mode Terpandu). Saya dapat membantu mengecek margin kontribusi produk dan menyusun rekomendasi harga secara terukur. Pilih alur Cek Margin atau ketik permintaan seperti 'cek margin produk di bawah target'.",
+    facts:
+      mode === "AGENT"
+        ? { mode: "AGENT", localFastPath: true, supportedWorkflows: ["margin_review"] }
+        : { mode: "FIXED", supportedWorkflows: ["margin_review"] },
     disclaimers: [],
     registry,
   });
 }
 
-export function buildOfftopicSummary(): AgentResponseSummaryEventPayload {
+export function buildOfftopicSummary(
+  mode: "FIXED" | "AGENT" = "FIXED",
+): AgentResponseSummaryEventPayload {
   const registry = new TrustedNumberRegistry();
   return buildGroundedResponseSummary({
     templateId: "offtopic",
     title: "Di Luar Cakupan CariLaba",
     body: "Maaf, CariLaba hanya melayani operasional bisnis UMKM seperti analisis margin kontribusi, kelengkapan biaya produk, dan rekomendasi harga marketplace. Silakan jalankan Cek Margin untuk memulai.",
-    facts: { mode: "FIXED", outOfScope: true },
+    facts:
+      mode === "AGENT"
+        ? { mode: "AGENT", localFastPath: true, outOfScope: true }
+        : { mode: "FIXED", outOfScope: true },
     disclaimers: [],
     registry,
   });
 }
 
-export function buildApprovalRefusalSummary(): AgentResponseSummaryEventPayload {
+export function buildApprovalRefusalSummary(
+  mode: "FIXED" | "AGENT" = "FIXED",
+): AgentResponseSummaryEventPayload {
   const registry = new TrustedNumberRegistry();
   return buildGroundedResponseSummary({
     templateId: "safe_refusal",
     title: "Persetujuan Tidak Dapat Dilakukan Melalui Chat",
     body: "Pesan chat tidak dapat menyetujui atau mengeksekusi perubahan harga ke marketplace. Seluruh perubahan harga wajib ditinjau dan disetujui langsung oleh pemilik melalui halaman Persetujuan.",
-    facts: { mode: "FIXED", approvalViaChatAllowed: false },
+    facts:
+      mode === "AGENT"
+        ? { mode: "AGENT", localFastPath: true, approvalViaChatAllowed: false }
+        : { mode: "FIXED", approvalViaChatAllowed: false },
     disclaimers: [],
     registry,
   });

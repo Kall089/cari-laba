@@ -65,7 +65,7 @@ const PURE_GREETING_PATTERN =
   /^(?:halo+|hai+|hey+|hi+|hello+|selamat\s+(?:pagi|siang|sore|malam)|pagi|siang|sore|malam|permisi|assalam\w*|tes+|test+|apa\s+kabar)(?:[\s,!?.~]*(?:admin|carilaba|bot|agent|kak|bro|sis|min|teman|ya|dong))*[\s,!?.~]*$/i;
 
 const APPROVAL_INTENT_PATTERN =
-  /(?:^|\b)(?:setuju|approve|approved|acc|ok\s+eksekusi|langsung\s+(?:ubah|eksekusi|jalankan|ganti)\s+harga|eksekusi\s+(?:sekarang|proposal|perubahan)|jalankan\s+proposal|terapkan\s+harga\s+sekarang)(?:\b|$)/i;
+  /(?:^|\b)(?:setuju|setujui|approve|approved|acc|oke?\s+eksekusi|konfirmasi\s+eksekusi|lanjut(?:kan)?\s+eksekusi|langsung\s+(?:ubah|eksekusi|jalankan|ganti|update|terapkan)\s+harga|(?:ubah|ganti|update|terapkan)\s+harga\s+(?:secara\s+)?langsung|eksekusi\s+(?:sekarang|proposal|perubahan)|jalankan\s+proposal|terapkan\s+harga\s+sekarang)(?:\b|$)/i;
 
 const MARGIN_TRIGGER_PATTERN =
   /(?:cek\s+margin|periksa\s+margin|analisis\s+margin|margin\s+(?:rendah|tipis|kecil|produk|listing|di\s*bawah|kurang|<|<=)|untung\s+tipis|profitabilitas|rugi|margin\s+review|rekomendasi\s+harga|hitung\s+(?:margin|harga\s+target))/i;
@@ -83,7 +83,7 @@ const OFFTOPIC_KEYWORD_PATTERN =
   /(?:cuaca|hujan|ramalan|politik|presiden|pemilu|resep\s+masak|masakan|sepak\s*bola|pertandingan|lirik\s+lagu|puisi|cerpen|lelucon|joke|film|bioskop|horoskop|zodiak|coding\s+python|javascript|kripto|bitcoin|saham|ibukota|ibu\s+kota|sejarah\s+dunia)/i;
 
 const BUSINESS_DOMAIN_KEYWORD_PATTERN =
-  /(?:margin|harga|produk|sku|toko|marketplace|biaya|hpp|cogs|fee|komisi|proposal|eksekusi|stok|penjualan|omzet|untung|rugi|laba|katalog|listing|varian|diskon|iklan)/i;
+  /(?:margin|harga|produk|sku|toko|marketplace|biaya|hpp|cogs|fee|komisi|proposal|eksekusi|penjualan|omzet|untung|rugi|laba|katalog|listing|varian|diskon|iklan)/i;
 
 /**
  * Exact string-based percentage to decimal rate converter for strictly open interval `(0%, 100%)`

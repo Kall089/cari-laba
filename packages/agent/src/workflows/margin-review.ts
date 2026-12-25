@@ -1111,6 +1111,9 @@ export async function executeFixedWorkflow(
     if (incompleteCount > 0) {
       disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
     }
+    if (staleListingCount > 0) {
+      disclaimers.push(STALE_DATA_DISCLAIMER);
+    }
 
     const skipDisclosure = buildSkipDisclosureNote({
       incompleteCount,
@@ -1316,6 +1319,12 @@ export async function executeFixedWorkflow(
     ];
     if (proposalEligibleItems.some((i) => i.recommendation.costCompleteness === "ESTIMATED")) {
       disclaimers.push(ESTIMATED_COST_DISCLAIMER);
+    }
+    if (incompleteCount > 0) {
+      disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
+    }
+    if (staleListingCount > 0) {
+      disclaimers.push(STALE_DATA_DISCLAIMER);
     }
 
     const noopSuffix =

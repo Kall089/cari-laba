@@ -1,16 +1,24 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
   AppError,
-  canManualRetryExecution,
-  deriveProposalExecutionOutcome,
+  computeActivityFilterFingerprint,
+  computeExecutionCanRetry,
+  decodeActivityCursor,
+  deriveProposalAggregateStatus,
+  encodeActivityCursor,
   formatDecimalRate,
   formatIdrToString,
   formatNullableIdrToString,
+  formatSanitizedActivitySummary,
   formatScaledSalesUnits,
   formatUtcDayKey,
   isAppError,
+  MAX_EXECUTION_ATTEMPTS,
   parseDecimalRate,
   resolveAuthoritativeConnectionFeeRate,
+  resolveEffectiveProposalStatus,
+  type ActivityCursorData,
+  type ActivityQueryFilters,
   type AgentActivityReadPort,
   type AgentBudgetLedgerPort,
   type AgentCostConfigReadPort,
@@ -40,6 +48,7 @@ import {
   resolvePrismaClient,
   type PrismaClientOrTransaction,
 } from "../unit-of-work";
+import { PrismaActivityRepository } from "./activity-repository";
 import { parsePgNumericUnits } from "./recommendation-persistence-repository";
 import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
@@ -217,80 +226,88 @@ export class PrismaAgentBudgetLedgerRepository implements AgentBudgetLedgerPort 
     this.prisma = prisma;
   }
 
-  public async consumeDailyPaidRunSlot(input: {
-    readonly billingProject: string;
-    readonly dailyCap: number;
-    readonly now: Date;
-  }): Promise<DailyPaidRunSlotResult> {
+  public async consumeDailyPaidRunSlot(
+    input: {
+      readonly billingProject: string;
+      readonly dailyCap: number;
+      readonly now: Date;
+    },
+    tx?: TransactionScope,
+  ): Promise<DailyPaidRunSlotResult> {
     const cap = Math.max(1, Math.trunc(input.dailyCap));
     const dayKey = formatUtcDayKey(input.now);
     const windowStart = new Date(`${dayKey}T00:00:00.000Z`);
     const expiresAt = new Date(windowStart.getTime() + 24 * 60 * 60 * 1000);
     const key = `gemini:daily:${input.billingProject}:${dayKey}`;
 
-    try {
-      return await this.prisma.$transaction(async (client) => {
-        await client.$executeRaw`
-          INSERT INTO rate_limits (key, window_start, count, expires_at, updated_at)
-          VALUES (${key}, ${windowStart}, 0, ${expiresAt}, ${input.now})
-          ON CONFLICT (key, window_start) DO NOTHING
-        `;
+    const runWork = async (client: PrismaClientOrTransaction): Promise<DailyPaidRunSlotResult> => {
+      await client.$executeRaw`
+        INSERT INTO rate_limits (key, window_start, count, expires_at, updated_at)
+        VALUES (${key}, ${windowStart}, 0, ${expiresAt}, ${input.now})
+        ON CONFLICT (key, window_start) DO NOTHING
+      `;
 
-        const locked = await client.$queryRaw<LockedDailyRateRow[]>`
-          SELECT count, expires_at
-          FROM rate_limits
-          WHERE key = ${key}
-            AND window_start = ${windowStart}
-          FOR UPDATE
-        `;
-        const row = locked[0];
-        if (!row) {
-          throw new AppError({
-            code: "INTERNAL_ERROR",
-            message: "Gagal membaca kuota harian Gemini.",
-          });
-        }
-
-        const currentCount = Number(row.count);
-        const effectiveExpiresAt =
-          row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at);
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((effectiveExpiresAt.getTime() - input.now.getTime()) / 1000),
-        );
-
-        if (currentCount >= cap) {
-          return {
-            allowed: false,
-            count: currentCount,
-            limit: cap,
-            retryAfterSeconds,
-            dayKey,
-          };
-        }
-
-        const nextCount = currentCount + 1;
-        await client.rateLimit.update({
-          where: {
-            key_windowStart: {
-              key,
-              windowStart,
-            },
-          },
-          data: {
-            count: nextCount,
-            updatedAt: input.now,
-          },
+      const locked = await client.$queryRaw<LockedDailyRateRow[]>`
+        SELECT count, expires_at
+        FROM rate_limits
+        WHERE key = ${key}
+          AND window_start = ${windowStart}
+        FOR UPDATE
+      `;
+      const row = locked[0];
+      if (!row) {
+        throw new AppError({
+          code: "INTERNAL_ERROR",
+          message: "Gagal membaca kuota harian Gemini.",
         });
+      }
 
+      const currentCount = Number(row.count);
+      const effectiveExpiresAt =
+        row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at);
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((effectiveExpiresAt.getTime() - input.now.getTime()) / 1000),
+      );
+
+      if (currentCount >= cap) {
         return {
-          allowed: true,
-          count: nextCount,
+          allowed: false,
+          count: currentCount,
           limit: cap,
-          retryAfterSeconds: 0,
+          retryAfterSeconds,
           dayKey,
         };
-      }, DEFAULT_TX_OPTIONS);
+      }
+
+      const nextCount = currentCount + 1;
+      await client.rateLimit.update({
+        where: {
+          key_windowStart: {
+            key,
+            windowStart,
+          },
+        },
+        data: {
+          count: nextCount,
+          updatedAt: input.now,
+        },
+      });
+
+      return {
+        allowed: true,
+        count: nextCount,
+        limit: cap,
+        retryAfterSeconds: 0,
+        dayKey,
+      };
+    };
+
+    try {
+      if (tx) {
+        return await runWork(resolvePrismaClient(this.prisma, tx));
+      }
+      return await this.prisma.$transaction((client) => runWork(client), DEFAULT_TX_OPTIONS);
     } catch (error) {
       if (isAppError(error)) {
         throw error;
@@ -690,31 +707,6 @@ export class PrismaAgentBudgetLedgerRepository implements AgentBudgetLedgerPort 
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function summarizeAuditEvent(event: string, entityType: string | null): string {
-  switch (event) {
-    case "AGENT_RUN_STARTED":
-      return "Proses analisis Agent dimulai.";
-    case "AGENT_RUN_COMPLETED":
-      return "Proses analisis Agent selesai.";
-    case "AGENT_RUN_WAITING_CLARIFICATION":
-      return "Agent menunggu klarifikasi cakupan atau produk dari pemilik.";
-    case "AGENT_RUN_FAILED":
-      return "Proses analisis Agent dihentikan karena kendala atau batas kebijakan.";
-    case "GEMINI_CONSENT_GRANTED":
-      return "Persetujuan pemrosesan AI (Gemini) diaktifkan oleh pemilik.";
-    case "GEMINI_CONSENT_REVOKED":
-      return "Persetujuan pemrosesan AI (Gemini) dicabut oleh pemilik.";
-    case "PRODUCT_COST_UPDATED":
-      return "Konfigurasi biaya produk diperbarui.";
-    case "PRICE_RECOMMENDATIONS_CREATED":
-      return "Rekomendasi harga deterministik dibuat dan disimpan.";
-    case "CATALOG_SYNCED":
-      return "Sinkronisasi katalog koneksi marketplace selesai.";
-    default:
-      return entityType ? `Aktivitas ${event} pada ${entityType}.` : `Aktivitas ${event}.`;
-  }
-}
-
 /**
  * Tenant-scoped read adapter for CORE-08 Agent tools (`get_sales_summary`, `get_cost_config`,
  * `propose_price_change` validation, `get_proposal_status`, and `get_activity`).
@@ -727,9 +719,11 @@ export class PrismaAgentToolReadRepository
     AgentActivityReadPort
 {
   private readonly prisma: PrismaClient;
+  private readonly activityRepo: PrismaActivityRepository;
 
   constructor(prisma: PrismaClient) {
     this.prisma = prisma;
+    this.activityRepo = new PrismaActivityRepository(prisma);
   }
 
   private async resolveConnectionFilterId(
@@ -807,10 +801,13 @@ export class PrismaAgentToolReadRepository
           },
         },
         orderBy: [{ productId: "asc" }, { id: "asc" }],
-        take: 50,
+        take: 51,
       });
 
-      if (input.listingIds && listings.length !== input.listingIds.length) {
+      const truncated = listings.length > 50;
+      const boundedListings = truncated ? listings.slice(0, 50) : listings;
+
+      if (input.listingIds && boundedListings.length !== input.listingIds.length) {
         throw new AppError({
           code: "NOT_FOUND",
           message: "Satu atau lebih listing penjualan tidak ditemukan pada workspace ini.",
@@ -818,7 +815,7 @@ export class PrismaAgentToolReadRepository
       }
 
       let withDataCount = 0;
-      const items: ListingSalesSummaryItem[] = listings.map((listing) => {
+      const items: ListingSalesSummaryItem[] = boundedListings.map((listing) => {
         let matchedStat: (typeof listing.salesStats)[number] | null = null;
         let formattedUnitsSold: string | null = null;
 
@@ -826,8 +823,13 @@ export class PrismaAgentToolReadRepository
           if (!desiredPeriodTokens.includes(candidate.periodType.trim().toUpperCase())) {
             continue;
           }
-          const unitsScaled = parsePgNumericUnits(candidate.units);
-          if (unitsScaled === null || unitsScaled < 0n) {
+          let unitsScaled: bigint;
+          try {
+            unitsScaled = parsePgNumericUnits(candidate.units);
+          } catch {
+            continue;
+          }
+          if (unitsScaled < 0n) {
             continue;
           }
           matchedStat = candidate;
@@ -854,6 +856,9 @@ export class PrismaAgentToolReadRepository
           source: matchedStat ? matchedStat.source : null,
           observedAt: matchedStat?.observedAt ? matchedStat.observedAt.toISOString() : null,
           freshness: listing.freshness,
+          isEstimated: matchedStat
+            ? matchedStat.source.trim().toUpperCase().includes("ESTIMATE")
+            : false,
         };
       });
 
@@ -867,6 +872,7 @@ export class PrismaAgentToolReadRepository
       return {
         period: input.period,
         coverageStatus,
+        truncated,
         items,
       };
     } catch (error) {
@@ -904,7 +910,7 @@ export class PrismaAgentToolReadRepository
               },
             },
             orderBy: [{ connectionId: "asc" }, { id: "asc" }],
-            take: 20,
+            take: 21,
           },
         },
       });
@@ -913,7 +919,16 @@ export class PrismaAgentToolReadRepository
         return null;
       }
 
+      const hasMoreListings = product.listings.length > 20;
+      const boundedProductListings = hasMoreListings
+        ? product.listings.slice(0, 20)
+        : product.listings;
+
       const latestCost = product.costs[0] ?? null;
+      const missingRequiredFields: string[] = [];
+      if (!latestCost || latestCost.cogs === null || latestCost.cogs <= 0n) {
+        missingRequiredFields.push("cogs");
+      }
       const assumptionsRecord: Record<string, string> = {};
       if (
         latestCost &&
@@ -948,6 +963,8 @@ export class PrismaAgentToolReadRepository
         unit: product.unit,
         costCompleteness: latestCost ? latestCost.completeness : "INCOMPLETE",
         costVersion: latestCost ? latestCost.version : null,
+        missingRequiredFields,
+        hasMoreListings,
         cost: latestCost
           ? {
               cogs: formatNullableIdrToString(latestCost.cogs),
@@ -964,7 +981,7 @@ export class PrismaAgentToolReadRepository
               createdAt: latestCost.createdAt.toISOString(),
             }
           : null,
-        listingConnections: product.listings.map((l) => {
+        listingConnections: boundedProductListings.map((l) => {
           let validatedFeeRate: string | null = null;
           if (l.connection.feeRate !== null) {
             const resolved = resolveAuthoritativeConnectionFeeRate(
@@ -1063,18 +1080,27 @@ export class PrismaAgentToolReadRepository
         return null;
       }
 
+      const effectiveStatus = resolveEffectiveProposalStatus(
+        proposal.status,
+        proposal.expiresAt,
+        now,
+      );
+
       const executionDtos = proposal.executions.map((exec) => {
         const retryEligible =
-          exec.retryDisabledAt === null &&
-          exec.resetEpoch === proposal.workspace.resetEpoch &&
           !exec.listing.requiresReconciliation &&
-          canManualRetryExecution({
-            status: exec.status,
-            canRetry: exec.canRetry,
-            attempts: exec.attempts,
-            executeBy: exec.executeBy,
+          computeExecutionCanRetry(
+            {
+              status: exec.status,
+              canRetry: exec.canRetry,
+              attempts: exec.attempts,
+              maxAttempts: MAX_EXECUTION_ATTEMPTS,
+              retryDisabledAt: exec.retryDisabledAt,
+              executeBy: exec.executeBy,
+            },
+            exec.resetEpoch === proposal.workspace.resetEpoch,
             now,
-          });
+          );
 
         return {
           executionId: exec.id,
@@ -1087,18 +1113,21 @@ export class PrismaAgentToolReadRepository
           readBackPrice: formatNullableIdrToString(exec.readBackPrice),
           readBackAt: exec.readBackAt ? exec.readBackAt.toISOString() : null,
           lastErrorCode: exec.lastErrorCode,
+          unknownAt: exec.unknownAt ? exec.unknownAt.toISOString() : null,
+          verifyBy: exec.verifyBy ? exec.verifyBy.toISOString() : null,
+          requiresReconciliation: exec.listing.requiresReconciliation,
         };
       });
 
       const derivedOutcome =
         proposal.executions.length > 0
-          ? deriveProposalExecutionOutcome(proposal.executions.map((e) => e.status))
+          ? deriveProposalAggregateStatus(effectiveStatus, proposal.executions)
           : null;
 
       return {
         proposalId: proposal.id,
         version: proposal.version,
-        status: proposal.status,
+        status: effectiveStatus,
         expiresAt: proposal.expiresAt.toISOString(),
         itemCount: proposal.items.length,
         derivedExecutionOutcome: derivedOutcome,
@@ -1133,54 +1162,100 @@ export class PrismaAgentToolReadRepository
     readonly hasMore: boolean;
   }> {
     const safeLimit = Math.min(Math.max(1, Math.trunc(filter.limit)), 50);
+    const activityFilters: ActivityQueryFilters = {
+      entityType: null,
+      entityId: null,
+      proposalId: filter.proposalId ?? null,
+      executionId: null,
+      agentRunId: null,
+      resetEpoch: null,
+    };
+    const filterFingerprint = computeActivityFilterFingerprint(activityFilters);
+
     try {
+      let parsedCursor: ActivityCursorData | null = null;
       if (filter.cursor) {
-        const cursorRow = await this.prisma.auditLog.findUnique({
-          where: { id: filter.cursor },
-          select: { workspaceId: true },
-        });
-        if (!cursorRow || cursorRow.workspaceId !== workspaceId) {
-          throw new AppError({
-            code: "VALIDATION_ERROR",
-            message: "Cursor riwayat aktivitas tidak valid.",
-            details: [{ field: "cursor", issue: "invalid_cursor" }],
+        if (UUID_REGEX.test(filter.cursor)) {
+          // Backward-compatible legacy UUID cursor support, strictly tenant-scoped & filter-checked.
+          const cursorRow = await this.prisma.auditLog.findUnique({
+            where: { id: filter.cursor },
+            select: { id: true, workspaceId: true, proposalId: true, createdAt: true },
           });
+          if (
+            !cursorRow ||
+            cursorRow.workspaceId !== workspaceId ||
+            (filter.proposalId && cursorRow.proposalId !== filter.proposalId)
+          ) {
+            throw new AppError({
+              code: "VALIDATION_ERROR",
+              message: "Cursor riwayat aktivitas tidak valid.",
+              details: [{ field: "cursor", issue: "invalid_cursor" }],
+            });
+          }
+          parsedCursor = {
+            workspaceId,
+            createdAt: cursorRow.createdAt,
+            id: cursorRow.id,
+            filterFingerprint,
+          };
+        } else {
+          parsedCursor = decodeActivityCursor(filter.cursor, workspaceId, filterFingerprint);
         }
       }
 
-      const rows = await this.prisma.auditLog.findMany({
-        where: {
-          workspaceId,
-          ...(filter.proposalId ? { proposalId: filter.proposalId } : {}),
-        },
-        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-        take: safeLimit + 1,
-        ...(filter.cursor
-          ? {
-              cursor: { id: filter.cursor },
-              skip: 1,
-            }
-          : {}),
+      const page = await this.activityRepo.listActivity({
+        workspaceId,
+        filters: activityFilters,
+        cursor: parsedCursor,
+        limit: safeLimit,
       });
 
-      const hasMore = rows.length > safeLimit;
-      const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
-      const nextCursor = hasMore ? (sliced[sliced.length - 1]?.id ?? null) : null;
+      const lastRow = page.rows[page.rows.length - 1];
+      const nextCursor =
+        page.hasMore && lastRow
+          ? encodeActivityCursor({
+              workspaceId,
+              createdAt: lastRow.createdAt,
+              id: lastRow.id,
+              filterFingerprint,
+            })
+          : null;
 
       return {
-        items: sliced.map((row) => ({
+        items: page.rows.map((row) => ({
           id: row.id,
-          event: row.event,
+          event: row.eventType,
           actorType: row.actorType,
           entityType: row.entityType,
           entityId: row.entityId,
-          proposalId: row.proposalId,
-          executionId: row.executionId,
+          proposalId: row.links.proposalId,
+          executionId: row.links.executionId,
           occurredAt: row.createdAt.toISOString(),
-          summary: summarizeAuditEvent(row.event, row.entityType),
+          summary: formatSanitizedActivitySummary({
+            eventType: row.eventType,
+            entityType: row.entityType,
+            proposalVersion: row.links.proposalVersion,
+            executionStatus: row.evidence?.executionStatus ?? null,
+            attempts: row.evidence?.attempts ?? null,
+            errorCode: row.evidence?.errorCode ?? null,
+          }),
+          resetEpoch: row.resetEpoch.toString(10),
+          links: row.links,
+          evidence: row.evidence
+            ? {
+                expectedPrice: row.evidence.expectedPrice,
+                targetPrice: row.evidence.targetPrice,
+                observedPrice: row.evidence.observedPrice,
+                readBackAt: row.evidence.readBackAt ? row.evidence.readBackAt.toISOString() : null,
+                providerRequestId: row.evidence.providerRequestId,
+                executionStatus: row.evidence.executionStatus,
+                attempts: row.evidence.attempts,
+                errorCode: row.evidence.errorCode,
+              }
+            : null,
         })),
         nextCursor,
-        hasMore,
+        hasMore: page.hasMore,
       };
     } catch (error) {
       if (isAppError(error)) {

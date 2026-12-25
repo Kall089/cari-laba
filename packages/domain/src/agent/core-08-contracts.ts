@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import type { ActivityEvidenceDto, ActivityLinksDto } from "../activity/activity-contracts";
 import {
   COST_COMPLETENESS_VALUES,
   DERIVED_PROPOSAL_OUTCOMES,
@@ -16,6 +17,10 @@ import { AppError } from "../errors/app-error";
 import { unitIntervalDecimalRateStringSchema } from "../money/decimal-rate";
 import { positiveIdrStringSchema } from "../money/money-idr";
 import type { PriceRecommendationRecord, TransactionScope } from "../ports/repositories";
+import {
+  PROPOSAL_AGGREGATE_STATUSES,
+  type ProposalAggregateStatus,
+} from "../proposals/proposal-contracts";
 import {
   MAX_RECOMMENDATION_LISTINGS,
   MIN_RECOMMENDATION_LISTINGS,
@@ -305,11 +310,14 @@ export interface ReleaseGeminiCallBudgetInput {
 }
 
 export interface AgentBudgetLedgerPort {
-  consumeDailyPaidRunSlot(input: {
-    readonly billingProject: string;
-    readonly dailyCap: number;
-    readonly now: Date;
-  }): Promise<DailyPaidRunSlotResult>;
+  consumeDailyPaidRunSlot(
+    input: {
+      readonly billingProject: string;
+      readonly dailyCap: number;
+      readonly now: Date;
+    },
+    tx?: TransactionScope,
+  ): Promise<DailyPaidRunSlotResult>;
 
   reserveCallBudget(input: ReserveGeminiCallBudgetInput): Promise<ReserveGeminiCallBudgetResult>;
 
@@ -461,7 +469,7 @@ export type GetProposalStatusToolInput = z.infer<typeof getProposalStatusToolInp
 export const getActivityToolInputSchema = z
   .object({
     proposalId: z.string().uuid("proposalId harus berupa UUID valid.").optional(),
-    cursor: z.string().uuid("cursor harus berupa UUID valid.").optional(),
+    cursor: z.string().trim().min(1).max(512).optional(),
     limit: z.number().int().min(1).max(MAX_TOOL_PAGE_LIMIT).optional(),
   })
   .strict();
@@ -488,11 +496,13 @@ export interface ListingSalesSummaryItem {
   readonly source: string | null;
   readonly observedAt: string | null;
   readonly freshness: DataFreshness;
+  readonly isEstimated?: boolean;
 }
 
 export interface SalesSummaryReadResult {
   readonly period: "7d" | "30d";
   readonly coverageStatus: "COMPLETE" | "PARTIAL" | "UNAVAILABLE";
+  readonly truncated?: boolean;
   readonly items: readonly ListingSalesSummaryItem[];
 }
 
@@ -519,6 +529,9 @@ export const proposalExecutionItemSummaryDtoSchema = z
     readBackPrice: positiveIdrStringSchema.nullable(),
     readBackAt: z.string().datetime({ offset: true }).nullable(),
     lastErrorCode: z.string().nullable(),
+    unknownAt: z.string().datetime({ offset: true }).nullable().optional(),
+    verifyBy: z.string().datetime({ offset: true }).nullable().optional(),
+    requiresReconciliation: z.boolean().optional(),
   })
   .strict();
 
@@ -533,7 +546,15 @@ export interface ProposalExecutionItemSummaryDto {
   readonly readBackPrice: string | null;
   readonly readBackAt: string | null;
   readonly lastErrorCode: string | null;
+  readonly unknownAt?: string | null;
+  readonly verifyBy?: string | null;
+  readonly requiresReconciliation?: boolean;
 }
+
+const proposalToolAggregateOutcomeSchema = z.union([
+  z.enum(PROPOSAL_AGGREGATE_STATUSES),
+  z.enum(DERIVED_PROPOSAL_OUTCOMES),
+]);
 
 export const proposalStatusToolViewSchema = z
   .object({
@@ -542,7 +563,7 @@ export const proposalStatusToolViewSchema = z
     status: z.enum(PROPOSAL_STATUSES),
     expiresAt: z.string().datetime({ offset: true }),
     itemCount: z.number().int().min(0),
-    derivedExecutionOutcome: z.enum(DERIVED_PROPOSAL_OUTCOMES).nullable(),
+    derivedExecutionOutcome: proposalToolAggregateOutcomeSchema.nullable(),
     items: z.array(
       z
         .object({
@@ -565,7 +586,7 @@ export interface ProposalStatusToolView {
   readonly status: ProposalStatus;
   readonly expiresAt: string;
   readonly itemCount: number;
-  readonly derivedExecutionOutcome: DerivedProposalOutcome | null;
+  readonly derivedExecutionOutcome: ProposalAggregateStatus | DerivedProposalOutcome | null;
   readonly items: readonly {
     readonly proposalItemId: string;
     readonly listingId: string;
@@ -600,6 +621,9 @@ export interface SanitizedActivityItemDto {
   readonly executionId: string | null;
   readonly occurredAt: string;
   readonly summary: string;
+  readonly resetEpoch?: string;
+  readonly links?: ActivityLinksDto;
+  readonly evidence?: ActivityEvidenceDto | null;
 }
 
 export interface AgentActivityReadPort {
@@ -624,6 +648,8 @@ export interface CostConfigToolView {
   readonly unit: string;
   readonly costCompleteness: CostCompleteness;
   readonly costVersion: number | null;
+  readonly missingRequiredFields?: readonly string[];
+  readonly hasMoreListings?: boolean;
   readonly cost: {
     readonly cogs: string | null;
     readonly packaging: string | null;

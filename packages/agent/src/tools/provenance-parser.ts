@@ -172,6 +172,20 @@ export function extractExplicitTargetMarginMentions(message: string): ReadonlyMa
       continue;
     }
 
+    // Descriptive current-margin mentions ("yang marginnya 7%", "margin saat ini 7%",
+    // "dengan margin 7% tanpa kata target/jadi/menjadi/naikkan") are NOT target margins (`PHD-08`).
+    const hasDescriptiveCurrentMarginCue =
+      /(?:yang\s+margin(?:nya)?|margin\s+(?:saat\s+ini|sekarang|awal|eksisting)|bermargin|dengan\s+margin)\s*(?:sebesar\s+)?$/i.test(
+        prefixWindow,
+      );
+    const hasTargetGoalCue =
+      /\b(?:target|jadi|menjadi|ke|minimal|min\.?|set|ubah|naik(?:kan)?|tingkat(?:kan)?|turun(?:kan)?|ubah\s+margin)\b/i.test(
+        clause,
+      );
+    if (hasDescriptiveCurrentMarginCue && !hasTargetGoalCue) {
+      continue;
+    }
+
     const lastMarginIdx = lastIndexOfRegex(clause, /\b(?:margin|untung|profitabilitas)\b/gi);
     const lastPriceIdx = lastIndexOfRegex(clause, /\bharga\b/gi);
     const hasDirectionalVerb =
@@ -229,9 +243,9 @@ export function extractExplicitRelativeChangeMentions(
     const lastMarginIdx = lastIndexOfRegex(clause, /\b(?:margin|untung|profitabilitas)\b/gi);
     const lastPriceIdx = lastIndexOfRegex(clause, /\bharga\b/gi);
 
-    // Never classify margin/profit target clauses ("Naikkan margin jadi 15%", "Naikkan untung Kaos jadi 15%")
-    // as relative price change unless explicit +/- sign was supplied.
-    if (!explicitSign && lastMarginIdx >= 0 && lastMarginIdx > lastPriceIdx) {
+    // Never classify margin/profit clauses ("Naikkan margin jadi 15%", "Produk dengan margin -5%")
+    // as relative price change (`PHC-02`, `PHD-08`), even when signed, unless a price cue follows margin.
+    if (lastMarginIdx >= 0 && lastMarginIdx > lastPriceIdx) {
       continue;
     }
 
