@@ -188,6 +188,14 @@ export function assertApprovedPriceGuardrailsOnSnapshot(params: {
     inputProvenance,
   } = params;
 
+  if (expectedPrice <= 0n) {
+    throw new AppError({
+      code: "COST_INVALID",
+      message: "Harga awal (expectedPrice) harus berupa nominal Rupiah lebih besar dari nol.",
+      details: [{ field: "expectedPrice", issue: "must_be_positive" }],
+    });
+  }
+
   if (targetPrice === expectedPrice) {
     throw new AppError({
       code: "VALIDATION_ERROR",
