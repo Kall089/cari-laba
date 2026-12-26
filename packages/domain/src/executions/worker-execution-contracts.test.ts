@@ -115,6 +115,38 @@ describe("CORE-11 worker execution domain contracts (ADR-012)", () => {
     expect(unknownAfterAccept.verifyBy).toEqual(
       new Date(BASE_NOW.getTime() + UNKNOWN_VERIFICATION_WINDOW_MS),
     );
+
+    // PHE-B04: ACCEPTED write + read-back observing expectedPrice or other price MUST stay UNKNOWN
+    // (never retryable FAILED or premature STALE while accepted write effect is unproven stopped)
+    for (const observedPrice of [100_000n, 105_000n]) {
+      const ambiguousAccept = classifyPostWriteOutcome({
+        writeOutcome: "ACCEPTED",
+        writeProviderRequestId: "req-write-async",
+        readBack: {
+          ok: true,
+          observedPrice,
+          observedResetEpoch: 0n,
+          observedAt: BASE_NOW,
+          providerRequestId: "req-read-lag",
+        },
+        expectedPrice: 100_000n,
+        targetPrice: 110_000n,
+        expectedResetEpoch: 0n,
+        attemptNumber: 1,
+        executeBy: EXECUTE_BY,
+        now: BASE_NOW,
+      });
+      expect(ambiguousAccept.executionStatus).toBe("UNKNOWN");
+      expect(ambiguousAccept.attemptStatus).toBe("UNKNOWN");
+      expect(ambiguousAccept.canRetry).toBe(false);
+      expect(ambiguousAccept.comparisonResult).toBe("AMBIGUOUS_UNKNOWN");
+      expect(ambiguousAccept.readBackPrice).toBe(observedPrice);
+      expect(ambiguousAccept.readBackAt).toEqual(BASE_NOW);
+      expect(ambiguousAccept.unknownAt).toEqual(BASE_NOW);
+      expect(ambiguousAccept.verifyBy).toEqual(
+        new Date(BASE_NOW.getTime() + UNKNOWN_VERIFICATION_WINDOW_MS),
+      );
+    }
   });
 
   it("handles REJECTED (FAIL_BEFORE_WRITE / FAIL_ONCE) retryability and 3rd-attempt ceiling (R10)", () => {

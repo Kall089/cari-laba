@@ -371,4 +371,25 @@ describe("ADR-007 — Approval-Time Proposal Snapshot Revalidation Guard", () =>
       "NOT_FOUND",
     );
   });
+
+  it("rejects approval with 422 STALE_DATA when product is ARCHIVED or missing (PHE-A04)", () => {
+    const input = makeValidApprovalInput();
+
+    const activeOk: ValidateProposalApprovalSnapshotsInput = {
+      ...input,
+      selectedItems: [{ ...input.selectedItems[0]!, productStatus: "ACTIVE" }],
+    };
+    expect(assertProposalItemsSnapshotsCurrent(activeOk).validatedListingIds).toEqual([LISTING_A]);
+
+    for (const invalidStatus of ["ARCHIVED", null] as const) {
+      const archivedInput: ValidateProposalApprovalSnapshotsInput = {
+        ...input,
+        selectedItems: [{ ...input.selectedItems[0]!, productStatus: invalidStatus }],
+      };
+      const err = captureAppError(() => assertProposalItemsSnapshotsCurrent(archivedInput));
+      expect(err.code).toBe("STALE_DATA");
+      expect(err.statusCode).toBe(422);
+      expect(err.details?.[0]?.issue).toBe("product_not_active");
+    }
+  });
 });

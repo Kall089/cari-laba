@@ -14,6 +14,7 @@ import {
   approveProposalResponseDtoSchema,
   listAgentRunEventsResponseDtoSchema,
   priceExecutionOutboxPayloadSchema,
+  proposalDetailResponseDtoSchema,
   retryExecutionResponseDtoSchema,
   summaryResponseDtoSchema,
   type ActorContext,
@@ -720,6 +721,144 @@ describe.skipIf(!RUN_PG_TESTS)(
           where: { workspaceId: actorA.workspaceId, executionId: exec2Id, releasedAt: null },
         }),
       ).toBe(0);
+    });
+
+    it("Phase E (PHE-A04, PHE-A06, PHE-A08): rejects approval/retry on ARCHIVED product or missing GET_PRICE, and returns consistent 410 EXPIRED on repeat retries past executeBy", async () => {
+      const h = createHandlers();
+      const { proposalId } = await createTwoItemProposal(h);
+
+      // 1. PHE-A04: Archive product A1 -> getProposalDetail marks canApprove=false & approveProposal rejects 422 STALE_DATA
+      await prisma.product.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: productA1Id } },
+        data: { status: "ARCHIVED" },
+      });
+
+      const detailArchivedRes = await h.getProposalDetail(
+        new Request(`${ORIGIN}/api/proposals/${proposalId}`, {
+          headers: makeHeaders(SESSION_TOKEN_A),
+        }),
+        { params: Promise.resolve({ id: proposalId }) },
+      );
+      expect(detailArchivedRes.status).toBe(200);
+      const detailArchived = proposalDetailResponseDtoSchema.parse(await detailArchivedRes.json());
+      expect(detailArchived.items.every((i) => i.canApprove === false)).toBe(true);
+      expect(detailArchived.items[0]?.staleReasons).toContain("product_not_active");
+
+      const approveArchivedRes = await h.postApprove(
+        new Request(`${ORIGIN}/api/proposals/${proposalId}/approve`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+        }),
+        { params: Promise.resolve({ id: proposalId }) },
+      );
+      expect(approveArchivedRes.status).toBe(422);
+      expect((await approveArchivedRes.json()).code).toBe("STALE_DATA");
+
+      // Restore product A1 ACTIVE, then test PHE-A08: strip GET_PRICE -> 422 CAPABILITY_UNAVAILABLE
+      await prisma.product.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: productA1Id } },
+        data: { status: "ACTIVE" },
+      });
+      const listing1 = await prisma.marketplaceListing.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA1Id } },
+      });
+      const origConn = await prisma.marketplaceConnection.findUniqueOrThrow({
+        where: {
+          workspaceId_id: { workspaceId: actorA.workspaceId, id: listing1.connectionId },
+        },
+      });
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: actorA.workspaceId, id: listing1.connectionId },
+        },
+        data: { capabilities: ["LIST_PRODUCTS", "UPDATE_PRICE"] },
+      });
+
+      const approveNoGetRes = await h.postApprove(
+        new Request(`${ORIGIN}/api/proposals/${proposalId}/approve`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+        }),
+        { params: Promise.resolve({ id: proposalId }) },
+      );
+      expect(approveNoGetRes.status).toBe(422);
+      expect((await approveNoGetRes.json()).code).toBe("CAPABILITY_UNAVAILABLE");
+
+      // Restore capability & approve listingA1Id
+      await prisma.marketplaceConnection.update({
+        where: {
+          workspaceId_id: { workspaceId: actorA.workspaceId, id: listing1.connectionId },
+        },
+        data: { capabilities: origConn.capabilities as string[] },
+      });
+      const approveOkRes = await h.postApprove(
+        new Request(`${ORIGIN}/api/proposals/${proposalId}/approve`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+        }),
+        { params: Promise.resolve({ id: proposalId }) },
+      );
+      expect(approveOkRes.status).toBe(200);
+      const approveDto = approveProposalResponseDtoSchema.parse(await approveOkRes.json());
+      const execId = approveDto.executions[0]!.executionId;
+
+      // Transition execution to retryable FAILED
+      await prisma.execution.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: execId } },
+        data: { status: "FAILED", attempts: 1, canRetry: true },
+      });
+      await prisma.listingReservation.updateMany({
+        where: { workspaceId: actorA.workspaceId, executionId: execId, releasedAt: null },
+        data: { reason: "FAILED_RETRYABLE" },
+      });
+
+      // PHE-A04 on retry: ARCHIVED product rejects retry with 422 STALE_DATA
+      await prisma.product.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: productA1Id } },
+        data: { status: "ARCHIVED" },
+      });
+      const retryArchivedRes = await h.postRetry(
+        new Request(`${ORIGIN}/api/executions/${execId}/retry`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ expectedAttempts: 1 }),
+        }),
+        { params: Promise.resolve({ id: execId }) },
+      );
+      expect(retryArchivedRes.status).toBe(422);
+      expect((await retryArchivedRes.json()).code).toBe("STALE_DATA");
+
+      // Restore product ACTIVE & advance clock past executeBy (+16m) -> BOTH 1st and 2nd retry MUST return 410 EXPIRED (PHE-A06)
+      await prisma.product.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: productA1Id } },
+        data: { status: "ACTIVE" },
+      });
+      currentNow = new Date(currentNow.getTime() + 16 * 60_000);
+
+      const firstExpiredRetry = await h.postRetry(
+        new Request(`${ORIGIN}/api/executions/${execId}/retry`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ expectedAttempts: 1 }),
+        }),
+        { params: Promise.resolve({ id: execId }) },
+      );
+      expect(firstExpiredRetry.status).toBe(410);
+      expect((await firstExpiredRetry.json()).code).toBe("EXPIRED");
+
+      const secondExpiredRetry = await h.postRetry(
+        new Request(`${ORIGIN}/api/executions/${execId}/retry`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ expectedAttempts: 1 }),
+        }),
+        { params: Promise.resolve({ id: execId }) },
+      );
+      expect(secondExpiredRetry.status).toBe(410);
+      expect((await secondExpiredRetry.json()).code).toBe("EXPIRED");
     });
   },
 );

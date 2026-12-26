@@ -529,4 +529,50 @@ describe("CORE-09 ProposalService unit tests", () => {
       ),
     ).rejects.toBeInstanceOf(AppError);
   });
+
+  it("re-samples timestamp after outbound provider constraint reads and rejects with 410 EXPIRED if proposal expired mid-flight (PHE-A07)", async () => {
+    let currentTime = new Date(NOW.getTime() + 14 * 60_000 + 55_000); // 5s before expiresAt
+    const unitOfWork: UnitOfWork = {
+      runInTransaction: vi.fn(async (work) => work({} as TransactionScope)),
+    };
+    const providerConstraintPort: ListingProviderConstraintPort = {
+      getListingPriceConstraints: vi.fn(async () => {
+        // Simulate 10s outbound provider HTTP latency crossing expiresAt
+        currentTime = new Date(NOW.getTime() + 15 * 60_000 + 5_000);
+        return {
+          minPrice: 50_000n,
+          maxPrice: 300_000n,
+          priceStep: 500n,
+          currencyCode: "IDR" as const,
+          observedAt: currentTime,
+          source: "PROVIDER_ADAPTER" as const,
+        };
+      }),
+    };
+    const repo = makeStubRepo({
+      expireProposalIfPastDeadline: vi.fn(async (_ws, _id, _actor, _epoch, _corr, checkNow) => ({
+        found: true,
+        isExpired: checkNow.getTime() >= NOW.getTime() + 15 * 60_000,
+      })),
+    });
+
+    const service = new ProposalService({
+      proposalRepo: repo,
+      unitOfWork,
+      providerConstraintPort,
+      now: () => currentTime,
+    });
+
+    await expect(
+      service.reviseProposal(
+        makeActor(),
+        PROPOSAL_1,
+        { version: 1, changes: [{ listingId: LISTING_1, price: "108500" }] },
+        { correlationId: "corr-expire-midflight" },
+      ),
+    ).rejects.toMatchObject({ code: "EXPIRED", statusCode: 410 });
+
+    expect(repo.expireProposalIfPastDeadline).toHaveBeenCalledTimes(2);
+    expect(unitOfWork.runInTransaction).not.toHaveBeenCalled();
+  });
 });

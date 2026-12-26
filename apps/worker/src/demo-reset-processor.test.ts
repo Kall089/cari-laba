@@ -119,6 +119,7 @@ function makeMockExecutionRepo(): WorkerExecutionPersistencePort {
     markOutboxPublished: vi.fn(async () => true),
     markOutboxPublishFailure: vi.fn(async () => undefined),
     expirePastDeadlineQueuedExecutions: vi.fn(async () => 0),
+    expirePastDeadlineRetryableFailedExecutions: vi.fn(async () => 0),
     transitionExpiredExecutionLeasesToUnknown: vi.fn(async () => 0),
     releaseStaleOutboxClaims: vi.fn(async () => 0),
     listQueuedExecutionsWithPublishedOutboxOlderThan: vi.fn(async () => []),
@@ -375,6 +376,7 @@ describe("CORE-14 DemoResetProcessor, OutboxPublisher, and ExecutionSweeper unit
     const sweepRes = await sweeper.runSweepCycle();
     expect(sweepRes).toEqual({
       expiredQueuedCount: 0,
+      expiredRetryableFailedCount: 0,
       expiredLeaseUnknownCount: 0,
       releasedOutboxClaimsCount: 0,
       recoveredLostJobsCount: 0,

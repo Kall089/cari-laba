@@ -407,4 +407,37 @@ describe("CORE-10 Approval, Retry & Abandon API Security Suite", () => {
     expect(abandonRes.status).toBe(200);
     expect(abandonExecutionResponseDtoSchema.safeParse(await abandonRes.json()).success).toBe(true);
   });
+
+  it("enforces Idempotency-Key <= 128 chars on POST /api/proposals/:id/approve to match approvals.idempotency_key VARCHAR(128) (PHE-A05)", async () => {
+    const h = makeHarness();
+
+    const key128 = "a".repeat(128);
+    const okRes = await h.postApprove(
+      new Request(`${ORIGIN}/api/proposals/${PROPOSAL_A}/approve`, {
+        method: "POST",
+        headers: {
+          ...makeMutationHeaders(SESSION_TOKEN_A),
+          "idempotency-key": key128,
+        },
+        body: JSON.stringify({ version: 1, selectedListingIds: [LISTING_1] }),
+      }),
+      { params: Promise.resolve({ id: PROPOSAL_A }) },
+    );
+    expect(okRes.status).toBe(200);
+
+    const key129 = "a".repeat(129);
+    const tooLongRes = await h.postApprove(
+      new Request(`${ORIGIN}/api/proposals/${PROPOSAL_A}/approve`, {
+        method: "POST",
+        headers: {
+          ...makeMutationHeaders(SESSION_TOKEN_A),
+          "idempotency-key": key129,
+        },
+        body: JSON.stringify({ version: 1, selectedListingIds: [LISTING_1] }),
+      }),
+      { params: Promise.resolve({ id: PROPOSAL_A }) },
+    );
+    expect(tooLongRes.status).toBe(400);
+    expect((await tooLongRes.json()).code).toBe("VALIDATION_ERROR");
+  });
 });

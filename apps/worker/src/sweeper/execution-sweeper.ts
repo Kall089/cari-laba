@@ -25,6 +25,7 @@ export interface ExecutionSweeperOptions {
 
 export interface ExecutionSweepSummary {
   readonly expiredQueuedCount: number;
+  readonly expiredRetryableFailedCount: number;
   readonly expiredLeaseUnknownCount: number;
   readonly releasedOutboxClaimsCount: number;
   readonly recoveredLostJobsCount: number;
@@ -105,6 +106,7 @@ export class ExecutionSweeper {
           });
           return {
             expiredQueuedCount: 0,
+            expiredRetryableFailedCount: 0,
             expiredLeaseUnknownCount: 0,
             releasedOutboxClaimsCount: 0,
             recoveredLostJobsCount: 0,
@@ -123,6 +125,11 @@ export class ExecutionSweeper {
     this.onTick?.(tickTime);
 
     const expiredQueuedCount = await this.repo.expirePastDeadlineQueuedExecutions(
+      tickTime,
+      this.batchSize,
+    );
+
+    const expiredRetryableFailedCount = await this.repo.expirePastDeadlineRetryableFailedExecutions(
       tickTime,
       this.batchSize,
     );
@@ -250,6 +257,7 @@ export class ExecutionSweeper {
 
     if (
       expiredQueuedCount > 0 ||
+      expiredRetryableFailedCount > 0 ||
       expiredLeaseUnknownCount > 0 ||
       releasedOutboxClaimsCount > 0 ||
       recoveredLostJobsCount > 0 ||
@@ -261,6 +269,7 @@ export class ExecutionSweeper {
         event: "execution_sweeper_cycle_completed",
         metadata: {
           expiredQueuedCount,
+          expiredRetryableFailedCount,
           expiredLeaseUnknownCount,
           releasedOutboxClaimsCount,
           recoveredLostJobsCount,
@@ -278,6 +287,7 @@ export class ExecutionSweeper {
     if (this.demoResetRepo) {
       return {
         expiredQueuedCount,
+        expiredRetryableFailedCount,
         expiredLeaseUnknownCount,
         releasedOutboxClaimsCount,
         recoveredLostJobsCount,
@@ -289,6 +299,7 @@ export class ExecutionSweeper {
 
     return {
       expiredQueuedCount,
+      expiredRetryableFailedCount,
       expiredLeaseUnknownCount,
       releasedOutboxClaimsCount,
       recoveredLostJobsCount,

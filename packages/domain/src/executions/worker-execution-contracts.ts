@@ -373,33 +373,23 @@ export function classifyPostWriteOutcome(
       };
     }
 
-    if (input.readBack.observedPrice === input.expectedPrice) {
-      return {
-        executionStatus: "FAILED",
-        attemptStatus: "FAILED",
-        canRetry: canRetryWindowOpen,
-        comparisonResult: "MATCHED_EXPECTED_EFFECT_STOPPED",
-        errorCode: "PROVIDER_UNAVAILABLE",
-        reason: "write_diterima_tetapi_read_back_menunjukkan_harga_belum_berubah",
-        readBackPrice: input.readBack.observedPrice,
-        readBackAt: input.readBack.observedAt,
-        unknownAt: null,
-        verifyBy: null,
-        providerRequestId: bestRequestId,
-      };
-    }
-
+    // Provider accepted the mutation (`HTTP 200`) and has NOT proved prior write effect stopped.
+    // Per APPROVAL_EXECUTION_SPEC.md §7.8 & §8.4, observing expectedPrice or another price here
+    // MUST remain UNKNOWN (zero blind retry, zero premature FAILED/STALE) until reconciliation.
     return {
-      executionStatus: "STALE",
-      attemptStatus: "STALE",
+      executionStatus: "UNKNOWN",
+      attemptStatus: "UNKNOWN",
       canRetry: false,
-      comparisonResult: "DRIFTED_STALE",
-      errorCode: "STALE_PRICE",
-      reason: "read_back_menemukan_harga_berbeda_dari_expected_dan_target",
+      comparisonResult: "AMBIGUOUS_UNKNOWN",
+      errorCode: "PROVIDER_UNAVAILABLE",
+      reason:
+        input.readBack.observedPrice === input.expectedPrice
+          ? "write_diterima_tetapi_read_back_masih_menunjukkan_harga_lama_menunggu_rekonsiliasi"
+          : "write_diterima_tetapi_read_back_menemukan_harga_berbeda_menunggu_rekonsiliasi",
       readBackPrice: input.readBack.observedPrice,
       readBackAt: input.readBack.observedAt,
-      unknownAt: null,
-      verifyBy: null,
+      unknownAt: input.now,
+      verifyBy: new Date(input.now.getTime() + UNKNOWN_VERIFICATION_WINDOW_MS),
       providerRequestId: bestRequestId,
     };
   }
@@ -635,6 +625,8 @@ export interface WorkerExecutionPersistencePort {
   ): Promise<void>;
 
   expirePastDeadlineQueuedExecutions(now: Date, limit: number): Promise<number>;
+
+  expirePastDeadlineRetryableFailedExecutions(now: Date, limit: number): Promise<number>;
 
   transitionExpiredExecutionLeasesToUnknown(now: Date, limit: number): Promise<number>;
 
