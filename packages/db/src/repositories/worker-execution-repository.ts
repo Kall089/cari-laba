@@ -400,26 +400,39 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
     const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
     try {
       const rows = await this.prisma.$queryRaw<RawLostJobRow[]>(Prisma.sql`
-        SELECT DISTINCT ON (e.id)
-          o.event_id,
-          e.workspace_id,
-          e.id AS execution_id,
-          o.published_at,
-          o.payload->>'correlationId' AS correlation_id
-        FROM executions e
-        INNER JOIN workspaces w
-          ON w.id = e.workspace_id
-        INNER JOIN outbox o
-          ON o.workspace_id = e.workspace_id AND o.execution_id = e.id
-        WHERE e.status = 'QUEUED'
-          AND e.execute_by > ${now}
-          AND w.reset_state = 'ACTIVE'
-          AND w.reset_epoch = e.reset_epoch
-          AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
-          AND o.status = 'PUBLISHED'
-          AND o.published_at IS NOT NULL
-          AND o.published_at <= ${publishedBefore}
-        ORDER BY e.id, o.created_at DESC
+        WITH latest_published AS (
+          SELECT DISTINCT ON (e.id)
+            o.event_id,
+            e.workspace_id,
+            e.id AS execution_id,
+            o.published_at,
+            o.payload->>'correlationId' AS correlation_id
+          FROM executions e
+          INNER JOIN workspaces w
+            ON w.id = e.workspace_id
+          INNER JOIN outbox o
+            ON o.workspace_id = e.workspace_id AND o.execution_id = e.id
+          WHERE e.status = 'QUEUED'
+            AND e.execute_by > ${now}
+            AND w.reset_state = 'ACTIVE'
+            AND w.reset_epoch = e.reset_epoch
+            AND o.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
+            AND o.status = 'PUBLISHED'
+            AND o.published_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM outbox op
+              WHERE op.workspace_id = e.workspace_id
+                AND op.execution_id = e.id
+                AND op.type = ${OUTBOX_EVENT_TYPE_PRICE_EXECUTION}
+                AND op.status = 'PENDING'
+            )
+          ORDER BY e.id, o.created_at DESC
+        )
+        SELECT event_id, workspace_id, execution_id, published_at, correlation_id
+        FROM latest_published
+        WHERE published_at <= ${publishedBefore}
+        ORDER BY published_at ASC
         LIMIT ${safeLimit}
       `);
 
@@ -535,6 +548,131 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             resetEpoch: BigInt(exec.reset_epoch),
             payloadRedacted: {
               reason: "execute_by_deadline_exceeded_sweeper",
+              executeBy: exec.execute_by.toISOString(),
+              expiredAt: now.toISOString(),
+              externalWritesTriggered: 0,
+            },
+            createdAt: now,
+          });
+
+          return true;
+        }, DEFAULT_TX_OPTIONS);
+
+        if (applied) {
+          expiredCount += 1;
+        }
+      }
+
+      return expiredCount;
+    } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  /**
+   * Expires retry eligibility (`can_retry = false`) and releases `FAILED_RETRYABLE` reservations
+   * for `FAILED` executions whose `execute_by` window has passed (`PHE-A02` / `PHE-B03`),
+   * preventing permanent `409 LISTING_BUSY` lockouts when the Owner neither retries nor abandons.
+   */
+  public async expirePastDeadlineRetryableFailedExecutions(
+    now: Date,
+    limit: number,
+  ): Promise<number> {
+    const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
+    try {
+      const candidates = await this.prisma.$queryRaw<RawExpiredQueuedRow[]>(Prisma.sql`
+        SELECT id, workspace_id
+        FROM executions
+        WHERE status = 'FAILED'
+          AND can_retry = true
+          AND retry_disabled_at IS NULL
+          AND execute_by <= ${now}
+        ORDER BY execute_by ASC
+        LIMIT ${safeLimit}
+      `);
+
+      let expiredCount = 0;
+      for (const candidate of candidates) {
+        const applied = await this.prisma.$transaction(async (tx) => {
+          await tx.$queryRaw(Prisma.sql`
+            SELECT id
+            FROM workspaces
+            WHERE id = ${candidate.workspace_id}::uuid
+            FOR SHARE
+          `);
+
+          const rows = await tx.$queryRaw<
+            Array<
+              RawLockedExecutionClaimRow & {
+                readonly retry_disabled_at: Date | null;
+              }
+            >
+          >(Prisma.sql`
+            SELECT
+              id, workspace_id, proposal_id, proposal_item_id, approval_id, approval_item_id,
+              listing_id, status, attempts, can_retry, execute_by, lease_token, lease_until,
+              expected_price, target_price, reset_epoch, started_at, retry_disabled_at
+            FROM executions
+            WHERE workspace_id = ${candidate.workspace_id}::uuid
+              AND id = ${candidate.id}::uuid
+            FOR UPDATE SKIP LOCKED
+          `);
+
+          const exec = rows[0];
+          if (
+            !exec ||
+            exec.status !== "FAILED" ||
+            !exec.can_retry ||
+            exec.retry_disabled_at !== null ||
+            exec.execute_by.getTime() > now.getTime()
+          ) {
+            return false;
+          }
+
+          const listing = await tx.marketplaceListing.findUnique({
+            where: { workspaceId_id: { workspaceId: exec.workspace_id, id: exec.listing_id } },
+            select: { requiresReconciliation: true },
+          });
+
+          await tx.execution.update({
+            where: { workspaceId_id: { workspaceId: exec.workspace_id, id: exec.id } },
+            data: {
+              canRetry: false,
+              updatedAt: now,
+            },
+          });
+
+          if (listing && !listing.requiresReconciliation) {
+            await tx.listingReservation.updateMany({
+              where: {
+                workspaceId: exec.workspace_id,
+                listingId: exec.listing_id,
+                holderType: "EXECUTION",
+                executionId: exec.id,
+                reason: "FAILED_RETRYABLE",
+                releasedAt: null,
+              },
+              data: {
+                releasedAt: now,
+                releaseReason: "EXPIRED",
+              },
+            });
+          }
+
+          await this.appendAuditLog(tx, {
+            workspaceId: exec.workspace_id,
+            actorType: "SYSTEM",
+            event: "EXECUTION_RETRY_EXPIRED",
+            entityType: "Execution",
+            entityId: exec.id,
+            proposalId: exec.proposal_id,
+            executionId: exec.id,
+            version: null,
+            correlationId: randomUUID(),
+            resetEpoch: BigInt(exec.reset_epoch),
+            payloadRedacted: {
+              reason: "retry_execute_by_deadline_exceeded_sweeper",
+              attempts: exec.attempts,
               executeBy: exec.execute_by.toISOString(),
               expiredAt: now.toISOString(),
               externalWritesTriggered: 0,
@@ -788,7 +926,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
         const execResetEpoch = BigInt(exec.reset_epoch);
         const wsResetEpoch = BigInt(ws.reset_epoch);
 
-        const [proposal, proposalItem, approvalItem, listing, latestCost, reservations] =
+        const [proposal, proposalItem, approval, approvalItem, listing, latestCost, reservations] =
           await Promise.all([
             tx.proposal.findUnique({
               where: { workspaceId_id: { workspaceId: refRow.workspaceId, id: exec.proposal_id } },
@@ -806,6 +944,16 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
                 targetPrice: true,
               },
             }),
+            tx.approval.findUnique({
+              where: { workspaceId_id: { workspaceId: refRow.workspaceId, id: exec.approval_id } },
+              select: {
+                id: true,
+                decision: true,
+                proposalVersion: true,
+                actorId: true,
+                actor: { select: { status: true } },
+              },
+            }),
             tx.approvalItem.findUnique({
               where: {
                 workspaceId_id: { workspaceId: refRow.workspaceId, id: exec.approval_item_id },
@@ -815,6 +963,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             tx.marketplaceListing.findUnique({
               where: { workspaceId_id: { workspaceId: refRow.workspaceId, id: exec.listing_id } },
               include: {
+                product: { select: { status: true } },
                 connection: {
                   select: {
                     id: true,
@@ -843,6 +992,18 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
               FOR UPDATE
             `),
           ]);
+
+        const approverMembership = approval
+          ? await tx.workspaceMember.findUnique({
+              where: {
+                workspaceId_userId: {
+                  workspaceId: refRow.workspaceId,
+                  userId: approval.actorId,
+                },
+              },
+              select: { role: true },
+            })
+          : null;
 
         // R09: executeBy expired before worker started -> EXPIRED with 0 external writes
         if (input.now.getTime() >= exec.execute_by.getTime()) {
@@ -972,6 +1133,12 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           !proposal ||
           proposal.status !== "APPROVED" ||
           !proposalItem ||
+          !approval ||
+          approval.decision !== "APPROVED" ||
+          approval.proposalVersion !== proposal.version ||
+          approval.actor.status !== "ACTIVE" ||
+          !approverMembership ||
+          approverMembership.role !== "OWNER" ||
           !approvalItem ||
           approvalItem.listingId !== exec.listing_id
         ) {
@@ -992,8 +1159,13 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
           );
         }
 
-        if (!listing || listing.status !== "ACTIVE") {
-          return abortPrecondition("STALE", "STALE_DATA", "STALE", "listing_inactive_or_missing");
+        if (!listing || listing.status !== "ACTIVE" || listing.product.status !== "ACTIVE") {
+          return abortPrecondition(
+            "STALE",
+            "STALE_DATA",
+            "STALE",
+            "product_or_listing_inactive_or_missing",
+          );
         }
 
         if (listing.requiresReconciliation) {
@@ -1344,6 +1516,17 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             },
           });
         } else if (input.executionStatus === "STALE") {
+          if (epochStillMatches) {
+            await tx.marketplaceListing.update({
+              where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
+              data: {
+                freshness: "CONFLICT",
+                observedAt: input.readBackAt ?? input.now,
+                updatedAt: input.now,
+              },
+            });
+          }
+
           if (listing && !listing.requiresReconciliation) {
             await tx.listingReservation.updateMany({
               where: {
@@ -1661,8 +1844,8 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             data: {
               leaseToken: null,
               leaseUntil: null,
-              readBackPrice: input.observedPrice,
-              readBackAt: input.readBackAt,
+              ...(input.observedPrice !== null ? { readBackPrice: input.observedPrice } : {}),
+              ...(input.readBackAt !== null ? { readBackAt: input.readBackAt } : {}),
               ...(input.providerRequestId !== null
                 ? { providerRequestId: input.providerRequestId }
                 : {}),
@@ -1748,7 +1931,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             },
             data: {
               releasedAt: input.now,
-              releaseReason: "VERIFIED",
+              releaseReason: "RECONCILED",
             },
           });
 

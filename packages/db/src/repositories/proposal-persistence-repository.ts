@@ -419,35 +419,32 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
       readonly completedAt: Date;
     },
   ): Promise<void> {
-    await client.idempotencyRecord.upsert({
-      where: {
-        workspaceId_operation_idempotencyKey: {
+    try {
+      await client.idempotencyRecord.create({
+        data: {
           workspaceId: input.workspaceId,
+          actorId: input.actorId,
           operation: input.operation,
           idempotencyKey: input.idempotencyKey,
+          requestHash: input.requestHash,
+          status: "COMPLETED",
+          resourceType: "Proposal",
+          resourceId: input.resourceId,
+          responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
+          expiresAt: new Date(input.completedAt.getTime() + PROPOSAL_MUTATION_IDEMPOTENCY_TTL_MS),
+          completedAt: input.completedAt,
         },
-      },
-      update: {
-        status: "COMPLETED",
-        resourceId: input.resourceId,
-        responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
-        completedAt: input.completedAt,
-      },
-      create: {
-        workspaceId: input.workspaceId,
-        actorId: input.actorId,
-        operation: input.operation,
-        idempotencyKey: input.idempotencyKey,
-        requestHash: input.requestHash,
-        status: "COMPLETED",
-        resourceType: "Proposal",
-        resourceId: input.resourceId,
-        responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
-        createdAt: input.completedAt,
-        expiresAt: new Date(input.completedAt.getTime() + PROPOSAL_MUTATION_IDEMPOTENCY_TTL_MS),
-        completedAt: input.completedAt,
-      },
-    });
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        throw new AppError({
+          code: "IDEMPOTENCY_CONFLICT",
+          message: "Idempotency-Key telah digunakan oleh permintaan lain secara bersamaan.",
+        });
+      }
+      throw error;
+    }
   }
 
   public async expireProposalIfPastDeadline(
@@ -607,95 +604,89 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         }
       }
 
-      // Lock referenced recommendations in deterministic UUID order
-      await client.$queryRaw(Prisma.sql`
-        SELECT id
-        FROM price_recommendations
-        WHERE workspace_id = ${input.workspaceId}::uuid
-          AND id IN (${Prisma.join(uniqueRecIds.map((id) => Prisma.sql`${id}::uuid`))})
-        ORDER BY id ASC
-        FOR UPDATE
-      `);
-
-      const recommendations = await client.priceRecommendation.findMany({
+      // Unlocked discovery read first so we acquire locks strictly in canonical deadlock-free order:
+      // workspaces (FOR SHARE) -> agent_runs -> proposals -> products -> marketplace_connections
+      // -> marketplace_listings -> price_recommendations -> listing_reservations (`PHE-A01`).
+      const discoveredRecs = await client.priceRecommendation.findMany({
         where: {
           workspaceId: input.workspaceId,
           id: { in: uniqueRecIds },
         },
+        select: {
+          id: true,
+          listingId: true,
+          productId: true,
+        },
       });
 
-      if (recommendations.length !== uniqueRecIds.length) {
+      if (discoveredRecs.length !== uniqueRecIds.length) {
         throw new AppError({
           code: "NOT_FOUND",
           message: "Sebagian atau seluruh rekomendasi tidak ditemukan pada workspace ini.",
         });
       }
 
-      const recById = new Map(recommendations.map((r) => [r.id, r]));
-      const orderedRecs = input.recommendationIds.map((id) => recById.get(id)!);
+      const targetListingIds = sortedUnique(discoveredRecs.map((r) => r.listingId));
+      const targetProductIds = sortedUnique(discoveredRecs.map((r) => r.productId));
 
-      // Verify recommendation invariants before touching any competing proposal
-      const seenListingIds = new Set<string>();
-      for (const rec of orderedRecs) {
-        if (input.agentRunId !== null && rec.agentRunId !== input.agentRunId) {
-          throw new AppError({
-            code: "STALE_DATA",
-            message: "Rekomendasi tidak berasal dari Agent run yang sedang aktif.",
-            details: [{ field: "recommendationIds", issue: "recommendation_run_mismatch" }],
-          });
-        }
-        if (seenListingIds.has(rec.listingId)) {
-          throw new AppError({
-            code: "VALIDATION_ERROR",
-            message: "Satu usulan tidak boleh memuat dua rekomendasi untuk listing yang sama.",
-            details: [{ field: "recommendationIds", issue: "duplicate_listing_id" }],
-          });
-        }
-        seenListingIds.add(rec.listingId);
-
-        if (rec.expiresAt !== null && rec.expiresAt.getTime() <= input.now.getTime()) {
-          throw new AppError({
-            code: "EXPIRED",
-            message: "Rekomendasi telah kedaluwarsa. Hitung ulang rekomendasi terlebih dahulu.",
-          });
-        }
-        if (rec.status !== "READY") {
-          throw new AppError({
-            code: "STALE_DATA",
-            message: "Rekomendasi sudah tidak berlaku (stale). Hitung ulang rekomendasi terbaru.",
-            details: [{ field: "recommendationIds", issue: "recommendation_not_ready" }],
-          });
-        }
-        if (rec.expectedPrice === rec.targetPrice) {
-          throw new AppError({
-            code: "VALIDATION_ERROR",
-            message:
-              "Harga target sama dengan harga listing saat ini; tidak ada perubahan harga untuk diusulkan.",
-            details: [{ field: "recommendationIds", issue: "noop_price_change" }],
-          });
-        }
-      }
-
-      // Enforce DG-2.4 UNIQUE (workspace_id, recommendation_id) cleanly with domain error
-      const existingProposalItems = await client.proposalItem.findMany({
+      const discoveredReservations = await client.listingReservation.findMany({
         where: {
           workspaceId: input.workspaceId,
-          recommendationId: { in: uniqueRecIds },
+          listingId: { in: targetListingIds },
+          releasedAt: null,
         },
-        select: { recommendationId: true },
+        select: {
+          holderType: true,
+          proposalId: true,
+        },
       });
-      if (existingProposalItems.length > 0) {
-        throw new AppError({
-          code: "VERSION_CONFLICT",
-          message:
-            "Rekomendasi sudah pernah digunakan pada usulan lain. Hitung rekomendasi baru terlebih dahulu.",
+
+      const discoveredCompetingProposalIds = sortedUnique(
+        discoveredReservations
+          .filter((r) => r.holderType === "PROPOSAL" && r.proposalId !== null)
+          .map((r) => r.proposalId as string),
+      );
+
+      // Step 1 of canonical lock order: lock competing proposals BEFORE products/connections/listings/reservations
+      const lockedCompetingProposalsById = new Map<string, RawLockedProposalRow>();
+      let competingProposalListingIds: string[] = [];
+      if (discoveredCompetingProposalIds.length > 0) {
+        const competingProposals = await client.$queryRaw<RawLockedProposalRow[]>(Prisma.sql`
+          SELECT
+            id,
+            workspace_id,
+            proposal_group_id,
+            version,
+            status,
+            source,
+            created_by,
+            agent_run_id,
+            supersedes_id,
+            expires_at,
+            reset_epoch
+          FROM proposals
+          WHERE workspace_id = ${input.workspaceId}::uuid
+            AND id IN (${Prisma.join(discoveredCompetingProposalIds.map((id) => Prisma.sql`${id}::uuid`))})
+          ORDER BY id ASC
+          FOR UPDATE
+        `);
+        for (const holder of competingProposals) {
+          lockedCompetingProposalsById.set(holder.id, holder);
+        }
+
+        const competingReservations = await client.listingReservation.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            holderType: "PROPOSAL",
+            proposalId: { in: discoveredCompetingProposalIds },
+            releasedAt: null,
+          },
+          select: { listingId: true },
         });
+        competingProposalListingIds = sortedUnique(competingReservations.map((r) => r.listingId));
       }
 
-      const targetListingIds = sortedUnique(orderedRecs.map((r) => r.listingId));
-      const targetProductIds = sortedUnique(orderedRecs.map((r) => r.productId));
-
-      // Lock products -> connections -> listings in deterministic order (matching CORE-05)
+      // Step 2: lock products -> connections -> listings -> price_recommendations in deterministic order
       await client.$queryRaw(Prisma.sql`
         SELECT id
         FROM products
@@ -739,7 +730,37 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         FOR UPDATE
       `);
 
-      const [products, connections, listings, latestCostByProductId] = await Promise.all([
+      await client.$queryRaw(Prisma.sql`
+        SELECT id
+        FROM price_recommendations
+        WHERE workspace_id = ${input.workspaceId}::uuid
+          AND id IN (${Prisma.join(uniqueRecIds.map((id) => Prisma.sql`${id}::uuid`))})
+        ORDER BY id ASC
+        FOR UPDATE
+      `);
+
+      const [
+        recommendations,
+        existingProposalItems,
+        products,
+        connections,
+        listings,
+        latestCostByProductId,
+      ] = await Promise.all([
+        client.priceRecommendation.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            id: { in: uniqueRecIds },
+          },
+        }),
+        // Enforce DG-2.4 UNIQUE (workspace_id, recommendation_id) cleanly with domain error
+        client.proposalItem.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            recommendationId: { in: uniqueRecIds },
+          },
+          select: { recommendationId: true },
+        }),
         client.product.findMany({
           where: { workspaceId: input.workspaceId, id: { in: targetProductIds } },
         }),
@@ -751,6 +772,101 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         }),
         this.loadLatestProductCostsMap(client, input.workspaceId, targetProductIds),
       ]);
+
+      if (recommendations.length !== uniqueRecIds.length) {
+        throw new AppError({
+          code: "NOT_FOUND",
+          message: "Sebagian atau seluruh rekomendasi tidak ditemukan pada workspace ini.",
+        });
+      }
+
+      const recById = new Map(recommendations.map((r) => [r.id, r]));
+      const orderedRecs = input.recommendationIds.map((id) => recById.get(id)!);
+
+      // Verify post-lock recommendation invariants before touching any competing proposal
+      const seenListingIds = new Set<string>();
+      for (const rec of orderedRecs) {
+        if (input.agentRunId !== null && rec.agentRunId !== input.agentRunId) {
+          throw new AppError({
+            code: "STALE_DATA",
+            message: "Rekomendasi tidak berasal dari Agent run yang sedang aktif.",
+            details: [{ field: "recommendationIds", issue: "recommendation_run_mismatch" }],
+          });
+        }
+        if (seenListingIds.has(rec.listingId)) {
+          throw new AppError({
+            code: "VALIDATION_ERROR",
+            message: "Satu usulan tidak boleh memuat dua rekomendasi untuk listing yang sama.",
+            details: [{ field: "recommendationIds", issue: "duplicate_listing_id" }],
+          });
+        }
+        seenListingIds.add(rec.listingId);
+
+        if (rec.expiresAt !== null && rec.expiresAt.getTime() <= input.now.getTime()) {
+          throw new AppError({
+            code: "EXPIRED",
+            message: "Rekomendasi telah kedaluwarsa. Hitung ulang rekomendasi terlebih dahulu.",
+          });
+        }
+        if (rec.status !== "READY") {
+          throw new AppError({
+            code: "STALE_DATA",
+            message: "Rekomendasi sudah tidak berlaku (stale). Hitung ulang rekomendasi terbaru.",
+            details: [{ field: "recommendationIds", issue: "recommendation_not_ready" }],
+          });
+        }
+        if (rec.expectedPrice === rec.targetPrice) {
+          throw new AppError({
+            code: "VALIDATION_ERROR",
+            message:
+              "Harga target sama dengan harga listing saat ini; tidak ada perubahan harga untuk diusulkan.",
+            details: [{ field: "recommendationIds", issue: "noop_price_change" }],
+          });
+        }
+
+        // Defense-in-depth resetEpoch provenance fence (`PHE-A09`)
+        if (
+          rec.inputProvenance !== null &&
+          typeof rec.inputProvenance === "object" &&
+          !Array.isArray(rec.inputProvenance) &&
+          "resetEpoch" in rec.inputProvenance
+        ) {
+          const rawEpoch = (rec.inputProvenance as Record<string, unknown>).resetEpoch;
+          if (rawEpoch !== undefined && rawEpoch !== null) {
+            let parsedEpoch: bigint;
+            try {
+              parsedEpoch = BigInt(
+                typeof rawEpoch === "bigint" ||
+                  typeof rawEpoch === "number" ||
+                  typeof rawEpoch === "string"
+                  ? rawEpoch
+                  : "invalid",
+              );
+            } catch {
+              throw new AppError({
+                code: "RESET_EPOCH_MISMATCH",
+                message:
+                  "Rekomendasi memiliki metadata reset epoch tidak valid. Hitung ulang rekomendasi dari data terbaru.",
+              });
+            }
+            if (parsedEpoch !== input.expectedResetEpoch) {
+              throw new AppError({
+                code: "RESET_EPOCH_MISMATCH",
+                message:
+                  "Rekomendasi berasal dari sesi data sebelum reset. Hitung ulang rekomendasi dari data terbaru.",
+              });
+            }
+          }
+        }
+      }
+
+      if (existingProposalItems.length > 0) {
+        throw new AppError({
+          code: "VERSION_CONFLICT",
+          message:
+            "Rekomendasi sudah pernah digunakan pada usulan lain. Hitung rekomendasi baru terlebih dahulu.",
+        });
+      }
 
       const productById = new Map(products.map((p) => [p.id, p]));
       const connectionById = new Map(connections.map((c) => [c.id, c]));
@@ -766,6 +882,13 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
             message: "Produk atau listing terkait rekomendasi sudah tidak aktif.",
           });
         }
+        if (listing.productId !== rec.productId) {
+          throw new AppError({
+            code: "STALE_DATA",
+            message: "Relasi produk pada listing tidak lagi cocok dengan rekomendasi.",
+            details: [{ field: "recommendationIds", issue: "listing_product_mismatch" }],
+          });
+        }
 
         const connection = connectionById.get(listing.connectionId);
         if (!connection || connection.status !== "CONNECTED") {
@@ -776,11 +899,11 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         }
 
         const capabilities = parseCapabilities(connection.capabilities);
-        if (!capabilities.includes("UPDATE_PRICE")) {
+        if (!capabilities.includes("UPDATE_PRICE") || !capabilities.includes("GET_PRICE")) {
           throw new AppError({
             code: "CAPABILITY_UNAVAILABLE",
             message:
-              "Koneksi marketplace tidak mendukung capability perubahan harga (UPDATE_PRICE).",
+              "Koneksi marketplace harus mendukung capability UPDATE_PRICE dan GET_PRICE untuk membuat usulan perubahan harga.",
           });
         }
 
@@ -852,19 +975,27 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
         }
       }
 
-      // Lock active listing reservations (`DG-2.3` / `R05`)
+      // Lock active listing reservations across union of target + competing proposals' listings (`DG-2.3` / `R05` / `PHE-A01`)
+      const allReservationLockListingIds = sortedUnique([
+        ...targetListingIds,
+        ...competingProposalListingIds,
+      ]);
+      const targetListingIdSet = new Set(targetListingIds);
       const activeReservations = await client.$queryRaw<RawActiveReservationRow[]>(Prisma.sql`
         SELECT id, listing_id, holder_type, proposal_id, execution_id, reason::text AS reason
         FROM listing_reservations
         WHERE workspace_id = ${input.workspaceId}::uuid
-          AND listing_id IN (${Prisma.join(targetListingIds.map((id) => Prisma.sql`${id}::uuid`))})
+          AND listing_id IN (${Prisma.join(allReservationLockListingIds.map((id) => Prisma.sql`${id}::uuid`))})
           AND released_at IS NULL
         ORDER BY listing_id ASC
         FOR UPDATE
       `);
 
-      const competingProposalIds = new Set<string>();
+      const competingProposalIdsToSupersede = new Set<string>();
       for (const res of activeReservations) {
+        if (!targetListingIdSet.has(res.listing_id)) {
+          continue;
+        }
         if (res.holder_type === "EXECUTION") {
           throw new AppError({
             code: "LISTING_BUSY",
@@ -873,35 +1004,29 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           });
         }
         if (res.holder_type === "PROPOSAL" && res.proposal_id) {
-          competingProposalIds.add(res.proposal_id);
+          // If a brand-new competing proposal raced in AFTER our canonical `proposals` lock phase,
+          // NEVER acquire an out-of-order `proposals` lock; fail cleanly with 409 LISTING_BUSY (`PHE-A01`).
+          if (!lockedCompetingProposalsById.has(res.proposal_id)) {
+            throw new AppError({
+              code: "LISTING_BUSY",
+              message:
+                "Listing sedang diproses oleh usulan lain secara bersamaan. Muat ulang lalu coba lagi.",
+            });
+          }
+          competingProposalIdsToSupersede.add(res.proposal_id);
         }
       }
 
-      // All validations passed! Now supersede/expire competing PENDING proposals and release ALL their reservations
+      // All validations passed! Now supersede/expire ALREADY-LOCKED competing PENDING proposals
+      // and release ALL their reservations (already locked in ascending listing_id order).
       const supersededProposalIds: string[] = [];
-      if (competingProposalIds.size > 0) {
-        const sortedCompetingIds = sortedUnique(Array.from(competingProposalIds));
-        const competingProposals = await client.$queryRaw<RawLockedProposalRow[]>(Prisma.sql`
-          SELECT
-            id,
-            workspace_id,
-            proposal_group_id,
-            version,
-            status,
-            source,
-            created_by,
-            agent_run_id,
-            supersedes_id,
-            expires_at,
-            reset_epoch
-          FROM proposals
-          WHERE workspace_id = ${input.workspaceId}::uuid
-            AND id IN (${Prisma.join(sortedCompetingIds.map((id) => Prisma.sql`${id}::uuid`))})
-          ORDER BY id ASC
-          FOR UPDATE
-        `);
-
-        for (const holder of competingProposals) {
+      if (competingProposalIdsToSupersede.size > 0) {
+        const sortedCompetingIds = sortedUnique(Array.from(competingProposalIdsToSupersede));
+        for (const competingId of sortedCompetingIds) {
+          const holder = lockedCompetingProposalsById.get(competingId);
+          if (!holder) {
+            continue;
+          }
           if (holder.status !== "PENDING") {
             // Release any stale reservation pointing to a non-PENDING proposal defensively
             await client.listingReservation.updateMany({
@@ -1985,6 +2110,7 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
                     status: listing.status,
                     freshness: listing.freshness,
                   },
+                  productStatus: product.status,
                   latestCost,
                   connection: {
                     id: connection.id,
@@ -2009,8 +2135,12 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
 
         const capabilities = parseCapabilities(connection.capabilities);
         const hasUpdatePriceCapability = capabilities.includes("UPDATE_PRICE");
+        const hasGetPriceCapability = capabilities.includes("GET_PRICE");
         if (!hasUpdatePriceCapability) {
           staleReasons.push("update_price_capability_unavailable");
+        }
+        if (!hasGetPriceCapability) {
+          staleReasons.push("get_price_capability_unavailable");
         }
         if (listing.requiresReconciliation) {
           staleReasons.push("listing_requires_reconciliation");
@@ -2021,6 +2151,7 @@ export class PrismaProposalLifecycleRepository implements ProposalPersistencePor
           resetEpochMatches &&
           !stale &&
           hasUpdatePriceCapability &&
+          hasGetPriceCapability &&
           !listing.requiresReconciliation;
 
         const currentMargin = parseDecimalRate(

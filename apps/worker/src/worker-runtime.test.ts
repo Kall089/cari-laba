@@ -11,7 +11,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { PriceExecutionProcessor } from "./processors/price-execution-processor.ts";
 import { OutboxPublisher } from "./publisher/outbox-publisher.ts";
-import type { PriceExecutionQueuePort } from "./queues/price-execution-queue.ts";
+import {
+  BullMqPriceExecutionQueue,
+  type PriceExecutionQueuePort,
+} from "./queues/price-execution-queue.ts";
 import { UnknownExecutionReconciler } from "./reconciler/unknown-execution-reconciler.ts";
 import { ExecutionSweeper } from "./sweeper/execution-sweeper.ts";
 
@@ -62,6 +65,7 @@ function makeMockRepo(
     markOutboxPublished: vi.fn(async () => true),
     markOutboxPublishFailure: vi.fn(async () => undefined),
     expirePastDeadlineQueuedExecutions: vi.fn(async () => 0),
+    expirePastDeadlineRetryableFailedExecutions: vi.fn(async () => 0),
     transitionExpiredExecutionLeasesToUnknown: vi.fn(async () => 0),
     releaseStaleOutboxClaims: vi.fn(async () => 0),
     listQueuedExecutionsWithPublishedOutboxOlderThan: vi.fn(async () => []),
@@ -189,6 +193,7 @@ describe("CORE-11 OutboxPublisher, ExecutionSweeper, and 7-Step PriceExecutionPr
     const summary = await sweeper.runSweepCycle();
     expect(summary).toEqual({
       expiredQueuedCount: 2,
+      expiredRetryableFailedCount: 0,
       expiredLeaseUnknownCount: 1,
       releasedOutboxClaimsCount: 1,
       recoveredLostJobsCount: 1,
@@ -445,5 +450,45 @@ describe("CORE-11 OutboxPublisher, ExecutionSweeper, and 7-Step PriceExecutionPr
     expect(adapterNoCalls.getPrice).not.toHaveBeenCalled();
     expect(adapterNoCalls.updatePrice).not.toHaveBeenCalled();
     expect(decisions2[0]?.action).toBe("EXPIRE_UNVERIFIED");
+  });
+
+  it("ExecutionSweeper expires past-deadline retryable FAILED executions alongside QUEUED executions (PHE-A02 / PHE-B03)", async () => {
+    const repo = makeMockRepo({
+      expirePastDeadlineQueuedExecutions: vi.fn(async () => 1),
+      expirePastDeadlineRetryableFailedExecutions: vi.fn(async () => 2),
+    });
+    const queue = makeMockQueue();
+    const sweeper = new ExecutionSweeper({ repo, queue, now: () => NOW });
+
+    const summary = await sweeper.runSweepCycle();
+    expect(repo.expirePastDeadlineRetryableFailedExecutions).toHaveBeenCalledWith(NOW, 50);
+    expect(summary.expiredQueuedCount).toBe(1);
+    expect(summary.expiredRetryableFailedCount).toBe(2);
+  });
+
+  it("BullMqPriceExecutionQueue fails fast on unreachable Redis without hanging pingRedis or enqueuePriceExecutionEvent (PHE-B01)", async () => {
+    // Port 1 on localhost is guaranteed closed/refused; producer MUST reject within bounded timeout
+    const queue = new BullMqPriceExecutionQueue({
+      redisUrl: "redis://127.0.0.1:1",
+      queuePrefix: "carilaba-phe-b01-test",
+      probeTimeoutMs: 400,
+    });
+    try {
+      const startedPing = Date.now();
+      const pingOk = await queue.pingRedis();
+      expect(pingOk).toBe(false);
+      expect(Date.now() - startedPing).toBeLessThan(2_500);
+
+      const startedEnqueue = Date.now();
+      await expect(
+        queue.enqueuePriceExecutionEvent({
+          eventId: EVENT_ID,
+          executionId: EXEC_ID,
+        }),
+      ).rejects.toThrow();
+      expect(Date.now() - startedEnqueue).toBeLessThan(2_500);
+    } finally {
+      await queue.close().catch(() => undefined);
+    }
   });
 });

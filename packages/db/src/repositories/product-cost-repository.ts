@@ -533,7 +533,19 @@ export class PrismaProductCostRepository
       }
 
       // Re-read authoritative post-lock snapshots inside the same transaction
-      const [listings, connections, recommendations, latestCostRows] = await Promise.all([
+      const [products, listings, connections, recommendations, latestCostRows] = await Promise.all([
+        sortedProductIds.length > 0
+          ? client.product.findMany({
+              where: {
+                workspaceId,
+                id: { in: sortedProductIds },
+              },
+              select: {
+                id: true,
+                status: true,
+              },
+            })
+          : Promise.resolve([]),
         client.marketplaceListing.findMany({
           where: {
             workspaceId,
@@ -578,6 +590,7 @@ export class PrismaProductCostRepository
           : Promise.resolve([]),
       ]);
 
+      const productById = new Map(products.map((row) => [row.id, row]));
       const listingById = new Map(listings.map((row) => [row.id, row]));
       const connectionById = new Map(connections.map((row) => [row.id, row]));
       const recById = new Map(recommendations.map((row) => [row.id, row]));
@@ -585,6 +598,7 @@ export class PrismaProductCostRepository
 
       const selectedItems: ProposalApprovalItemSnapshotContext[] = itemRows.map((item) => {
         const listingRow = listingById.get(item.listingId) ?? null;
+        const productRow = listingRow ? (productById.get(listingRow.productId) ?? null) : null;
         const connRow = listingRow ? (connectionById.get(listingRow.connectionId) ?? null) : null;
         const recRow = recById.get(item.recommendationId) ?? null;
         const costRow = listingRow ? (costByProductId.get(listingRow.productId) ?? null) : null;
@@ -630,6 +644,7 @@ export class PrismaProductCostRepository
                 freshness: listingRow.freshness,
               }
             : null,
+          productStatus: productRow?.status ?? null,
           latestCost: costRow
             ? {
                 workspaceId: costRow.workspace_id,

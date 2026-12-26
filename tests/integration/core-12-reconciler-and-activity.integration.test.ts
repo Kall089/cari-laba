@@ -801,5 +801,104 @@ describe.skipIf(!RUN_PG_TESTS)(
       );
       expect(crossCursorRes.status).toBe(400);
     }, 30_000);
+
+    it("Phase E (PHE-B05, PHE-B09): KEEP_UNKNOWN preserves prior read_back_price/read_back_at across WAIT ticks, and RESOLVE_VERIFIED records releaseReason=RECONCILED", async () => {
+      // Case 1 (PHE-B05): Seed UNKNOWN execution with recorded t=0 read_back_price/read_back_at,
+      // run WAIT tick (KEEP_UNKNOWN with null), then expire at verifyBy -> read_back fields preserved!
+      const { executions: execs1 } = await createAndApproveListings([listingA1Id]);
+      const exec1Id = execs1[0]!.executionId;
+      const t0 = new Date("2026-12-26T05:00:00.000Z");
+      const verifyBy = new Date(t0.getTime() + 60_000);
+
+      await prisma.execution.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec1Id } },
+        data: {
+          status: "UNKNOWN",
+          attempts: 1,
+          canRetry: false,
+          readBackPrice: 100_000n,
+          readBackAt: t0,
+          unknownAt: t0,
+          verifyBy,
+          lastErrorMetadata: { verificationCheckOffsetsSec: [0] },
+        },
+      });
+      await prisma.listingReservation.updateMany({
+        where: { workspaceId: actorA.workspaceId, executionId: exec1Id, releasedAt: null },
+        data: { reason: "UNKNOWN_RECONCILING" },
+      });
+
+      const reconcilerWait = new UnknownExecutionReconciler({
+        repo: workerRepo,
+        adapter,
+        now: () => new Date(t0.getTime() + 10_000), // WAIT tick between t=0 and t=20
+      });
+      const waitSummary = await reconcilerWait.runReconcileCycle();
+      expect(waitSummary.waited).toBe(1);
+
+      const afterWait = await prisma.execution.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec1Id } },
+      });
+      expect(afterWait.readBackPrice).toBe(100_000n);
+      expect(afterWait.readBackAt?.toISOString()).toBe(t0.toISOString());
+
+      // Case 2 (PHE-B09): Reconciling UNKNOWN -> VERIFIED releases reservation with releaseReason = "RECONCILED"
+      const { executions: execs2 } = await createAndApproveListings([listingA2Id]);
+      const exec2Id = execs2[0]!.executionId;
+      const exec2Row = await prisma.execution.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec2Id } },
+      });
+      const listingA2Row = await prisma.marketplaceListing.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA2Id } },
+      });
+
+      // Apply targetPrice on Simulator B so read-only reconciler observes targetPrice
+      await adapter.updatePrice(
+        {
+          workspaceId: actorA.workspaceId,
+          provider: "simulator-b",
+          resetEpoch: 0,
+          correlationId: randomUUID(),
+        },
+        {
+          externalListingId: listingA2Row.externalListingId,
+          externalVariantId: listingA2Row.externalVariantId,
+          expectedPrice: String(exec2Row.expectedPrice),
+          targetPrice: String(exec2Row.targetPrice),
+          currencyCode: "IDR",
+          idempotencyKey: `rec-reconcile-${randomUUID()}`,
+        },
+      );
+
+      await prisma.execution.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec2Id } },
+        data: {
+          status: "UNKNOWN",
+          attempts: 1,
+          canRetry: false,
+          unknownAt: t0,
+          verifyBy,
+          lastErrorMetadata: { verificationCheckOffsetsSec: [0] },
+        },
+      });
+      await prisma.listingReservation.updateMany({
+        where: { workspaceId: actorA.workspaceId, executionId: exec2Id, releasedAt: null },
+        data: { reason: "UNKNOWN_RECONCILING" },
+      });
+
+      const reconcilerVerify = new UnknownExecutionReconciler({
+        repo: workerRepo,
+        adapter,
+        now: () => new Date(t0.getTime() + 20_000),
+      });
+      const verifySummary = await reconcilerVerify.runReconcileCycle();
+      expect(verifySummary.verified).toBe(1);
+
+      const res2 = await prisma.listingReservation.findFirstOrThrow({
+        where: { workspaceId: actorA.workspaceId, executionId: exec2Id },
+      });
+      expect(res2.releasedAt).not.toBeNull();
+      expect(res2.releaseReason).toBe("RECONCILED");
+    }, 30_000);
   },
 );

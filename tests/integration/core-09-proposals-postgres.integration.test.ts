@@ -1051,4 +1051,211 @@ describe.skipIf(!RUN_PG_TESTS)("CORE-09 Proposals & Summary Live PostgreSQL 16 I
     );
     expect(afterResetRes.status).toBe(404);
   });
+
+  it("Phase E (PHE-A01, PHE-A03, PHE-A08, PHE-A09): eliminates AB-BA deadlocks, enforces idempotency create() conflict, GET_PRICE capability, and resetEpoch provenance", async () => {
+    const h = createHandlers();
+    const repo = new PrismaProposalLifecycleRepository(prisma);
+    const uow = new PrismaUnitOfWork(prisma);
+
+    // 1. PHE-A01: Concurrent createProposalFromRecommendations superseding a 2-listing PENDING
+    // proposal vs concurrent rejectProposal MUST NEVER throw PostgreSQL 40P01 deadlock!
+    const { proposalId: pMultiId } = await runFixedProposeWorkflow(h, [
+      listingKopiAId,
+      listingKopiBId,
+    ]);
+    const recResult = await catalogDeps.recommendationService.generateRecommendations(
+      actorA,
+      {
+        listingIds: [listingKopiAId],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.17" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      { correlationId: randomUUID() },
+    );
+    const readyRecIds = recResult.items
+      .filter(
+        (item): item is Extract<typeof item, { outcome: "READY" }> => item.outcome === "READY",
+      )
+      .map((item) => item.recommendation.id);
+    expect(readyRecIds).toHaveLength(1);
+
+    const [createSettled, rejectSettled] = await Promise.allSettled([
+      uow.runInTransaction((tx) =>
+        repo.createProposalFromRecommendations(
+          {
+            workspaceId: actorA.workspaceId,
+            actorId: actorA.userId,
+            expectedResetEpoch: actorA.resetEpoch,
+            agentRunId: null,
+            source: "FORM",
+            recommendationIds: readyRecIds,
+            correlationId: randomUUID(),
+            now: currentNow,
+          },
+          tx,
+        ),
+      ),
+      h.postReject(
+        new Request(`${ORIGIN}/api/proposals/${pMultiId}/reject`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true),
+          body: JSON.stringify({ version: 1 }),
+        }),
+        { params: Promise.resolve({ id: pMultiId }) },
+      ),
+    ]);
+
+    // Neither call may fail with 500 INTERNAL_ERROR / deadlock (40P01)
+    if (createSettled.status === "rejected") {
+      expect(createSettled.reason).toMatchObject({ statusCode: 409 });
+    }
+    expect(rejectSettled.status).toBe("fulfilled");
+    if (rejectSettled.status === "fulfilled") {
+      expect([200, 409]).toContain(rejectSettled.value.status);
+    }
+
+    // 2. PHE-A03: Reusing the same Idempotency-Key for a different proposal reject MUST return 409 IDEMPOTENCY_CONFLICT
+    // and MUST NOT overwrite the original stored responseSnapshot!
+    const { proposalId: pAId } = await runFixedProposeWorkflow(h, [listingKopiAId]);
+    const { proposalId: pBId } = await runFixedProposeWorkflow(h, [listingKopiBId]);
+    const sharedKey = `reject-collision-${randomUUID()}`;
+
+    const [rejA, rejB] = await Promise.all([
+      h.postReject(
+        new Request(`${ORIGIN}/api/proposals/${pAId}/reject`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true, sharedKey),
+          body: JSON.stringify({ version: 1 }),
+        }),
+        { params: Promise.resolve({ id: pAId }) },
+      ),
+      h.postReject(
+        new Request(`${ORIGIN}/api/proposals/${pBId}/reject`, {
+          method: "POST",
+          headers: makeHeaders(SESSION_TOKEN_A, true, sharedKey),
+          body: JSON.stringify({ version: 1 }),
+        }),
+        { params: Promise.resolve({ id: pBId }) },
+      ),
+    ]);
+    const statuses = [rejA.status, rejB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const storedIdem = await prisma.idempotencyRecord.findUniqueOrThrow({
+      where: {
+        workspaceId_operation_idempotencyKey: {
+          workspaceId: actorA.workspaceId,
+          operation: "PROPOSAL_REJECT",
+          idempotencyKey: sharedKey,
+        },
+      },
+    });
+    const winnerId = rejA.status === 200 ? pAId : pBId;
+    expect(storedIdem.resourceId).toBe(winnerId);
+
+    // 3. PHE-A08: Missing GET_PRICE capability blocks proposal creation & sets canApprove: false on detail
+    const { proposalId: pCapId } = await runFixedProposeWorkflow(h, [listingKopiAId]);
+    const kopiAListing = await prisma.marketplaceListing.findUniqueOrThrow({
+      where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingKopiAId } },
+    });
+    const origConn = await prisma.marketplaceConnection.findUniqueOrThrow({
+      where: {
+        workspaceId_id: { workspaceId: actorA.workspaceId, id: kopiAListing.connectionId },
+      },
+    });
+    await prisma.marketplaceConnection.update({
+      where: {
+        workspaceId_id: { workspaceId: actorA.workspaceId, id: kopiAListing.connectionId },
+      },
+      data: { capabilities: ["LIST_PRODUCTS", "UPDATE_PRICE"] },
+    });
+
+    const detailNoGetPriceRes = await h.getProposalDetail(
+      new Request(`${ORIGIN}/api/proposals/${pCapId}`, {
+        headers: makeHeaders(SESSION_TOKEN_A),
+      }),
+      { params: Promise.resolve({ id: pCapId }) },
+    );
+    expect(detailNoGetPriceRes.status).toBe(200);
+    const detailNoGetPrice = proposalDetailResponseDtoSchema.parse(
+      await detailNoGetPriceRes.json(),
+    );
+    expect(detailNoGetPrice.items[0]?.canApprove).toBe(false);
+    expect(detailNoGetPrice.items[0]?.staleReasons).toContain("get_price_capability_unavailable");
+
+    // Generate a READY rec first while capabilities are restored, then strip GET_PRICE to test creation fence
+    await prisma.marketplaceConnection.update({
+      where: {
+        workspaceId_id: { workspaceId: actorA.workspaceId, id: kopiAListing.connectionId },
+      },
+      data: { capabilities: origConn.capabilities as string[] },
+    });
+    const freshRecRes = await catalogDeps.recommendationService.generateRecommendations(
+      actorA,
+      {
+        listingIds: [listingKopiAId],
+        pricing: { mode: "TARGET_MARGIN", targetMargin: "0.18" },
+        provenance: { source: "OWNER_FORM" },
+      },
+      { correlationId: randomUUID() },
+    );
+    const freshRecId = freshRecRes.items
+      .filter(
+        (item): item is Extract<typeof item, { outcome: "READY" }> => item.outcome === "READY",
+      )
+      .map((item) => item.recommendation.id)[0]!;
+
+    await prisma.marketplaceConnection.update({
+      where: {
+        workspaceId_id: { workspaceId: actorA.workspaceId, id: kopiAListing.connectionId },
+      },
+      data: { capabilities: ["LIST_PRODUCTS", "UPDATE_PRICE"] },
+    });
+    await expect(
+      uow.runInTransaction((tx) =>
+        repo.createProposalFromRecommendations(
+          {
+            workspaceId: actorA.workspaceId,
+            actorId: actorA.userId,
+            expectedResetEpoch: actorA.resetEpoch,
+            agentRunId: null,
+            source: "FORM",
+            recommendationIds: [freshRecId],
+            correlationId: randomUUID(),
+            now: currentNow,
+          },
+          tx,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE", statusCode: 422 });
+
+    // Restore capability & test PHE-A09: mismatched inputProvenance.resetEpoch -> 409 RESET_EPOCH_MISMATCH
+    await prisma.marketplaceConnection.update({
+      where: {
+        workspaceId_id: { workspaceId: actorA.workspaceId, id: kopiAListing.connectionId },
+      },
+      data: { capabilities: origConn.capabilities as string[] },
+    });
+    await prisma.priceRecommendation.update({
+      where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: freshRecId } },
+      data: { inputProvenance: { source: "OWNER_FORM", resetEpoch: "99" } },
+    });
+    await expect(
+      uow.runInTransaction((tx) =>
+        repo.createProposalFromRecommendations(
+          {
+            workspaceId: actorA.workspaceId,
+            actorId: actorA.userId,
+            expectedResetEpoch: actorA.resetEpoch,
+            agentRunId: null,
+            source: "FORM",
+            recommendationIds: [freshRecId],
+            correlationId: randomUUID(),
+            now: currentNow,
+          },
+          tx,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "RESET_EPOCH_MISMATCH", statusCode: 409 });
+  });
 });

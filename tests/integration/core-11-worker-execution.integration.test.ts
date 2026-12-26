@@ -5,6 +5,7 @@ import {
   PrismaAuditLogRepository,
   PrismaPriceRecommendationRepository,
   PrismaUnitOfWork,
+  PrismaWorkerExecutionRepository,
 } from "@carilaba/db";
 import {
   AppError,
@@ -385,7 +386,7 @@ describeWorkerLive(
       expect(connA2Id).toBeTruthy();
     });
 
-    async function createTwoListingProposal() {
+    async function createTwoListingProposal(targetMargin = "0.15") {
       const recommendationService = new PriceRecommendationService({
         recommendationRepo: new PrismaPriceRecommendationRepository(prisma),
         auditLogRepo: new PrismaAuditLogRepository(prisma),
@@ -408,8 +409,8 @@ describeWorkerLive(
         actorA,
         {
           listingIds: [listingA1Id, listingA2Id],
-          pricing: { mode: "TARGET_MARGIN", targetMargin: "0.15" },
-          provenance: { source: "OWNER_FORM", inputSpan: "15%" },
+          pricing: { mode: "TARGET_MARGIN", targetMargin },
+          provenance: { source: "OWNER_FORM", inputSpan: targetMargin },
           agentRunId: run.id,
         },
         { correlationId: randomUUID(), requireProviderConstraints: false },
@@ -679,6 +680,16 @@ describeWorkerLive(
         return e.status === "STALE";
       });
 
+      // PHE-B07: STALE marks listing freshness=CONFLICT; re-sync listingA1 before Scenario B creates a fresh 2-listing proposal
+      const listingA1AfterA05 = await prisma.marketplaceListing.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA1Id } },
+      });
+      expect(listingA1AfterA05.freshness).toBe("CONFLICT");
+      await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA1Id } },
+        data: { price: BigInt(driftedPrice), freshness: "FRESH", version: { increment: 1 } },
+      });
+
       // Scenario B (R09): Past executeBy -> EXPIRED before claim with 0 HTTP calls
       const { proposalId: propR09 } = await createTwoListingProposal();
       const appR09 = approveProposalResponseDtoSchema.parse(
@@ -751,5 +762,230 @@ describeWorkerLive(
       expect(execTimeout.status).toBe("VERIFIED");
       expect(execTimeout.attempts).toBe(1);
     });
+
+    it("Phase E (PHE-A02/B03, PHE-B02, PHE-B06, PHE-B07, PHE-B08, PHE-A04): sweeper expires retryable FAILED past executeBy, clears terminal BullMQ jobs on lost-job recovery, filters stale attempt outbox, marks STALE as CONFLICT, and revalidates approver/product on claim", async () => {
+      const execDeps = createApprovalExecutionDependencies({ prisma, auth: authDeps });
+      const postApprove = createProposalApprovePostHandler(() => execDeps);
+      const workerRepo = new PrismaWorkerExecutionRepository(prisma);
+
+      // 1. PHE-A02 / PHE-B03: Retryable FAILED execution past executeBy is expired by ExecutionSweeper,
+      // releasing FAILED_RETRYABLE reservation with releaseReason='EXPIRED' and writing EXECUTION_RETRY_EXPIRED audit.
+      const { proposalId: prop1 } = await createTwoListingProposal();
+      const approve1 = approveProposalResponseDtoSchema.parse(
+        await (
+          await postApprove(
+            new Request(`${ORIGIN}/api/proposals/${prop1}/approve`, {
+              method: "POST",
+              headers: makeHeaders(SESSION_TOKEN_A, true),
+              body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+            }),
+            { params: Promise.resolve({ id: prop1 }) },
+          )
+        ).json(),
+      );
+      const exec1Id = approve1.executions[0]!.executionId;
+      const pastExecuteBy = new Date(Date.now() - 60_000);
+      await prisma.execution.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec1Id } },
+        data: { status: "FAILED", attempts: 1, canRetry: true, executeBy: pastExecuteBy },
+      });
+      await prisma.listingReservation.updateMany({
+        where: { workspaceId: actorA.workspaceId, executionId: exec1Id, releasedAt: null },
+        data: { reason: "FAILED_RETRYABLE" },
+      });
+
+      const sweepSummary = await runtime.sweeper.runSweepCycle();
+      expect(sweepSummary.expiredRetryableFailedCount).toBeGreaterThanOrEqual(1);
+
+      const exec1AfterSweep = await prisma.execution.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec1Id } },
+      });
+      expect(exec1AfterSweep.status).toBe("FAILED");
+      expect(exec1AfterSweep.canRetry).toBe(false);
+
+      const relRes1 = await prisma.listingReservation.findFirstOrThrow({
+        where: { workspaceId: actorA.workspaceId, executionId: exec1Id },
+      });
+      expect(relRes1.releasedAt).not.toBeNull();
+      expect(relRes1.releaseReason).toBe("EXPIRED");
+
+      const retryExpiredAudit = await prisma.auditLog.findFirst({
+        where: {
+          workspaceId: actorA.workspaceId,
+          executionId: exec1Id,
+          event: "EXECUTION_RETRY_EXPIRED",
+        },
+      });
+      expect(retryExpiredAudit).not.toBeNull();
+
+      // 2. PHE-B06 + PHE-B02: Stale Attempt-1 PUBLISHED outbox is ignored when Attempt-2 PENDING outbox exists,
+      // AND BullMqPriceExecutionQueue removes retained failed/completed jobs with same jobId before re-enqueueing!
+      const { proposalId: prop2 } = await createTwoListingProposal();
+      const approve2 = approveProposalResponseDtoSchema.parse(
+        await (
+          await postApprove(
+            new Request(`${ORIGIN}/api/proposals/${prop2}/approve`, {
+              method: "POST",
+              headers: makeHeaders(SESSION_TOKEN_A, true),
+              body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+            }),
+            { params: Promise.resolve({ id: prop2 }) },
+          )
+        ).json(),
+      );
+      const exec2Id = approve2.executions[0]!.executionId;
+
+      const oldPublishedAt = new Date(Date.now() - 120_000);
+      await prisma.outboxEvent.updateMany({
+        where: { workspaceId: actorA.workspaceId, executionId: exec2Id },
+        data: { status: "PUBLISHED", publishedAt: oldPublishedAt, createdAt: oldPublishedAt },
+      });
+      const attempt2EventId = randomUUID();
+      await prisma.outboxEvent.create({
+        data: {
+          eventId: attempt2EventId,
+          workspaceId: actorA.workspaceId,
+          executionId: exec2Id,
+          type: "PRICE_EXECUTION_REQUESTED",
+          payload: { eventId: attempt2EventId, executionId: exec2Id },
+          status: "PENDING",
+          attempts: 0,
+          nextAttemptAt: new Date(),
+          createdAt: new Date(),
+        },
+      });
+
+      const lostWhilePending = await workerRepo.listQueuedExecutionsWithPublishedOutboxOlderThan(
+        new Date(),
+        new Date(Date.now() - 15_000),
+        50,
+      );
+      expect(lostWhilePending.some((c) => c.executionId === exec2Id)).toBe(false);
+
+      // PHE-B02: Place a completed BullMQ job with jobId = attempt2EventId in Redis, then verify
+      // enqueuePriceExecutionEvent clears it and enqueues a live job instead of silently dropping it!
+      const dummyCompletedId = randomUUID();
+      const completedJob = await runtime.queue.rawQueue.add(
+        "PRICE_EXECUTION_REQUESTED",
+        { eventId: dummyCompletedId, executionId: randomUUID() },
+        { jobId: dummyCompletedId, attempts: 1 },
+      );
+      await waitForCondition(async () => {
+        const j = await runtime.queue.rawQueue.getJob(dummyCompletedId);
+        return j !== undefined && (await j.getState()) === "completed";
+      });
+      expect(completedJob.id).toBe(dummyCompletedId);
+      expect(await runtime.queue.hasActiveOrWaitingJob(dummyCompletedId)).toBe(false);
+
+      // Re-enqueue with same jobId = dummyCompletedId pointing to real exec2Id -> MUST replace completed job & verify!
+      await runtime.queue.enqueuePriceExecutionEvent({
+        eventId: dummyCompletedId,
+        executionId: exec2Id,
+      });
+      await waitForCondition(async () => {
+        const e = await prisma.execution.findUniqueOrThrow({
+          where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec2Id } },
+        });
+        return e.status === "VERIFIED";
+      });
+      // PHE-B10: Normal Step 7 VERIFIED execution releases reservation with releaseReason="VERIFIED" (not "RECONCILED")
+      const relRes2 = await prisma.listingReservation.findFirstOrThrow({
+        where: { workspaceId: actorA.workspaceId, executionId: exec2Id },
+      });
+      expect(relRes2.releasedAt).not.toBeNull();
+      expect(relRes2.releaseReason).toBe("VERIFIED");
+
+      // 3. PHE-B07: STALE finalize marks marketplace_listings.freshness = "CONFLICT"
+      const { proposalId: prop3 } = await createTwoListingProposal("0.18");
+      const approve3 = approveProposalResponseDtoSchema.parse(
+        await (
+          await postApprove(
+            new Request(`${ORIGIN}/api/proposals/${prop3}/approve`, {
+              method: "POST",
+              headers: makeHeaders(SESSION_TOKEN_A, true),
+              body: JSON.stringify({ version: 1, selectedListingIds: [listingA2Id] }),
+            }),
+            { params: Promise.resolve({ id: prop3 }) },
+          )
+        ).json(),
+      );
+      const exec3Id = approve3.executions[0]!.executionId;
+      // Mutate Simulator B price externally so Step 3 read-before-write aborts as STALE (0 writes)
+      const listingA2Row = await prisma.marketplaceListing.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA2Id } },
+      });
+      await adapter.updatePrice(
+        {
+          workspaceId: actorA.workspaceId,
+          provider: "simulator-b",
+          resetEpoch: 0,
+          correlationId: randomUUID(),
+        },
+        {
+          externalListingId: listingA2Row.externalListingId,
+          externalVariantId: listingA2Row.externalVariantId,
+          expectedPrice: String(listingA2Row.price),
+          targetPrice: String(listingA2Row.price! + 5_000n),
+          currencyCode: "IDR",
+          idempotencyKey: `ext-drift-${randomUUID()}`,
+        },
+      );
+      await runtime.publisher.publishDueBatch();
+      await waitForCondition(async () => {
+        const e = await prisma.execution.findUniqueOrThrow({
+          where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: exec3Id } },
+        });
+        return e.status === "STALE";
+      });
+      const listingA2AfterStale = await prisma.marketplaceListing.findUniqueOrThrow({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA2Id } },
+      });
+      expect(listingA2AfterStale.freshness).toBe("CONFLICT");
+
+      // 4. PHE-B08: Disabled approver user causes worker claimExecutionForProcessing to abort with 0 writes
+      // Re-sync listingA2 freshness so we can approve a new proposal, then disable ownerA before worker claim
+      await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: actorA.workspaceId, id: listingA2Id } },
+        data: {
+          price: listingA2Row.price! + 5_000n,
+          freshness: "FRESH",
+          version: { increment: 1 },
+        },
+      });
+      const { proposalId: prop4 } = await createTwoListingProposal("0.20");
+      const approve4 = approveProposalResponseDtoSchema.parse(
+        await (
+          await postApprove(
+            new Request(`${ORIGIN}/api/proposals/${prop4}/approve`, {
+              method: "POST",
+              headers: makeHeaders(SESSION_TOKEN_A, true),
+              body: JSON.stringify({ version: 1, selectedListingIds: [listingA1Id] }),
+            }),
+            { params: Promise.resolve({ id: prop4 }) },
+          )
+        ).json(),
+      );
+      const exec4Id = approve4.executions[0]!.executionId;
+      await prisma.user.update({
+        where: { id: actorA.userId },
+        data: { status: "DISABLED" },
+      });
+      const claimDisabled = await workerRepo.claimExecutionForProcessing({
+        executionId: exec4Id,
+        leaseDurationMs: 60_000,
+        correlationId: randomUUID(),
+        now: new Date(),
+      });
+      expect(claimDisabled).toEqual({
+        outcome: "ABORTED_PRECONDITION",
+        status: "FAILED",
+        errorCode: "VERSION_CONFLICT",
+      });
+      // Restore ownerA ACTIVE for clean teardown
+      await prisma.user.update({
+        where: { id: actorA.userId },
+        data: { status: "ACTIVE" },
+      });
+    }, 30_000);
   },
 );

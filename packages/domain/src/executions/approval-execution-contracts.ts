@@ -351,17 +351,17 @@ export function assertExecutionRetryEligible(input: ExecutionCasTransitionInput)
     });
   }
 
-  if (!input.canRetry) {
-    throw new AppError({
-      code: "RETRY_NOT_ALLOWED",
-      message: "Eksekusi gagal ini tidak memenuhi syarat untuk dicoba ulang.",
-    });
-  }
-
   if (input.now.getTime() >= input.executeBy.getTime()) {
     throw new AppError({
       code: "EXPIRED",
       message: "Batas waktu pelaksanaan (executeBy) telah terlewati. Buat usulan baru.",
+    });
+  }
+
+  if (!input.canRetry) {
+    throw new AppError({
+      code: "RETRY_NOT_ALLOWED",
+      message: "Eksekusi gagal ini tidak memenuhi syarat untuk dicoba ulang.",
     });
   }
 }
