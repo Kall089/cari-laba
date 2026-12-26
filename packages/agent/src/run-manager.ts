@@ -47,7 +47,10 @@ import {
 
 import { requiresOutboundGeminiCall } from "./gemini/context-builder";
 import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
-import { executeAgentWorkflow } from "./workflows/agent-orchestrator";
+import {
+  executeAgentWorkflow,
+  type AgentWorkflowUsageTelemetry,
+} from "./workflows/agent-orchestrator";
 import { executeFixedWorkflow } from "./workflows/margin-review";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -499,6 +502,41 @@ export class AgentRunManager {
       readonly status: "done" | "failed";
       readonly at: string;
     }> = [];
+    let latestAgentTelemetry: AgentWorkflowUsageTelemetry | null = null;
+    const buildPersistedRunUsage = (
+      endedAt: Date,
+      finalStatus: string,
+      errorCode: string | null = null,
+    ): {
+      readonly inputTokens: number | null;
+      readonly outputTokens: number | null;
+      readonly usage: Readonly<Record<string, unknown>>;
+    } => {
+      const latencyMs = Math.max(0, endedAt.getTime() - startedAt.getTime());
+      return {
+        inputTokens: latestAgentTelemetry ? latestAgentTelemetry.inputTokens : null,
+        outputTokens: latestAgentTelemetry ? latestAgentTelemetry.outputTokens : null,
+        usage: {
+          mode: request.mode,
+          finalStatus,
+          latencyMs,
+          toolCallCount: toolCallRecords.length,
+          modelCallsUsed: latestAgentTelemetry?.modelCallsUsed ?? 0,
+          reservedMicroUsd: latestAgentTelemetry?.reservedMicroUsd ?? "0",
+          settledMicroUsd: latestAgentTelemetry?.settledMicroUsd ?? "0",
+          heldMicroUsd: latestAgentTelemetry?.heldMicroUsd ?? "0",
+          earlyWarningTriggered: latestAgentTelemetry?.earlyWarningTriggered ?? false,
+          validationOutcome:
+            latestAgentTelemetry?.validationOutcome ??
+            (errorCode
+              ? "failed"
+              : request.mode === "FIXED"
+                ? "deterministic_fixed"
+                : "local_short_circuit"),
+          ...(errorCode ? { errorCode } : {}),
+        },
+      };
+    };
 
     const deadlineMs = startedAt.getTime() + this.executionBudgetMs;
     const abortController = new AbortController();
@@ -580,6 +618,9 @@ export class AgentRunManager {
                 checkDeadline,
                 signal: abortController.signal,
                 verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
+                onTelemetrySnapshot: (snapshot) => {
+                  latestAgentTelemetry = snapshot;
+                },
                 now: this.now,
               });
             })()
@@ -611,6 +652,7 @@ export class AgentRunManager {
 
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
+      const persistedUsage = buildPersistedRunUsage(safeEndedAt, outcome.finalStatus);
 
       let transitioned: boolean;
       if (outcome.finalStatus === "WAITING_CLARIFICATION") {
@@ -628,6 +670,9 @@ export class AgentRunManager {
           endedAt: null,
           toolCallRecords,
           sanitizedContext: mergedContext,
+          inputTokens: persistedUsage.inputTokens,
+          outputTokens: persistedUsage.outputTokens,
+          usage: persistedUsage.usage,
         });
       } else {
         transitioned = await this.runRepo.transitionRunStatus({
@@ -637,6 +682,9 @@ export class AgentRunManager {
           toStatus: "COMPLETED",
           endedAt: safeEndedAt,
           toolCallRecords,
+          inputTokens: persistedUsage.inputTokens,
+          outputTokens: persistedUsage.outputTokens,
+          usage: persistedUsage.usage,
         });
       }
 
@@ -676,6 +724,12 @@ export class AgentRunManager {
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
 
+      const persistedFailureUsage = buildPersistedRunUsage(
+        safeEndedAt,
+        executionTimedOut ? "TIMED_OUT" : "FAILED",
+        appError.code,
+      );
+
       if (executionTimedOut) {
         const completedWithPersistedRecommendations = await this.runRepo
           .completeTimedOutRunWithPersistedRecommendations({
@@ -684,6 +738,9 @@ export class AgentRunManager {
             fromStatuses: ["RUNNING"],
             endedAt: safeEndedAt,
             toolCallRecords,
+            inputTokens: persistedFailureUsage.inputTokens,
+            outputTokens: persistedFailureUsage.outputTokens,
+            usage: persistedFailureUsage.usage,
           })
           .catch(() => false);
 
@@ -732,6 +789,9 @@ export class AgentRunManager {
           endedAt: safeEndedAt,
           errorCode: appError.code,
           toolCallRecords,
+          inputTokens: persistedFailureUsage.inputTokens,
+          outputTokens: persistedFailureUsage.outputTokens,
+          usage: persistedFailureUsage.usage,
         })
         .catch(() => ({ transitioned: false }));
 

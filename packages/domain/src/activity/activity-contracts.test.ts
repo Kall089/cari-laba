@@ -91,5 +91,61 @@ describe("CORE-12 activity-contracts", () => {
       errorCode: null,
     });
     expect(fallback).not.toContain("<script>");
+
+    // Phase F PHF-OBS-07 / PHF-UX-08: Bahasa Indonesia summaries for operational event types
+    for (const [eventType, expectedFragment] of [
+      ["CONNECTION_CATALOG_SYNCED", "Sinkronisasi katalog"],
+      ["CONNECTION_FAULT_MODE_UPDATED", "simulasi gangguan"],
+      ["AGENT_RUN_STARTED", "Sesi AI Agent dimulai"],
+      ["AGENT_RUN_WAITING_CLARIFICATION", "klarifikasi"],
+      ["AGENT_RUN_FAILED", "AI Agent berhenti"],
+      ["PROPOSAL_SUPERSEDED", "versi baru"],
+      ["EXECUTION_RETRY_EXPIRED", "percobaan ulang eksekusi habis"],
+      ["EXECUTION_RETRY_ABANDONED", "dinonaktifkan"],
+    ] as const) {
+      const summary = formatSanitizedActivitySummary({
+        eventType,
+        entityType: "Audit",
+        proposalVersion: 2,
+        executionStatus: null,
+        attempts: 1,
+        errorCode: null,
+      });
+      expect(summary).toContain(expectedFragment);
+    }
+  });
+
+  it("supports category filter on query schema and binds category into cursor fingerprint (PHF-UX-07)", () => {
+    const parsed = listActivityQuerySchema.parse({ category: "EXECUTION", limit: "20" });
+    expect(parsed.category).toBe("EXECUTION");
+    expect(listActivityQuerySchema.safeParse({ category: "UNKNOWN_CAT" }).success).toBe(false);
+
+    const fpAll = computeActivityFilterFingerprint({
+      category: null,
+      entityType: null,
+      entityId: null,
+      proposalId: null,
+      executionId: null,
+      agentRunId: null,
+      resetEpoch: null,
+    });
+    const fpExec = computeActivityFilterFingerprint({
+      category: "EXECUTION",
+      entityType: null,
+      entityId: null,
+      proposalId: null,
+      executionId: null,
+      agentRunId: null,
+      resetEpoch: null,
+    });
+    expect(fpAll).not.toBe(fpExec);
+    const cursor = encodeActivityCursor({
+      workspaceId: WORKSPACE_A,
+      filterFingerprint: fpExec,
+      createdAt: new Date("2026-12-22T09:00:00.000Z"),
+      id: AUDIT_ID,
+    });
+    expect(() => decodeActivityCursor(cursor, WORKSPACE_A, fpAll)).toThrow();
+    expect(decodeActivityCursor(cursor, WORKSPACE_A, fpExec).id).toBe(AUDIT_ID);
   });
 });

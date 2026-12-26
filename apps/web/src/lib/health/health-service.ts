@@ -67,10 +67,18 @@ export class HealthService {
 
   public async getReadiness(): Promise<ReadinessEvaluationResult> {
     const startedAt = this.now();
-    const dbStartMs = Date.now();
 
-    const [dbOk, redisResult, simAResult, simBResult] = await Promise.all([
-      this.deps.pingDatabase().catch(() => false),
+    const measureDatabaseProbe = async (): Promise<{
+      readonly ok: boolean;
+      readonly latencyMs: number;
+    }> => {
+      const dbStartMs = Date.now();
+      const ok = await this.deps.pingDatabase().catch(() => false);
+      return { ok, latencyMs: Math.max(0, Date.now() - dbStartMs) };
+    };
+
+    const [dbProbe, redisResult, simAResult, simBResult] = await Promise.all([
+      measureDatabaseProbe(),
       this.deps.pingRedis().catch((): RedisProbeResult => ({
         ok: false,
         latencyMs: 0,
@@ -88,9 +96,10 @@ export class HealthService {
       })),
     ]);
 
+    const dbOk = dbProbe.ok;
     const dbCheck: DependencyProbeResultDto = {
       status: dbOk ? "ok" : "error",
-      latencyMs: Math.max(0, Date.now() - dbStartMs),
+      latencyMs: dbProbe.latencyMs,
       ...(!dbOk ? { detail: "database_unreachable" } : {}),
     };
 
@@ -165,7 +174,8 @@ export class HealthService {
         realWriteGuard: realWriteGuardCheck,
         geminiConfig: {
           status: isGeminiConfigured(this.env) ? "configured" : "unconfigured_fixed_only",
-          modelId: this.env.GEMINI_MODEL_ID?.trim() || PINNED_GEMINI_MODEL_ID,
+          modelId:
+            this.env.MODEL_ID?.trim() || this.env.GEMINI_MODEL_ID?.trim() || PINNED_GEMINI_MODEL_ID,
           affectsReadiness: false,
         },
       },

@@ -543,6 +543,13 @@ export function createSimulatorRequestHandler(
           workspaceId: logWorkspaceId,
           statusCode: simError.statusCode,
           errorCode: simError.code,
+          ...(simError.statusCode >= 500
+            ? {
+                metadata: {
+                  errorName: error instanceof Error ? error.name : undefined,
+                },
+              }
+            : {}),
         },
         options.logObserver,
       );

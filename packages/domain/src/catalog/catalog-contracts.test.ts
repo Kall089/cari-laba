@@ -5,6 +5,7 @@ import { isAppError } from "../errors/app-error";
 import {
   assertNoDuplicateExternalListings,
   buildExternalListingCompositeKey,
+  computeCatalogListingProfitability,
   connectionCapabilitiesDtoSchema,
   listConnectionsQuerySchema,
   listProductsQuerySchema,
@@ -302,5 +303,85 @@ describe("CORE-03 catalog domain contracts, mappers, and anti-ambiguity rules", 
       readStock: false,
       writeStock: false,
     });
+  });
+
+  it("computes backend-authoritative listing profitability and exposes feeRate/category filters (PHF-UX-03 / PHF-UX-04)", () => {
+    expect(listProductsQuerySchema.parse({ category: "Makanan & Minuman" }).category).toBe(
+      "Makanan & Minuman",
+    );
+
+    const completeCost = {
+      id: "00000000-0000-4000-8000-000000000001",
+      workspaceId: "00000000-0000-4000-8000-000000000099",
+      productId: "00000000-0000-4000-8000-000000000077",
+      version: 1,
+      cogs: 70_000n,
+      packaging: 5_000n,
+      sellerDiscount: 0n,
+      adsPerUnit: 5_000n,
+      returnsPerUnit: 0n,
+      otherFixedPerUnit: 0n,
+      completeness: "COMPLETE" as const,
+      source: { cogs: "OWNER_INPUT" },
+      assumptions: {},
+      currencyCode: "IDR" as const,
+      createdBy: null,
+      createdAt: new Date("2026-12-20T00:00:00.000Z"),
+    };
+
+    const baseListing: CatalogNestedListingRecord = {
+      id: "00000000-0000-4000-8000-000000000055",
+      workspaceId: "00000000-0000-4000-8000-000000000099",
+      connectionId: "00000000-0000-4000-8000-000000000088",
+      productId: "00000000-0000-4000-8000-000000000077",
+      provider: "simulator-a",
+      externalListingId: "EXT-PROF-1",
+      externalVariantId: null,
+      variantLabel: null,
+      providerSku: null,
+      title: "Kopi Arabika",
+      price: 100_000n,
+      currencyCode: "IDR",
+      stockSnapshot: "10.000",
+      status: "ACTIVE",
+      freshness: "FRESH",
+      observedAt: new Date("2026-12-20T00:00:00.000Z"),
+      requiresReconciliation: false,
+    };
+
+    const okProfit = computeCatalogListingProfitability(baseListing, completeCost, "0.10");
+    expect(okProfit.eligible).toBe(true);
+    expect(okProfit.effectiveFeeRate).toBe("0.1");
+    expect(okProfit.contributionPerUnit).toBe("10000");
+    expect(okProfit.margin).toBe("0.1");
+    expect(okProfit.breakEvenPrice).toBe("88889");
+    expect(okProfit.exclusionReason).toBeNull();
+
+    // Missing cost is NEVER coerced to 0
+    const missingCostProfit = computeCatalogListingProfitability(baseListing, null, "0.10");
+    expect(missingCostProfit.eligible).toBe(false);
+    expect(missingCostProfit.contributionPerUnit).toBeNull();
+    expect(missingCostProfit.margin).toBeNull();
+    expect(missingCostProfit.exclusionReason).toBe("cost_incomplete");
+
+    const connWithFee = toConnectionDto({
+      id: "00000000-0000-4000-8000-000000000088",
+      workspaceId: "00000000-0000-4000-8000-000000000099",
+      provider: "simulator-a",
+      externalShopId: "sim-a-shop-1",
+      displayName: "Toko A",
+      isSimulator: true,
+      status: "CONNECTED",
+      feeRate: "0.085",
+      simulatorFailMode: "NORMAL",
+      simulatorFailListingId: null,
+      capabilities: ["LIST_PRODUCTS", "GET_PRICE", "UPDATE_PRICE"],
+      lastSyncedAt: new Date("2026-12-20T00:00:00.000Z"),
+      lastSyncErrorCode: null,
+      createdAt: new Date("2026-12-20T00:00:00.000Z"),
+      updatedAt: new Date("2026-12-20T00:00:00.000Z"),
+    });
+    expect(connWithFee.feeRate).toBe("0.085");
+    expect(connWithFee.simulatorFailMode).toBe("NORMAL");
   });
 });

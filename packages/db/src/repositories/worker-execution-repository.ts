@@ -30,7 +30,20 @@ import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
 import { DEFAULT_TX_OPTIONS, type PrismaClientOrTransaction } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function resolvePriorExecutionCorrelationId(
+  tx: PrismaClientOrTransaction,
+  workspaceId: string,
+  executionId: string,
+): Promise<string> {
+  const latestAudit = await tx.auditLog.findFirst({
+    where: { workspaceId, executionId, correlationId: { not: null } },
+    orderBy: { createdAt: "desc" },
+    select: { correlationId: true },
+  });
+  return latestAudit?.correlationId ?? randomUUID();
+}
 
 function toNullableAuditUuid(value: string | null | undefined): string | null {
   if (!value) {
@@ -535,6 +548,11 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             },
           });
 
+          const priorCorrelationId = await resolvePriorExecutionCorrelationId(
+            tx,
+            exec.workspace_id,
+            exec.id,
+          );
           await this.appendAuditLog(tx, {
             workspaceId: exec.workspace_id,
             actorType: "SYSTEM",
@@ -544,7 +562,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             proposalId: exec.proposal_id,
             executionId: exec.id,
             version: null,
-            correlationId: randomUUID(),
+            correlationId: priorCorrelationId,
             resetEpoch: BigInt(exec.reset_epoch),
             payloadRedacted: {
               reason: "execute_by_deadline_exceeded_sweeper",
@@ -659,6 +677,11 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             });
           }
 
+          const priorCorrelationId = await resolvePriorExecutionCorrelationId(
+            tx,
+            exec.workspace_id,
+            exec.id,
+          );
           await this.appendAuditLog(tx, {
             workspaceId: exec.workspace_id,
             actorType: "SYSTEM",
@@ -668,7 +691,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             proposalId: exec.proposal_id,
             executionId: exec.id,
             version: null,
-            correlationId: randomUUID(),
+            correlationId: priorCorrelationId,
             resetEpoch: BigInt(exec.reset_epoch),
             payloadRedacted: {
               reason: "retry_execute_by_deadline_exceeded_sweeper",
@@ -797,6 +820,11 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             },
           });
 
+          const priorCorrelationId = await resolvePriorExecutionCorrelationId(
+            tx,
+            exec.workspace_id,
+            exec.id,
+          );
           await this.appendAuditLog(tx, {
             workspaceId: exec.workspace_id,
             actorType: "SYSTEM",
@@ -806,7 +834,7 @@ export class PrismaWorkerExecutionRepository implements WorkerExecutionPersisten
             proposalId: exec.proposal_id,
             executionId: exec.id,
             version: null,
-            correlationId: randomUUID(),
+            correlationId: priorCorrelationId,
             resetEpoch: BigInt(exec.reset_epoch),
             payloadRedacted: {
               attempts: exec.attempts,

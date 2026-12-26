@@ -1084,7 +1084,7 @@ export class PrismaDemoResetRepository
             workspaceId: resetRow.workspaceId,
             resetId: resetRow.resetId,
             targetEpoch: resetRow.targetEpoch,
-            correlationId: input.correlationId,
+            correlationId: resetRow.correlationId,
             now: input.now,
           });
           return { outcome: "DEADLINE_EXCEEDED" };
@@ -1639,8 +1639,10 @@ export class PrismaDemoResetRepository
             FOR UPDATE
           `);
 
-          const rows = await tx.$queryRaw<readonly { id: string; status: string }[]>(Prisma.sql`
-            SELECT id, status::text AS status
+          const rows = await tx.$queryRaw<
+            readonly { id: string; status: string; correlation_id: string }[]
+          >(Prisma.sql`
+            SELECT id, status::text AS status, correlation_id
             FROM demo_resets
             WHERE workspace_id = ${candidate.workspace_id}::uuid
               AND id = ${candidate.id}::uuid
@@ -1656,7 +1658,7 @@ export class PrismaDemoResetRepository
             workspaceId: candidate.workspace_id,
             resetId: candidate.reset_id,
             targetEpoch: BigInt(candidate.target_epoch),
-            correlationId: randomUUID(),
+            correlationId: locked.correlation_id,
             now,
           });
           return true;

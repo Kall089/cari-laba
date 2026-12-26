@@ -714,6 +714,15 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
       if (input.sanitizedContext !== undefined) {
         data.sanitizedContext = input.sanitizedContext as Prisma.InputJsonValue;
       }
+      if (input.inputTokens !== undefined) {
+        data.inputTokens = input.inputTokens;
+      }
+      if (input.outputTokens !== undefined) {
+        data.outputTokens = input.outputTokens;
+      }
+      if (input.usage !== undefined) {
+        data.usage = input.usage as Prisma.InputJsonValue;
+      }
 
       const updated = await client.agentRun.updateMany({
         where: {
@@ -775,6 +784,15 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
         };
         if (input.toolCallRecords !== undefined) {
           data.toolCalls = input.toolCallRecords as unknown as Prisma.InputJsonValue;
+        }
+        if (input.inputTokens !== undefined) {
+          data.inputTokens = input.inputTokens;
+        }
+        if (input.outputTokens !== undefined) {
+          data.outputTokens = input.outputTokens;
+        }
+        if (input.usage !== undefined) {
+          data.usage = input.usage as Prisma.InputJsonValue;
         }
 
         const updated = await client.agentRun.updateMany({
@@ -851,6 +869,15 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
     };
     if (input.toolCallRecords !== undefined) {
       data.toolCalls = input.toolCallRecords as unknown as Prisma.InputJsonValue;
+    }
+    if (input.inputTokens !== undefined) {
+      data.inputTokens = input.inputTokens;
+    }
+    if (input.outputTokens !== undefined) {
+      data.outputTokens = input.outputTokens;
+    }
+    if (input.usage !== undefined) {
+      data.usage = input.usage as Prisma.InputJsonValue;
     }
     const updated = await client.agentRun.updateMany({
       where: {

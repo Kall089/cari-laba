@@ -41,6 +41,40 @@ export class PrismaActivityRepository implements ActivityReadPersistencePort {
     try {
       const andClauses: Prisma.AuditLogWhereInput[] = [{ workspaceId: params.workspaceId }];
 
+      if (params.filters.category) {
+        switch (params.filters.category) {
+          case "AGENT":
+            andClauses.push({
+              OR: [
+                { event: { startsWith: "AGENT_" } },
+                { event: { startsWith: "GEMINI_CONSENT_" } },
+              ],
+            });
+            break;
+          case "DECISION":
+            andClauses.push({ event: { startsWith: "PROPOSAL_" } });
+            break;
+          case "EXECUTION":
+            andClauses.push({ event: { startsWith: "EXECUTION_" } });
+            break;
+          case "CATALOG":
+            andClauses.push({
+              OR: [
+                { event: { startsWith: "CATALOG_" } },
+                { event: { startsWith: "CONNECTION_" } },
+                { event: { startsWith: "PRODUCT_COST_" } },
+                { event: { startsWith: "PRICE_RECOMMENDATIONS_" } },
+              ],
+            });
+            break;
+          case "SYSTEM":
+            andClauses.push({
+              OR: [{ event: { startsWith: "AUTH_" } }, { event: { startsWith: "DEMO_RESET_" } }],
+            });
+            break;
+        }
+      }
+
       if (params.filters.entityType !== null) {
         andClauses.push({ entityType: params.filters.entityType });
       }

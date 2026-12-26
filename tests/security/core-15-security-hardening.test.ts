@@ -23,6 +23,7 @@ import { serializeSecurityLog, setSecurityLogObserver } from "@/lib/security/log
 
 import {
   assertBearerServiceAuth,
+  assertSimulatorRealWriteDisabled,
   serializeSimulatorLog,
   SimulatorHttpError,
 } from "../../apps/simulator/src/index";
@@ -426,5 +427,58 @@ describe("CORE-15 End-to-End Security Hardening Audit (EV-02 / EV-12)", () => {
     expect(parsedPrivacy.fixedModeWorksWithoutAi).toBe(true);
     expect(parsedPrivacy.syntheticDemoOnlyInMvp).toBe(true);
     expect(parsedPrivacy.retentionGovernanceStatus).toBe("OPEN_PENDING_LEGAL_REVIEW");
+  });
+
+  it("preserves numeric token metrics while redacting string tokens/JWT/CSRF, enforces simulator REAL_WRITE guard, and propagates X-Correlation-Id (PHF-OBS-01..08)", async () => {
+    // PHF-OBS-01: numeric token counts preserved; string secret tokens & JWT & inline x-csrf-token scrubbed
+    const fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123";
+    const line = serializeSecurityLog({
+      event: "agent_usage_metric_check",
+      requestId: "req-metric-1",
+      metadata: {
+        inputTokens: 1240,
+        outputTokens: 320,
+        totalTokens: 1560,
+        token: "secret-string-token-value",
+        sessionToken: "secret-session-value",
+        notes: `header x-csrf-token=csrf_secret_abc and jwt ${fakeJwt}`,
+      },
+    });
+    const parsed = JSON.parse(line) as { metadata: Record<string, unknown> };
+    expect(parsed.metadata.inputTokens).toBe(1240);
+    expect(parsed.metadata.outputTokens).toBe(320);
+    expect(parsed.metadata.totalTokens).toBe(1560);
+    expect(parsed.metadata.token).toBe("[REDACTED]");
+    expect(parsed.metadata.sessionToken).toBe("[REDACTED]");
+    expect(line).not.toContain("secret-string-token-value");
+    expect(line).not.toContain("csrf_secret_abc");
+    expect(line).not.toContain("eyJzdWIiOiIxMjM0NTY3ODkwIn0");
+
+    // PHF-OBS-06: Simulator REAL_WRITE_ENABLED=false fail-closed
+    expect(() => assertSimulatorRealWriteDisabled({ REAL_WRITE_ENABLED: "true" })).toThrow();
+    expect(() => assertSimulatorRealWriteDisabled({ REAL_WRITE_ENABLED: "false" })).not.toThrow();
+
+    // PHF-OBS-04: HealthService measures database latency and prefers MODEL_ID over GEMINI_MODEL_ID
+    const ready = await new HealthService({
+      pingDatabase: async () => true,
+      pingRedis: async () => ({ ok: true, latencyMs: 2 }),
+      checkSimulatorHealth: async () => ({ ok: true, latencyMs: 3 }),
+      env: {
+        NODE_ENV: "test",
+        REAL_WRITE_ENABLED: "false",
+        MODEL_ID: "gemini-3.1-flash-lite",
+        GEMINI_MODEL_ID: "legacy-ignored-model",
+      },
+    }).getReadiness();
+    expect(ready.httpStatus).toBe(200);
+    expect(typeof ready.body.checks.database.latencyMs).toBe("number");
+    expect(ready.body.checks.database.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(ready.body.checks.geminiConfig.modelId).toBe("gemini-3.1-flash-lite");
+
+    // PHF-OBS-05 / PHF-OBS-08: jsonError emits both X-Request-Id and X-Correlation-Id
+    const res = jsonError(new Error("Synthetic unhandled failure"), "req-corr-555");
+    expect(res.status).toBe(500);
+    expect(res.headers.get("x-request-id")).toBe("req-corr-555");
+    expect(res.headers.get("x-correlation-id")).toBe("req-corr-555");
   });
 });

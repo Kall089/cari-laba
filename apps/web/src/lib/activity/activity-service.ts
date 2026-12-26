@@ -51,6 +51,7 @@ export class ActivityService {
     const query = parsed.data;
     const limit = query.limit ?? DEFAULT_ACTIVITY_PAGE_LIMIT;
     const filters: ActivityQueryFilters = {
+      category: query.category ?? null,
       entityType: query.entityType ?? null,
       entityId: query.entityId ?? null,
       proposalId: query.proposalId ?? null,
