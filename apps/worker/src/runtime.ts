@@ -214,6 +214,7 @@ export function createPriceExecutionWorkerRuntime(
     logWorkerEvent({
       level: "error",
       event: "bullmq_job_failed",
+      correlationId: typeof jobData?.correlationId === "string" ? jobData.correlationId : undefined,
       executionId: typeof jobData?.executionId === "string" ? jobData.executionId : undefined,
       eventId: typeof jobData?.eventId === "string" ? jobData.eventId : undefined,
       errorCode: "WORKER_JOB_FAILED",

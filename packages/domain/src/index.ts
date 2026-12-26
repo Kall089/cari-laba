@@ -279,7 +279,9 @@ export {
   MAX_CATALOG_PAGE_LIMIT,
   MAX_NESTED_LISTINGS_PER_PRODUCT,
   MAX_SYNC_LISTINGS_PER_REQUEST,
+  computeCatalogListingProfitability,
   nestedListingDtoSchema,
+  nestedListingProfitabilityDtoSchema,
   parseCanonicalProvider,
   productCatalogItemDtoSchema,
   providerCodeSchema,
@@ -311,6 +313,7 @@ export {
   type ListingProductMatchDecision,
   type MarketplaceCatalogSyncPort,
   type NestedListingDto,
+  type NestedListingProfitabilityDto,
   type ProductCatalogItemDto,
   type ProductMatchCandidate,
   type ProductMasterValidationInput,
@@ -766,7 +769,9 @@ export {
 } from "./executions/worker-execution-contracts";
 
 export {
+  ACTIVITY_CATEGORIES,
   activityActorDtoSchema,
+  activityCategorySchema,
   activityEntityDtoSchema,
   activityEvidenceDtoSchema,
   activityItemDtoSchema,
@@ -781,6 +786,7 @@ export {
   listActivityResponseDtoSchema,
   MAX_ACTIVITY_PAGE_LIMIT,
   type ActivityActorDto,
+  type ActivityCategory,
   type ActivityCursorData,
   type ActivityEntityDto,
   type ActivityEvidenceDto,

@@ -2,9 +2,11 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   AppError,
   DEFAULT_CATALOG_PAGE_LIMIT,
+  formatDecimalRate,
   MAX_CATALOG_PAGE_LIMIT,
   MAX_NESTED_LISTINGS_PER_PRODUCT,
   parseCanonicalProvider,
+  parseDecimalRate,
   providerCapabilitySchema,
   simulatorFailModeSchema,
   updateConnectionFaultModeResponseDtoSchema,
@@ -151,6 +153,25 @@ function parseSimulatorFailMode(value: string | null | undefined): SimulatorFail
   return parsed.success ? parsed.data : null;
 }
 
+function formatOptionalFeeRate(
+  value: Prisma.Decimal | string | number | null | undefined,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const raw =
+    typeof value === "string"
+      ? value
+      : typeof value === "number"
+        ? value.toFixed(6)
+        : value.toFixed(6);
+  try {
+    return formatDecimalRate(parseDecimalRate(raw, "connection.feeRate"));
+  } catch {
+    return null;
+  }
+}
+
 function mapConnectionRow(row: {
   id: string;
   workspaceId: string;
@@ -159,6 +180,7 @@ function mapConnectionRow(row: {
   displayName: string;
   isSimulator: boolean;
   status: ConnectionStatus;
+  feeRate?: Prisma.Decimal | string | number | null;
   capabilities: Prisma.JsonValue;
   simulatorFailMode?: string | null;
   simulatorFailListingId?: string | null;
@@ -175,6 +197,7 @@ function mapConnectionRow(row: {
     displayName: row.displayName,
     isSimulator: row.isSimulator,
     status: row.status,
+    feeRate: formatOptionalFeeRate(row.feeRate),
     capabilities: parseCapabilities(row.capabilities),
     simulatorFailMode: parseSimulatorFailMode(row.simulatorFailMode),
     simulatorFailListingId: row.simulatorFailListingId ?? null,
@@ -240,6 +263,10 @@ export class PrismaCatalogRepository
             )
           )`,
         );
+      }
+
+      if (filter.category) {
+        conditions.push(Prisma.sql`LOWER(COALESCE(p.category, '')) = LOWER(${filter.category})`);
       }
 
       if (filter.connectionId) {
@@ -540,6 +567,7 @@ export class PrismaCatalogRepository
           displayName: true,
           isSimulator: true,
           status: true,
+          feeRate: true,
           capabilities: true,
           simulatorFailMode: true,
           simulatorFailListingId: true,
@@ -596,6 +624,7 @@ export class PrismaCatalogRepository
           displayName: true,
           isSimulator: true,
           status: true,
+          feeRate: true,
           capabilities: true,
           simulatorFailMode: true,
           simulatorFailListingId: true,

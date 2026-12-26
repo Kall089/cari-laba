@@ -565,6 +565,9 @@ export interface TransitionAgentRunStatusInput {
   readonly errorCode?: string | null;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
   readonly sanitizedContext?: Readonly<Record<string, unknown>>;
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface FailAgentRunWithErrorInput {
@@ -575,6 +578,9 @@ export interface FailAgentRunWithErrorInput {
   readonly endedAt: Date;
   readonly errorCode: string;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface CompleteTimedOutAgentRunInput {
@@ -583,6 +589,9 @@ export interface CompleteTimedOutAgentRunInput {
   readonly fromStatuses: readonly AgentRunStatus[];
   readonly endedAt: Date;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface LiveWorkspaceResetSnapshot {

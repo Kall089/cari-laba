@@ -70,11 +70,22 @@ export function createCatalogDependenciesFromEnv(
   if (simConfig !== null) {
     const httpClient = new SimulatorHttpClient(simConfig, {
       telemetryObserver: (entry) => {
+        let requestId = "simulator-client";
+        let metadata: Record<string, unknown> = { entry };
+        try {
+          const parsed = JSON.parse(entry) as Record<string, unknown>;
+          if (typeof parsed.correlationId === "string" && parsed.correlationId.length > 0) {
+            requestId = parsed.correlationId;
+          }
+          metadata = parsed;
+        } catch {
+          // Keep fallback string entry
+        }
         logSecurityEvent({
           event: "simulator_http_telemetry",
           level: "warn",
-          requestId: "simulator-client",
-          metadata: { entry },
+          requestId,
+          metadata,
         });
       },
     });

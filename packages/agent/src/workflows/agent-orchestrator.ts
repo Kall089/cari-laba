@@ -91,12 +91,26 @@ export interface AgentWorkflowExecutionContext {
   readonly checkDeadline: () => void;
   readonly signal?: AbortSignal;
   readonly verifyWorkspaceActive: () => Promise<void>;
+  readonly onTelemetrySnapshot?: (snapshot: AgentWorkflowUsageTelemetry) => void;
   readonly now: () => Date;
+}
+
+export interface AgentWorkflowUsageTelemetry {
+  readonly modelCallsUsed: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reservedMicroUsd: string;
+  readonly settledMicroUsd: string;
+  readonly heldMicroUsd: string;
+  readonly earlyWarningTriggered: boolean;
+  readonly validationOutcome:
+    "passed" | "fallback_grounded" | "clarification" | "local_short_circuit" | "in_progress";
 }
 
 export interface AgentWorkflowExecutionOutcome {
   readonly finalStatus: "COMPLETED" | "WAITING_CLARIFICATION";
   readonly clarificationContext?: Readonly<Record<string, unknown>>;
+  readonly telemetry?: AgentWorkflowUsageTelemetry;
 }
 
 function buildSecretRefusalSummary() {
@@ -419,6 +433,24 @@ export async function executeAgentWorkflow(
     now: ctx.now,
   });
 
+  const emitBudgetTelemetry = (
+    validationOutcome: AgentWorkflowUsageTelemetry["validationOutcome"],
+  ): AgentWorkflowUsageTelemetry => {
+    const snap = budgetGuard.getTelemetry();
+    const record: AgentWorkflowUsageTelemetry = {
+      modelCallsUsed: snap.modelCallsUsed,
+      inputTokens: snap.cumulativeInputTokens,
+      outputTokens: snap.cumulativeOutputTokens,
+      reservedMicroUsd: snap.totalReservedMicroUsd.toString(10),
+      settledMicroUsd: snap.totalSettledMicroUsd.toString(10),
+      heldMicroUsd: snap.totalHeldMicroUsd.toString(10),
+      earlyWarningTriggered: snap.earlyWarningTriggered,
+      validationOutcome,
+    };
+    ctx.onTelemetrySnapshot?.(record);
+    return record;
+  };
+
   // Align AGENT workflow defaults with FIXED `margin_review` parity (`PHD-08`, `MVP_CORE_MAXIMIZATION.md §9.3`).
   const isMarginReviewPricingWorkflow =
     ctx.request.workflow?.type === "margin_review" &&
@@ -505,16 +537,21 @@ export async function executeAgentWorkflow(
   for (let turn = 0; turn < AGENT_MAX_MODEL_CALLS_PER_RUN; turn += 1) {
     ctx.checkDeadline();
 
-    const response = await budgetGuard.executeGuardedModelTurn({
-      systemInstruction,
-      contents,
-      tools: runToolDeclarations,
-      signal: ctx.signal,
-      timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
-      correlationId: ctx.correlationId,
-      verifyConsentBeforeCall: verifyLiveConsent,
-      verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
-    });
+    let response;
+    try {
+      response = await budgetGuard.executeGuardedModelTurn({
+        systemInstruction,
+        contents,
+        tools: runToolDeclarations,
+        signal: ctx.signal,
+        timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
+        correlationId: ctx.correlationId,
+        verifyConsentBeforeCall: verifyLiveConsent,
+        verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
+      });
+    } finally {
+      emitBudgetTelemetry("in_progress");
+    }
 
     if (!planCompletedEmitted) {
       planCompletedEmitted = true;
@@ -706,6 +743,7 @@ export async function executeAgentWorkflow(
         observedOptionCount: options.length,
         toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
       },
+      telemetry: emitBudgetTelemetry("clarification"),
     };
   }
 
@@ -763,7 +801,10 @@ export async function executeAgentWorkflow(
       });
 
       await ctx.emitEvent(summaryEvent);
-      return { finalStatus: "COMPLETED" };
+      return {
+        finalStatus: "COMPLETED",
+        telemetry: emitBudgetTelemetry("passed"),
+      };
     }
   }
 
@@ -786,5 +827,8 @@ export async function executeAgentWorkflow(
   );
   await ctx.emitEvent(fallbackSummary);
 
-  return { finalStatus: "COMPLETED" };
+  return {
+    finalStatus: "COMPLETED",
+    telemetry: emitBudgetTelemetry("fallback_grounded"),
+  };
 }

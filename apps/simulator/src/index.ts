@@ -1,4 +1,8 @@
-export { loadSimulatorConfig, type SimulatorRuntimeConfig } from "./config.ts";
+export {
+  assertSimulatorRealWriteDisabled,
+  loadSimulatorConfig,
+  type SimulatorRuntimeConfig,
+} from "./config.ts";
 export {
   evaluateWriteFault,
   parsePositiveIdrBigInt,

@@ -27,10 +27,15 @@ const nonNegativeEpochStringSchema = z
   .trim()
   .regex(/^(0|[1-9][0-9]{0,18})$/, "resetEpoch harus berupa integer non-negatif.");
 
+export const ACTIVITY_CATEGORIES = ["AGENT", "DECISION", "EXECUTION", "CATALOG", "SYSTEM"] as const;
+export type ActivityCategory = (typeof ACTIVITY_CATEGORIES)[number];
+export const activityCategorySchema = z.enum(ACTIVITY_CATEGORIES);
+
 export const listActivityQuerySchema = z
   .object({
     cursor: z.string().trim().min(1).max(512).optional(),
     limit: z.coerce.number().int().min(1).max(MAX_ACTIVITY_PAGE_LIMIT).optional(),
+    category: activityCategorySchema.optional(),
     entityType: z.string().trim().min(1).max(64).optional(),
     entityId: z.string().uuid().optional(),
     proposalId: z.string().uuid().optional(),
@@ -43,6 +48,7 @@ export const listActivityQuerySchema = z
 export type ListActivityQueryInput = z.infer<typeof listActivityQuerySchema>;
 
 export interface ActivityQueryFilters {
+  readonly category?: ActivityCategory | null;
   readonly entityType: string | null;
   readonly entityId: string | null;
   readonly proposalId: string | null;
@@ -206,6 +212,7 @@ export function computeActivityFilterFingerprint(filters: ActivityQueryFilters):
     filters.executionId ?? "",
     filters.agentRunId ?? "",
     filters.resetEpoch !== null ? filters.resetEpoch.toString() : "",
+    ...(filters.category ? [`cat:${filters.category}`] : []),
   ].join("|");
 }
 
@@ -321,18 +328,27 @@ const EVENT_SUMMARY_MAP: Readonly<Record<string, string>> = {
   AUTH_LOGIN_SUCCEEDED: "Pemilik usaha berhasil masuk ke sesi workspace.",
   AUTH_LOGOUT: "Sesi pemilik usaha diakhiri.",
   CATALOG_SYNCED: "Sinkronisasi katalog marketplace selesai dijalankan.",
+  CONNECTION_CATALOG_SYNCED: "Sinkronisasi katalog marketplace selesai dijalankan.",
+  CONNECTION_FAULT_MODE_UPDATED: "Mode simulasi gangguan koneksi diperbarui pada workspace demo.",
   PRODUCT_COST_UPDATED: "Konfigurasi biaya produk diperbarui ke versi baru.",
   PRICE_RECOMMENDATIONS_GENERATED: "Rekomendasi harga deterministik selesai dihitung.",
   GEMINI_CONSENT_GRANTED: "Persetujuan penggunaan AI Agent (Gemini) diaktifkan oleh pemilik.",
   GEMINI_CONSENT_REVOKED: "Persetujuan penggunaan AI Agent (Gemini) dicabut oleh pemilik.",
+  AGENT_RUN_STARTED: "Sesi AI Agent dimulai.",
+  AGENT_RUN_WAITING_CLARIFICATION: "AI Agent meminta klarifikasi sebelum melanjutkan.",
   AGENT_RUN_COMPLETED: "Sesi AI Agent selesai dijalankan.",
+  AGENT_RUN_FAILED: "Sesi AI Agent berhenti karena kendala validasi atau layanan.",
   PROPOSAL_CREATED: "Usulan perubahan harga baru dibuat dan menunggu persetujuan pemilik.",
   PROPOSAL_REVISED: "Usulan perubahan harga direvisi ke versi baru (atomik).",
   PROPOSAL_REJECTED: "Usulan perubahan harga ditolak oleh pemilik usaha.",
   PROPOSAL_EXPIRED: "Usulan perubahan harga kedaluwarsa sebelum disetujui.",
+  PROPOSAL_SUPERSEDED: "Usulan perubahan harga digantikan oleh versi baru.",
   PROPOSAL_APPROVED: "Usulan perubahan harga disetujui pemilik dan masuk antrean eksekusi.",
   EXECUTION_RETRY_QUEUED: "Percobaan ulang manual eksekusi harga dimasukkan ke antrean.",
+  EXECUTION_RETRY_EXPIRED: "Masa percobaan ulang eksekusi habis melewati batas executeBy.",
   EXECUTION_ABANDONED: "Retry eksekusi harga dinonaktifkan oleh pemilik tanpa menulis ke toko.",
+  EXECUTION_RETRY_ABANDONED:
+    "Retry eksekusi harga dinonaktifkan oleh pemilik tanpa menulis ke toko.",
   EXECUTION_VERIFIED: "Perubahan harga terverifikasi melalui read-back harga aktual toko.",
   EXECUTION_RECONCILED_VERIFIED:
     "Eksekusi ambigu berhasil direkonsiliasi dan terbukti sesuai target melalui read-back.",

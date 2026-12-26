@@ -72,13 +72,25 @@ function validateDatabaseUrl(raw: string | undefined, nodeEnv: string): string |
   return value;
 }
 
+export function assertSimulatorRealWriteDisabled(
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const raw = env.REAL_WRITE_ENABLED?.trim().toLowerCase();
+  if (raw !== undefined && raw !== "" && raw !== "false" && raw !== "0") {
+    throw new Error(
+      "REAL_WRITE_ENABLED must remain false in CariLaba MVP Inti (simulator startup fail-closed).",
+    );
+  }
+}
+
 /**
- * Loads and validates simulator runtime configuration (ADR-005, DG-4.1, DG-4.2).
+ * Loads and validates simulator runtime configuration (ADR-005, DG-4.1, DG-4.2, PHF-OBS-06).
  * Never reads CariLaba's application DATABASE_URL to preserve hard database isolation.
  */
 export function loadSimulatorConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SimulatorRuntimeConfig {
+  assertSimulatorRealWriteDisabled(env);
   const nodeEnv = env.NODE_ENV?.trim() || "development";
   const host = env.SIMULATOR_HOST?.trim() || "127.0.0.1";
   const port = parseStrictPositiveInt(env.SIMULATOR_PORT, 4010, "SIMULATOR_PORT", 0, 65535);

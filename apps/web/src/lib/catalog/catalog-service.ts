@@ -104,6 +104,7 @@ export class CatalogService {
       actor.workspaceId,
       {
         q: query.q,
+        category: query.category,
         status: query.status,
         connectionId: query.connectionId,
         costCompleteness: query.costCompleteness,
@@ -123,13 +124,23 @@ export class CatalogService {
     }
 
     const productIds = page.items.map((product) => product.id);
-    const [latestCosts, boundedListings] = await Promise.all([
+    const [latestCosts, boundedListings, connectionsPage] = await Promise.all([
       this.catalogRepo.findLatestCostsByProductIds(actor.workspaceId, productIds),
       this.catalogRepo.listBoundedListingsByProductIds(actor.workspaceId, productIds, {
         maxPerProduct: MAX_NESTED_LISTINGS_PER_PRODUCT,
         connectionId: query.connectionId,
       }),
+      Promise.resolve(
+        this.catalogRepo.listConnections(actor.workspaceId, {}, { cursor: null, limit: 50 }),
+      )
+        .then((res) => res ?? { items: [], nextCursor: null, hasMore: false })
+        .catch(() => ({ items: [], nextCursor: null, hasMore: false })),
     ]);
+
+    const connectionFeeRates = new Map<string, string | null>();
+    for (const conn of connectionsPage.items) {
+      connectionFeeRates.set(conn.id, conn.feeRate ?? null);
+    }
 
     return {
       items: page.items.map((product) =>
@@ -137,6 +148,7 @@ export class CatalogService {
           product,
           latestCosts.get(product.id) ?? null,
           boundedListings.get(product.id),
+          connectionFeeRates,
         ),
       ),
       nextCursor: page.nextCursor,

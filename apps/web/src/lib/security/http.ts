@@ -15,7 +15,8 @@ const MAX_DEFAULT_JSON_BYTES = 16 * 1024;
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9._-]{8,64}$/;
 
 export function getOrCreateRequestId(request: Request): string {
-  const incoming = request.headers.get("x-request-id")?.trim();
+  const incoming =
+    request.headers.get("x-request-id")?.trim() || request.headers.get("x-correlation-id")?.trim();
   if (incoming && REQUEST_ID_PATTERN.test(incoming)) {
     return incoming;
   }
@@ -228,6 +229,7 @@ export function jsonSuccess<T>(
   const headers = new Headers(options.headers);
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("X-Request-Id", options.requestId);
+  headers.set("X-Correlation-Id", options.requestId);
   headers.set("Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
 
@@ -246,6 +248,10 @@ export function jsonError(error: unknown, requestId: string): Response {
       level: "error",
       requestId,
       errorCode: appError.code,
+      metadata: {
+        errorCategory: appError.category,
+        errorName: error instanceof Error ? error.name : undefined,
+      },
     });
   } else if (appError.statusCode === 401 || appError.statusCode === 403) {
     logSecurityEvent({
@@ -260,6 +266,7 @@ export function jsonError(error: unknown, requestId: string): Response {
   const headers = new Headers();
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("X-Request-Id", requestId);
+  headers.set("X-Correlation-Id", requestId);
   headers.set("Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
 

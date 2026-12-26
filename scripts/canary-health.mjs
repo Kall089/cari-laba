@@ -88,7 +88,7 @@ async function probeEndpoint(name, baseUrl, path, timeoutMs) {
     return {
       name,
       target: `${safeBase}${path}`,
-      ok: response.ok,
+      ok: response.ok && summaryStatus === "ok",
       statusCode: response.status,
       latencyMs,
       status: summaryStatus,
@@ -128,12 +128,12 @@ async function main() {
   };
 
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  process.exit(allHealthy ? 0 : 1);
+  process.exitCode = allHealthy ? 0 : 1;
 }
 
 main().catch(() => {
   process.stderr.write(
     `${JSON.stringify({ ts: new Date().toISOString(), service: "carilaba-canary", overall: "FAIL", detail: "unexpected_error" })}\n`,
   );
-  process.exit(1);
+  process.exitCode = 1;
 });

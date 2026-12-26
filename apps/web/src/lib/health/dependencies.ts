@@ -22,8 +22,18 @@ export function createHealthDependencies(
   const prisma = options.prisma ?? getPrismaClient();
   const env = options.env ?? process.env;
   const workerRepo = new PrismaWorkerExecutionRepository(prisma);
-  const simConfig = loadSimulatorClientConfig(env);
-  const simHttpClient = simConfig ? new SimulatorHttpClient(simConfig) : null;
+
+  // Never crash dependency creation on REAL_WRITE_ENABLED=true or malformed Simulator URL
+  // so `GET /api/health/ready` always returns structured `503 degraded` (`PHF-OBS-03`).
+  let simHttpClient: SimulatorHttpClient | null = null;
+  let simConfigErrorDetail: string | null = null;
+  try {
+    const simConfig = loadSimulatorClientConfig(env);
+    simHttpClient = simConfig ? new SimulatorHttpClient(simConfig) : null;
+  } catch {
+    simHttpClient = null;
+    simConfigErrorDetail = "config_invalid";
+  }
 
   const healthService = new HealthService({
     pingDatabase: () => workerRepo.pingDatabase(),
@@ -31,7 +41,11 @@ export function createHealthDependencies(
     pingRedis: () => pingRedisTcp(env.REDIS_URL, 2_000),
     checkSimulatorHealth: async (provider) => {
       if (!simHttpClient) {
-        return { ok: false, latencyMs: 0, detail: "unconfigured" };
+        return {
+          ok: false,
+          latencyMs: 0,
+          detail: simConfigErrorDetail ?? "unconfigured",
+        };
       }
       return simHttpClient.checkProviderHealth(provider, 2_000);
     },
