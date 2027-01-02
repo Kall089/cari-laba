@@ -21,22 +21,22 @@ import {
  */
 
 export const CONTRIBUTION_MARGIN_DISCLAIMER =
-  "Margin kontribusi dihitung dari harga jual dikurangi fee marketplace dan biaya produk per unit, bukan laba bersih usaha.";
+  "Untung dihitung dari harga jual dikurangi potongan toko dan modal per barang (margin kontribusi), bukan laba bersih usaha.";
 
 export const PROJECTION_SENSITIVITY_DISCLAIMER =
-  "Proyeksi dampak bulanan bersifat simulasi sensitivitas berbasis asumsi volume, bukan jaminan realisasi keuntungan atau peramalan permintaan.";
+  "Perkiraan per bulan adalah simulasi dari asumsi jumlah terjual, bukan jaminan uang yang akan diterima.";
 
 export const ESTIMATED_COST_DISCLAIMER =
-  "Satu atau lebih produk menggunakan biaya berstatus ESTIMATED (perkiraan); tinjau asumsi biaya sebelum menetapkan harga.";
+  "Sebagian modal masih angka perkiraan. Periksa modalnya sebelum memutuskan harga.";
 
 export const INCOMPLETE_COST_DISCLAIMER =
-  "Listing dengan biaya wajib belum lengkap (INCOMPLETE) dilewati dan tidak pernah dihitung sebagai biaya Rp0.";
+  "Harga yang modalnya belum lengkap dilewati, tidak pernah dihitung seolah modalnya nol.";
 
 export const STALE_DATA_DISCLAIMER =
-  "Sebagian listing memiliki status kesegaran data non-FRESH (STALE/CONFLICT/UNKNOWN); lakukan sinkronisasi ulang sebelum membuat proposal perubahan harga.";
+  "Sebagian data toko belum terbaru. Ambil data terbaru di halaman Toko sebelum membuat usulan.";
 
 export const PROPOSAL_DEFERRED_CORE09_DISCLAIMER =
-  "Pembuatan draf proposal otomatis belum aktif pada fase ini (menunggu integrasi CORE-09); belum ada proposal atau perubahan harga eksternal yang dibuat.";
+  "Ini baru hitungan. Belum ada usulan yang dibuat dan belum ada harga toko yang berubah.";
 
 export type GroundedTextSegment =
   | { readonly kind: "trusted_text"; readonly text: string }

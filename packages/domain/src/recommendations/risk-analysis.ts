@@ -40,15 +40,15 @@ import {
  */
 
 export const RISK_SENSITIVITY_DISCLAIMER =
-  "Simulasi sensitivitas berdasarkan asumsi volume bulanan — bukan prediksi permintaan, jaminan penjualan, atau realisasi laba bersih.";
+  "Perkiraan dengan asumsi jumlah terjual per bulan. Bukan prediksi permintaan, jaminan penjualan, atau laba bersih yang sudah diterima.";
 
 export const STANDARD_VOLUME_DROP_SCENARIOS: readonly {
   readonly dropRate: DecimalRate;
   readonly label: string;
 }[] = Object.freeze([
-  { dropRate: parseDecimalRate("0", "volumeDropRate"), label: "Volume tetap (0%)" },
-  { dropRate: parseDecimalRate("0.2", "volumeDropRate"), label: "Volume turun 20%" },
-  { dropRate: parseDecimalRate("0.4", "volumeDropRate"), label: "Volume turun 40%" },
+  { dropRate: parseDecimalRate("0", "volumeDropRate"), label: "Penjualan tetap" },
+  { dropRate: parseDecimalRate("0.2", "volumeDropRate"), label: "Penjualan turun 20%" },
+  { dropRate: parseDecimalRate("0.4", "volumeDropRate"), label: "Penjualan turun 40%" },
 ]);
 
 function assertIdrRange(value: bigint, field: string): IdrAmount {

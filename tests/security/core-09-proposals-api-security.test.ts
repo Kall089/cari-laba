@@ -224,7 +224,7 @@ function makeSecurityHarness() {
           aggregateStatus: "PENDING" as const,
           isSensitivitySimulation: true as const,
           disclaimer:
-            "Simulasi sensitivitas berdasarkan asumsi volume bulanan — bukan prediksi permintaan, jaminan penjualan, atau realisasi laba bersih.",
+            "Perkiraan dengan asumsi jumlah terjual per bulan. Bukan prediksi permintaan, jaminan penjualan, atau laba bersih yang sudah diterima.",
         },
       };
     }),
