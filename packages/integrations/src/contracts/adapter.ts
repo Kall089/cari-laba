@@ -149,6 +149,8 @@ export interface ResetReadBackVerificationResult {
   readonly computedDigest: string;
   readonly expectedDigest: string;
   readonly observedResetEpoch: number;
+  readonly observedAt: Date;
+  readonly items: readonly NormalizedMarketplaceProduct[];
 }
 
 export interface SimulatorControlAdapter {

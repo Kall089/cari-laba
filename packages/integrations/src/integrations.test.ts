@@ -13,6 +13,7 @@ import {
   loadSimulatorClientConfig,
   mapIntegrationErrorToAppError,
   SimulatorCatalogSyncAdapter,
+  SimulatorDemoResetAdapter,
   SimulatorFaultControlAdapter,
   SimulatorHttpClient,
   SimulatorMarketplaceAdapter,
@@ -492,5 +493,93 @@ describe("CORE-04 T-CORE-04-ADAPT — Marketplace Adapter Contract Suite (INT-01
     for (const [ie, expectedCode] of sampleMappings) {
       expect(mapIntegrationErrorToAppError(ie).code).toBe(expectedCode);
     }
+  });
+
+  it("CORE-14 CP14-04: SimulatorDemoResetAdapter resets Simulator A & B independently, returns verified listings with null prices preserved, and detects digest mismatches", async () => {
+    const demoResetAdapter = new SimulatorDemoResetAdapter(adapter, {
+      env: { REAL_WRITE_ENABLED: "false" },
+    });
+    const ws = randomUUID();
+    const resetId = randomUUID();
+
+    // Mutate both sim-a and sim-b before reset
+    await adapter.updatePrice(
+      { workspaceId: ws, provider: "simulator-a", resetEpoch: 0, correlationId: "c14-mut-a" },
+      {
+        externalListingId: "EXT-SIM-A-KOPI-01",
+        expectedPrice: "100000",
+        targetPrice: "118000",
+        idempotencyKey: "c14-mut-a:1",
+      },
+    );
+    await adapter.updatePrice(
+      { workspaceId: ws, provider: "simulator-b", resetEpoch: 0, correlationId: "c14-mut-b" },
+      {
+        externalListingId: "EXT-SIM-B-KOPI-01",
+        externalVariantId: "VAR-250G",
+        expectedPrice: "105000",
+        targetPrice: "115000",
+        idempotencyKey: "c14-mut-b:1",
+      },
+    );
+
+    const ackA = await demoResetAdapter.resetWorkspace(
+      { workspaceId: ws, provider: "simulator-a", resetEpoch: 0, correlationId: "c14-rst-a" },
+      { resetId, expectedEpoch: 0, newEpoch: 1 },
+    );
+    const ackB = await demoResetAdapter.resetWorkspace(
+      { workspaceId: ws, provider: "simulator-b", resetEpoch: 0, correlationId: "c14-rst-b" },
+      { resetId, expectedEpoch: 0, newEpoch: 1 },
+    );
+    expect(ackA.resetEpoch).toBe(1);
+    expect(ackB.resetEpoch).toBe(1);
+
+    // Partial recovery replay with identical resetId & expectedEpoch/newEpoch replays cleanly
+    const replayAckA = await demoResetAdapter.resetWorkspace(
+      { workspaceId: ws, provider: "simulator-a", resetEpoch: 0, correlationId: "c14-rst-a2" },
+      { resetId, expectedEpoch: 0, newEpoch: 1 },
+    );
+    expect(replayAckA.fixtureDigest).toBe(ackA.fixtureDigest);
+
+    const rbA = await demoResetAdapter.verifyResetReadBack(
+      { workspaceId: ws, provider: "simulator-a", resetEpoch: 1, correlationId: "c14-rb-a" },
+      {
+        resetEpoch: 1,
+        expectedDigest: ackA.fixtureDigest,
+        expectedListingCount: ackA.listingCount,
+        fixtureVersion: ackA.fixtureVersion,
+      },
+    );
+    expect(rbA.verified).toBe(true);
+    expect(rbA.observedListingCount).toBe(ackA.listingCount);
+    expect(rbA.listings.find((l) => l.externalListingId === "EXT-SIM-A-KOPI-01")?.price).toBe(
+      100_000n,
+    );
+    expect(
+      rbA.listings.find((l) => l.externalListingId === "EXT-SIM-A-NULLPRICE-01")?.price,
+    ).toBeNull();
+
+    const rbMismatch = await demoResetAdapter.verifyResetReadBack(
+      { workspaceId: ws, provider: "simulator-b", resetEpoch: 1, correlationId: "c14-rb-bad" },
+      {
+        resetEpoch: 1,
+        expectedDigest: "0".repeat(64),
+        expectedListingCount: ackB.listingCount,
+        fixtureVersion: ackB.fixtureVersion,
+      },
+    );
+    expect(rbMismatch.verified).toBe(false);
+
+    await expect(
+      demoResetAdapter.resetWorkspace(
+        {
+          workspaceId: ws,
+          provider: "shopee" as never,
+          resetEpoch: 0,
+          correlationId: "c14-non-sim",
+        },
+        { resetId, expectedEpoch: 0, newEpoch: 1 },
+      ),
+    ).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE", statusCode: 422 });
   });
 });

@@ -1,4 +1,5 @@
 import { AppError } from "@carilaba/domain";
+import { assertRealMarketplaceWriteDisabled } from "@carilaba/integrations";
 
 import { parseAllowedOrigins } from "../security/origin-csrf";
 
@@ -56,6 +57,8 @@ function parseTrustedProxyHops(raw: string | undefined): number {
 export function resolveAuthRuntimeConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): AuthRuntimeConfig {
+  assertRealMarketplaceWriteDisabled(env);
+
   const nodeEnv = env.NODE_ENV?.trim();
   const isLocalDevOrTest = nodeEnv === "development" || nodeEnv === "test";
 

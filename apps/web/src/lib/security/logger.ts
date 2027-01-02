@@ -1,62 +1,14 @@
-const SENSITIVE_KEY_PATTERN =
-  /pass(word)?|token|secret|cookie|authorization|csrf|credential|api[-_]?key|hash|email/i;
-
-const BEARER_VALUE_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
-const CONNECTION_URI_PATTERN =
-  /\b(postgres(?:ql)?|redis|rediss|mysql|mongodb(?:\+srv)?):\/\/[^\s"']+/gi;
-const SCRYPT_HASH_PATTERN = /\bscrypt\$\d+\$\d+\$\d+\$[0-9a-f]+\$[0-9a-f]+/gi;
-
-function scrubSensitiveString(input: string): string {
-  return input
-    .replace(BEARER_VALUE_PATTERN, "Bearer [REDACTED]")
-    .replace(CONNECTION_URI_PATTERN, "$1://[REDACTED]")
-    .replace(SCRYPT_HASH_PATTERN, "[REDACTED_HASH]");
-}
-
-function sanitizeValue(value: unknown, depth = 0): unknown {
-  if (depth > 4) {
-    return "[TRUNCATED]";
-  }
-
-  if (value === null || value === undefined) {
-    return value;
-  }
-
-  if (typeof value === "string") {
-    return scrubSensitiveString(value);
-  }
-
-  if (typeof value === "number" || typeof value === "boolean") {
-    return value;
-  }
-
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-
-  if (Array.isArray(value)) {
-    return value.slice(0, 20).map((item) => sanitizeValue(item, depth + 1));
-  }
-
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
-        out[key] = "[REDACTED]";
-      } else {
-        out[key] = sanitizeValue(entry, depth + 1);
-      }
-    }
-    return out;
-  }
-
-  return "[UNSERIALIZABLE]";
-}
+import {
+  parseLogLevel,
+  redactUnknownValue,
+  shouldEmitLogLevel,
+  type LogLevel,
+} from "@carilaba/domain";
 
 export interface SecurityLogEvent {
   readonly event: string;
   readonly requestId: string;
-  readonly level?: "info" | "warn" | "error";
+  readonly level?: LogLevel;
   readonly userId?: string;
   readonly workspaceId?: string;
   readonly sessionId?: string;
@@ -77,8 +29,9 @@ export function setSecurityLogObserver(observer: SecurityLogObserver | null): vo
 }
 
 export function serializeSecurityLog(payload: SecurityLogEvent): string {
-  const safeRecord = sanitizeValue({
+  const safeRecord = redactUnknownValue({
     ts: new Date().toISOString(),
+    service: "carilaba-web",
     level: payload.level ?? "info",
     event: payload.event,
     requestId: payload.requestId,
@@ -93,6 +46,7 @@ export function serializeSecurityLog(payload: SecurityLogEvent): string {
 }
 
 export function logSecurityEvent(payload: SecurityLogEvent): void {
+  const level: LogLevel = payload.level ?? "info";
   const line = serializeSecurityLog(payload);
   if (securityLogObserver) {
     securityLogObserver(line, payload);
@@ -102,9 +56,14 @@ export function logSecurityEvent(payload: SecurityLogEvent): void {
     return;
   }
 
-  if (payload.level === "error") {
+  const configuredLevel = parseLogLevel(process.env.LOG_LEVEL);
+  if (!shouldEmitLogLevel(configuredLevel, level)) {
+    return;
+  }
+
+  if (level === "error" || level === "fatal") {
     console.error(line);
-  } else if (payload.level === "warn") {
+  } else if (level === "warn") {
     console.warn(line);
   } else {
     console.info(line);

@@ -58,7 +58,7 @@ export function assertRealMarketplaceWriteDisabled(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): void {
   const raw = env.REAL_WRITE_ENABLED?.trim().toLowerCase();
-  if (raw === "true" || raw === "1") {
+  if (raw !== undefined && raw !== "" && raw !== "false" && raw !== "0") {
     throw new IntegrationError({
       code: "CAPABILITY_UNAVAILABLE",
       safeMessage:

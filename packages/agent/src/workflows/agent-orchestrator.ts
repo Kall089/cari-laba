@@ -5,6 +5,8 @@ import {
   AGENT_MODEL_CALL_TIMEOUT_MS,
   AppError,
   isGeminiConsentActive,
+  MARGIN_REVIEW_WORKFLOW_DEFAULTS,
+  MVP_TOOL_NAMES,
   parseDecimalRate,
   parseIdrString,
   type ActorContext,
@@ -31,14 +33,9 @@ import { AgentRunBudgetGuard } from "../budget/budget-guard";
 import {
   buildAgentSystemInstruction,
   buildInitialAgentUserContent,
+  hasExplicitProposalCreationIntent,
   requiresOutboundGeminiCall,
 } from "../gemini/context-builder";
-import { convertPercentLiteralToDecimalRateString } from "../router/local-router";
-import {
-  extractExplicitIdrMentions,
-  extractExplicitRelativeChangeMentions,
-  extractExplicitTargetMarginMentions,
-} from "../tools/provenance-parser";
 import { AgentToolExecutor, MVP_GEMINI_FUNCTION_DECLARATIONS } from "../tools/tool-registry";
 import {
   boundDisplayLabel,
@@ -57,15 +54,16 @@ import {
   trustedText,
   TrustedNumberRegistry,
   untrustedLabel,
+  validateAgentOutputPolicy,
   validateSegmentedNumberGrounding,
   type GroundedTextSegment,
 } from "../validator/templates-and-grounding";
 
 const CLARIFICATION_PREFIX_REGEX = /^\[KLARIFIKASI:([a-z_]+)\]\s*(.+)$/is;
 const UNCERTAIN_EXECUTION_DISCLAIMER =
-  "Terdapat eksekusi berstatus UNKNOWN atau UNVERIFIED. Harga aktual marketplace belum dapat dipastikan dan tidak boleh dilakukan retry paksa tanpa rekonsiliasi.";
+  "Ada perubahan harga yang hasilnya belum bisa dipastikan. Cek harganya langsung di toko, dan jangan diulang sebelum statusnya jelas.";
 const STALE_DATA_DISCLAIMER =
-  "Sebagian data belum lengkap, tidak tersedia, atau berstatus usang (STALE); lakukan sinkronisasi atau lengkapi data sebelum mengambil keputusan harga.";
+  "Sebagian data belum lengkap atau belum terbaru. Ambil data terbaru atau lengkapi modalnya sebelum memutuskan harga.";
 
 const VALID_CLARIFICATION_KINDS: ReadonlySet<string> = new Set<string>(AGENT_CLARIFICATION_KINDS);
 
@@ -73,6 +71,7 @@ export interface AgentWorkflowExecutionContext {
   readonly actor: ActorContext;
   readonly runId: string;
   readonly request: CreateAgentRunRequest;
+  readonly priorClarificationContext?: Readonly<Record<string, unknown>> | null;
   readonly correlationId: string;
   readonly gateway: AgentGeminiGatewayPort;
   readonly budgetLedger: AgentBudgetLedgerPort;
@@ -92,12 +91,26 @@ export interface AgentWorkflowExecutionContext {
   readonly checkDeadline: () => void;
   readonly signal?: AbortSignal;
   readonly verifyWorkspaceActive: () => Promise<void>;
+  readonly onTelemetrySnapshot?: (snapshot: AgentWorkflowUsageTelemetry) => void;
   readonly now: () => Date;
+}
+
+export interface AgentWorkflowUsageTelemetry {
+  readonly modelCallsUsed: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reservedMicroUsd: string;
+  readonly settledMicroUsd: string;
+  readonly heldMicroUsd: string;
+  readonly earlyWarningTriggered: boolean;
+  readonly validationOutcome:
+    "passed" | "fallback_grounded" | "clarification" | "local_short_circuit" | "in_progress";
 }
 
 export interface AgentWorkflowExecutionOutcome {
   readonly finalStatus: "COMPLETED" | "WAITING_CLARIFICATION";
   readonly clarificationContext?: Readonly<Record<string, unknown>>;
+  readonly telemetry?: AgentWorkflowUsageTelemetry;
 }
 
 function buildSecretRefusalSummary() {
@@ -112,62 +125,88 @@ function buildSecretRefusalSummary() {
   });
 }
 
-function seedRegistryFromValidatedUserMessage(
+/**
+ * Seeds `TrustedNumberRegistry` ONLY from validated structured workflow parameters (and explicit
+ * supported sales periods `7d`/`30d`), NEVER blanket-whitelisting arbitrary numbers from raw
+ * untrusted user prose (`PHD-03`, `C08`).
+ */
+function seedRegistryFromStructuredWorkflow(
   registry: TrustedNumberRegistry,
-  message: string,
+  request: CreateAgentRunRequest,
 ): void {
-  for (const idrStr of extractExplicitIdrMentions(message).keys()) {
+  const wf = request.workflow;
+  if (wf?.maxMarginPct) {
     try {
-      registry.addIdr(parseIdrString(idrStr, "userIdr"));
+      registry.addDecimalRatePercent(parseDecimalRate(wf.maxMarginPct, "workflowMaxMargin"));
     } catch {
       // Ignore
     }
   }
-  for (const rateStr of extractExplicitTargetMarginMentions(message).keys()) {
+  if (wf?.targetMarginPct) {
     try {
-      registry.addDecimalRatePercent(parseDecimalRate(rateStr, "userTargetRate"));
+      registry.addDecimalRatePercent(parseDecimalRate(wf.targetMarginPct, "workflowTargetMargin"));
     } catch {
       // Ignore
     }
   }
-  for (const relStr of extractExplicitRelativeChangeMentions(message).keys()) {
+  if (wf?.pricing) {
     try {
-      registry.addDecimalRatePercent(parseDecimalRate(relStr, "userRelRate"));
-    } catch {
-      // Ignore
-    }
-  }
-  // Register threshold percentages mentioned by user (e.g. "di bawah 10%") using pure string math.
-  for (const m of message.matchAll(/\b(\d{1,2}(?:[.,]\d{1,2})?)\s*%/g)) {
-    const rateStr = convertPercentLiteralToDecimalRateString(m[1] ?? "");
-    if (rateStr) {
-      try {
-        registry.addDecimalRatePercent(parseDecimalRate(rateStr, "pct"));
-      } catch {
-        // Ignore
+      if (wf.pricing.mode === "TARGET_MARGIN") {
+        registry.addDecimalRatePercent(parseDecimalRate(wf.pricing.targetMargin, "wfTarget"));
+      } else if (wf.pricing.mode === "EXPLICIT_PRICE") {
+        registry.addIdr(parseIdrString(wf.pricing.explicitPrice, "wfExplicit"));
+      } else if (wf.pricing.mode === "RELATIVE_PRICE") {
+        registry.addDecimalRatePercent(parseDecimalRate(wf.pricing.relativePriceChange, "wfRel"));
       }
+    } catch {
+      // Ignore
     }
   }
-  if (/\b7\s*(?:hari|h|d)\b/i.test(message)) {
+  if (/\b7\s*(?:hari|h|d)\b/i.test(request.message)) {
     registry.addInteger(7);
   }
-  if (/\b30\s*(?:hari|h|d)\b/i.test(message)) {
+  if (/\b30\s*(?:hari|h|d)\b/i.test(request.message)) {
     registry.addInteger(30);
   }
 }
 
 /**
+ * Computes run-scoped tool allowlist enforcing `MVP_CORE_MAXIMIZATION.md §7.6/§8.5/§10.2` (`PHD-01`):
+ * - `workflow.action === "ANALYSIS_ONLY"` -> forbids `recommend_price` and `propose_price_change`.
+ * - `workflow.action === "RECOMMEND"` -> forbids `propose_price_change`.
+ * - Free-form AGENT runs without explicit proposal creation request -> forbids `propose_price_change`.
+ */
+function resolveRunAllowedTools(request: CreateAgentRunRequest): ReadonlySet<MvpToolName> {
+  const allowed = new Set<MvpToolName>(MVP_TOOL_NAMES);
+  if (request.workflow?.action === "ANALYSIS_ONLY") {
+    allowed.delete("recommend_price");
+    allowed.delete("propose_price_change");
+  } else if (request.workflow?.action === "RECOMMEND") {
+    allowed.delete("propose_price_change");
+  } else if (!hasExplicitProposalCreationIntent(request)) {
+    allowed.delete("propose_price_change");
+  }
+  return allowed;
+}
+
+/**
  * Splits model prose into `trusted_text` and `untrusted_label` segments ONLY for exact multi-char
- * entity names (containing letters, length >= 4, bounded by non-digit/non-word boundaries) so
- * product names containing digits (e.g., "Kemeja Linen 2026") do not cause false validator rejections
- * while NEVER performing global digit stripping (`CP07-F01`).
+ * entity names (containing letters, length >= 4, NOT currency/percentage-shaped, bounded by
+ * non-digit boundaries) so product names containing digits (e.g., "Kemeja Linen 2026") do not
+ * cause false validator rejections while NEVER allowing currency/percentage label bypass (`PHD-03`, `CP07-F01`).
  */
 function segmentModelTextWithKnownEntityLabels(
   text: string,
   knownEntityLabels: readonly string[],
 ): readonly GroundedTextSegment[] {
   const candidates = knownEntityLabels
-    .filter((label) => label.length >= 4 && /[A-Za-z]/.test(label))
+    .filter(
+      (label) =>
+        label.length >= 4 &&
+        /[A-Za-z]/.test(label) &&
+        !/^\s*[+-]?(?:Rp|\d)/i.test(label) &&
+        !/\d\s*%/.test(label),
+    )
     .sort((a, b) => b.length - a.length);
 
   if (candidates.length === 0) {
@@ -286,7 +325,9 @@ function buildDeterministicFallbackSummaryFromTools(
       ? "proposal_ready"
       : executor.sawRecommendationProjection
         ? "recommendation_ready"
-        : "margin_list",
+        : executor.sawDisallowedOrRefusedToolAttempt && facts.every((f) => !f.ok)
+          ? "safe_refusal"
+          : "margin_list",
     titleSegments: [trustedText("Hasil Analisis CariLaba")],
     bodySegments: clampedBody,
     facts: {
@@ -342,11 +383,11 @@ export async function executeAgentWorkflow(
     });
 
     if (preRoute.kind === "greeting") {
-      await ctx.emitEvent(buildGreetingSummary());
+      await ctx.emitEvent(buildGreetingSummary("AGENT"));
     } else if (preRoute.kind === "offtopic") {
-      await ctx.emitEvent(buildOfftopicSummary());
+      await ctx.emitEvent(buildOfftopicSummary("AGENT"));
     } else if (preRoute.kind === "approval_refusal") {
-      await ctx.emitEvent(buildApprovalRefusalSummary());
+      await ctx.emitEvent(buildApprovalRefusalSummary("AGENT"));
     } else {
       await ctx.emitEvent(buildSecretRefusalSummary());
     }
@@ -379,7 +420,7 @@ export async function executeAgentWorkflow(
   };
 
   const registry = new TrustedNumberRegistry();
-  seedRegistryFromValidatedUserMessage(registry, ctx.request.message);
+  seedRegistryFromStructuredWorkflow(registry, ctx.request);
 
   const budgetGuard = new AgentRunBudgetGuard({
     budgetLedger: ctx.budgetLedger,
@@ -392,11 +433,75 @@ export async function executeAgentWorkflow(
     now: ctx.now,
   });
 
+  const emitBudgetTelemetry = (
+    validationOutcome: AgentWorkflowUsageTelemetry["validationOutcome"],
+  ): AgentWorkflowUsageTelemetry => {
+    const snap = budgetGuard.getTelemetry();
+    const record: AgentWorkflowUsageTelemetry = {
+      modelCallsUsed: snap.modelCallsUsed,
+      inputTokens: snap.cumulativeInputTokens,
+      outputTokens: snap.cumulativeOutputTokens,
+      reservedMicroUsd: snap.totalReservedMicroUsd.toString(10),
+      settledMicroUsd: snap.totalSettledMicroUsd.toString(10),
+      heldMicroUsd: snap.totalHeldMicroUsd.toString(10),
+      earlyWarningTriggered: snap.earlyWarningTriggered,
+      validationOutcome,
+    };
+    ctx.onTelemetrySnapshot?.(record);
+    return record;
+  };
+
+  // Align AGENT workflow defaults with FIXED `margin_review` parity (`PHD-08`, `MVP_CORE_MAXIMIZATION.md §9.3`).
+  const isMarginReviewPricingWorkflow =
+    ctx.request.workflow?.type === "margin_review" &&
+    (ctx.request.workflow.action === "RECOMMEND" || ctx.request.workflow.action === "PROPOSE");
+
+  const structuredWorkflowPricing =
+    ctx.request.workflow?.pricing ??
+    (ctx.request.workflow?.targetMarginPct
+      ? {
+          mode: "TARGET_MARGIN" as const,
+          targetMargin: ctx.request.workflow.targetMarginPct,
+        }
+      : isMarginReviewPricingWorkflow
+        ? {
+            mode: "TARGET_MARGIN" as const,
+            targetMargin: MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct,
+          }
+        : undefined);
+
+  if (structuredWorkflowPricing?.mode === "TARGET_MARGIN") {
+    try {
+      registry.addDecimalRatePercent(
+        parseDecimalRate(structuredWorkflowPricing.targetMargin, "defaultTargetMargin"),
+      );
+    } catch {
+      // Ignore
+    }
+  }
+
+  const runAllowedTools = resolveRunAllowedTools(ctx.request);
+  const runToolDeclarations = MVP_GEMINI_FUNCTION_DECLARATIONS.filter((decl) =>
+    runAllowedTools.has(decl.name),
+  );
+
   const toolExecutor = new AgentToolExecutor({
     actor: ctx.actor,
     runId: ctx.runId,
     userMessage: ctx.request.message,
-    structuredWorkflowPricing: ctx.request.workflow?.pricing,
+    structuredWorkflowPricing,
+    allowedTools: runAllowedTools,
+    onProposalCreated: async (proposalRef) => {
+      await ctx.emitEvent({
+        type: "proposal_ref",
+        schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+        proposalId: proposalRef.proposalId,
+        version: proposalRef.version,
+        itemCount: proposalRef.itemCount,
+        expiresAt: proposalRef.expiresAt,
+        status: proposalRef.status,
+      });
+    },
     correlationId: ctx.correlationId,
     catalogPort: ctx.catalogPort,
     salesPort: ctx.salesPort,
@@ -412,7 +517,9 @@ export async function executeAgentWorkflow(
   });
 
   const systemInstruction = buildAgentSystemInstruction();
-  const contents: GeminiConversationContent[] = [buildInitialAgentUserContent(ctx.request)];
+  const contents: GeminiConversationContent[] = [
+    buildInitialAgentUserContent(ctx.request, ctx.priorClarificationContext ?? undefined),
+  ];
 
   await ctx.emitEvent({
     type: "progress",
@@ -424,19 +531,38 @@ export async function executeAgentWorkflow(
 
   let invalidToolSchemaRetries = 0;
   let finalModelText = "";
+  let planCompletedEmitted = false;
+  let hitMaxModelCallCap = false;
 
   for (let turn = 0; turn < AGENT_MAX_MODEL_CALLS_PER_RUN; turn += 1) {
     ctx.checkDeadline();
 
-    const response = await budgetGuard.executeGuardedModelTurn({
-      systemInstruction,
-      contents,
-      tools: MVP_GEMINI_FUNCTION_DECLARATIONS,
-      signal: ctx.signal,
-      timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
-      verifyConsentBeforeCall: verifyLiveConsent,
-      verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
-    });
+    let response;
+    try {
+      response = await budgetGuard.executeGuardedModelTurn({
+        systemInstruction,
+        contents,
+        tools: runToolDeclarations,
+        signal: ctx.signal,
+        timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
+        correlationId: ctx.correlationId,
+        verifyConsentBeforeCall: verifyLiveConsent,
+        verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
+      });
+    } finally {
+      emitBudgetTelemetry("in_progress");
+    }
+
+    if (!planCompletedEmitted) {
+      planCompletedEmitted = true;
+      await ctx.emitEvent({
+        type: "progress",
+        schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+        stage: "plan",
+        status: "done",
+        message: "Rencana langkah analisis selesai disusun.",
+      });
+    }
 
     const functionCalls = response.parts.filter(
       (part): part is Extract<GeminiTurnPart, { readonly kind: "function_call" }> =>
@@ -534,6 +660,10 @@ export async function executeAgentWorkflow(
       role: "user",
       parts: toolResponseParts,
     });
+
+    if (turn === AGENT_MAX_MODEL_CALLS_PER_RUN - 1) {
+      hitMaxModelCallCap = true;
+    }
   }
 
   await ctx.emitEvent({
@@ -544,9 +674,9 @@ export async function executeAgentWorkflow(
     message: "Memvalidasi kecocokan angka dan kontrak jawaban terhadap data backend.",
   });
 
-  // Emit proposal_ref ONLY if a real persisted proposal was created via `proposalCreationPort`.
+  // Emit proposal_ref defensively only if a created proposal was not already emitted inside the loop.
   const createdProposal = toolExecutor.getCreatedProposalRef();
-  if (createdProposal) {
+  if (createdProposal && !toolExecutor.hasEmittedProposalRef()) {
     await ctx.emitEvent({
       type: "proposal_ref",
       schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
@@ -558,17 +688,33 @@ export async function executeAgentWorkflow(
     });
   }
 
-  // Handle explicit clarification requests (`AM01–AM06`).
+  // Handle explicit clarification requests (`AM01–AM06`), filtering options strictly by kind (`PHD-04`)
+  // and enforcing grounding + policy validation on `clarification.question` (`PHD-03`).
   const clarification = extractClarificationIfPresent(finalModelText);
   if (clarification.isClarification && !createdProposal) {
     const options: AgentClarificationOption[] = toolExecutor
-      .getObservedOptions()
+      .getObservedOptionsForKind(clarification.kind)
       .slice(0, 10)
       .map((opt) => ({
         id: opt.id,
         label: boundDisplayLabel(opt.label, 240),
         kind: opt.kind,
       }));
+
+    const questionSegments = segmentModelTextWithKnownEntityLabels(
+      clarification.question,
+      toolExecutor.getKnownEntityLabels(),
+    );
+    const questionGrounding = validateSegmentedNumberGrounding(questionSegments, registry);
+    const questionPolicy = validateAgentOutputPolicy({
+      text: clarification.question,
+      sawUncertainExecution: toolExecutor.sawUncertainExecution,
+      hasVerifiedExecution: toolExecutor.sawVerifiedExecution,
+    });
+    const safeQuestion =
+      questionGrounding.valid && questionPolicy.valid
+        ? clarification.question
+        : "Mohon perjelas cakupan produk, listing, toko, atau parameter harga yang ingin diproses sebelum CariLaba melanjutkan.";
 
     await ctx.emitEvent({
       type: "progress",
@@ -582,7 +728,7 @@ export async function executeAgentWorkflow(
       type: "clarification",
       schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
       kind: clarification.kind,
-      question: clarification.question,
+      question: safeQuestion,
       options,
       requiresReplyToRunId: ctx.runId,
       resetEpoch: ctx.actor.resetEpoch.toString(10),
@@ -592,9 +738,12 @@ export async function executeAgentWorkflow(
       finalStatus: "WAITING_CLARIFICATION",
       clarificationContext: {
         kind: clarification.kind,
+        question: safeQuestion,
+        optionIds: options.map((o) => o.id),
         observedOptionCount: options.length,
         toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
       },
+      telemetry: emitBudgetTelemetry("clarification"),
     };
   }
 
@@ -611,8 +760,13 @@ export async function executeAgentWorkflow(
       toolExecutor.getKnownEntityLabels(),
     );
     const grounding = validateSegmentedNumberGrounding(bodySegments, registry);
+    const policyCheck = validateAgentOutputPolicy({
+      text: boundedProse,
+      sawUncertainExecution: toolExecutor.sawUncertainExecution,
+      hasVerifiedExecution: toolExecutor.sawVerifiedExecution,
+    });
 
-    if (grounding.valid) {
+    if (grounding.valid && policyCheck.valid) {
       await ctx.emitEvent({
         type: "progress",
         schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
@@ -621,12 +775,17 @@ export async function executeAgentWorkflow(
         message: "Validasi angka dan fakta backend selesai.",
       });
 
+      const factsList = toolExecutor.getExecutedFacts();
+      const summaryTemplateId = createdProposal
+        ? "proposal_ready"
+        : toolExecutor.sawRecommendationProjection
+          ? "recommendation_ready"
+          : toolExecutor.sawDisallowedOrRefusedToolAttempt && factsList.every((f) => !f.ok)
+            ? "safe_refusal"
+            : "margin_list";
+
       const summaryEvent = buildSegmentedGroundedResponseSummary({
-        templateId: createdProposal
-          ? "proposal_ready"
-          : toolExecutor.sawRecommendationProjection
-            ? "recommendation_ready"
-            : "margin_list",
+        templateId: summaryTemplateId,
         titleSegments: [trustedText("Ringkasan CariLaba AI")],
         bodySegments,
         facts: {
@@ -634,7 +793,7 @@ export async function executeAgentWorkflow(
           modelId: ctx.gateway.modelId,
           modelCallsUsed: telemetry.modelCallsUsed,
           toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
-          executedTools: toolExecutor.getExecutedFacts().map((f) => f.toolName),
+          executedTools: factsList.map((f) => f.toolName),
           earlyWarningTriggered: telemetry.earlyWarningTriggered,
         },
         disclaimers,
@@ -642,19 +801,23 @@ export async function executeAgentWorkflow(
       });
 
       await ctx.emitEvent(summaryEvent);
-      return { finalStatus: "COMPLETED" };
+      return {
+        finalStatus: "COMPLETED",
+        telemetry: emitBudgetTelemetry("passed"),
+      };
     }
   }
 
-  // C08 Safety Net: Model prose contained ungrounded/hallucinated number(s) or was empty.
-  // Never emit hallucinated figures — render deterministic grounded summary from tool facts.
+  // C08 & PHD-03/PHD-09 Safety Net: Model prose violated grounding/policy, was empty, or hit 6-call cap.
+  // Never emit hallucinated figures or forbidden claims — render deterministic grounded summary from tool facts.
   await ctx.emitEvent({
     type: "progress",
     schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
     stage: "validate",
     status: "done",
-    message:
-      "Teks model tidak lolos validasi angka; menyusun ringkasan terverifikasi langsung dari fakta backend.",
+    message: hitMaxModelCallCap
+      ? "Batas maksimum panggilan model AI per proses (6 panggilan) tercapai; menyusun ringkasan terverifikasi langsung dari fakta backend."
+      : "Teks model tidak lolos validasi angka atau kebijakan keamanan; menyusun ringkasan terverifikasi langsung dari fakta backend.",
   });
 
   const fallbackSummary = buildDeterministicFallbackSummaryFromTools(
@@ -664,5 +827,8 @@ export async function executeAgentWorkflow(
   );
   await ctx.emitEvent(fallbackSummary);
 
-  return { finalStatus: "COMPLETED" };
+  return {
+    finalStatus: "COMPLETED",
+    telemetry: emitBudgetTelemetry("fallback_grounded"),
+  };
 }

@@ -295,7 +295,9 @@ export class PriceRecommendationService {
     const persistedRecords = await this.unitOfWork.runInTransaction(async (tx) => {
       const saved =
         readyToPersist.length > 0
-          ? await this.recommendationRepo.createRecommendations(readyToPersist, tx)
+          ? await this.recommendationRepo.createRecommendations(readyToPersist, tx, {
+              expectedResetEpoch: actor.resetEpoch,
+            })
           : [];
 
       await this.auditLogRepo.append(
@@ -433,12 +435,16 @@ export class PriceRecommendationService {
           actor.workspaceId,
           recommendation.id,
           "EXPIRED",
+          undefined,
+          { expectedResetEpoch: actor.resetEpoch },
         );
       } else if (assessment.isStale) {
         await this.recommendationRepo.markRecommendationStatus(
           actor.workspaceId,
           recommendation.id,
           "STALE",
+          undefined,
+          { expectedResetEpoch: actor.resetEpoch },
         );
       }
     }

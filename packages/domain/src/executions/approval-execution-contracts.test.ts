@@ -213,7 +213,7 @@ describe("CORE-10 Approval & Execution Domain Contracts", () => {
       ).toThrow(expect.objectContaining({ code: "VERSION_CONFLICT", statusCode: 409 }));
     });
 
-    it("rejects past executeBy with 410 EXPIRED", () => {
+    it("rejects past executeBy with 410 EXPIRED even after canRetry has already been cleared (PHE-A06)", () => {
       expect(() =>
         assertExecutionRetryEligible({
           status: "FAILED",
@@ -225,6 +225,32 @@ describe("CORE-10 Approval & Execution Domain Contracts", () => {
           now: NOW,
         }),
       ).toThrow(expect.objectContaining({ code: "EXPIRED", statusCode: 410 }));
+
+      // Second retry attempt after lazy expiry cleared canRetry=false MUST still return 410 EXPIRED
+      expect(() =>
+        assertExecutionRetryEligible({
+          status: "FAILED",
+          attempts: 1,
+          expectedAttempts: 1,
+          canRetry: false,
+          retryDisabledAt: null,
+          executeBy: PAST,
+          now: NOW,
+        }),
+      ).toThrow(expect.objectContaining({ code: "EXPIRED", statusCode: 410 }));
+
+      // Abandoned executions still take precedence with 409 VERSION_CONFLICT
+      expect(() =>
+        assertExecutionRetryEligible({
+          status: "FAILED",
+          attempts: 1,
+          expectedAttempts: 1,
+          canRetry: false,
+          retryDisabledAt: PAST,
+          executeBy: PAST,
+          now: NOW,
+        }),
+      ).toThrow(expect.objectContaining({ code: "VERSION_CONFLICT", statusCode: 409 }));
     });
   });
 

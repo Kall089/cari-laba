@@ -53,6 +53,11 @@ export function createConnectionPatchHandler(getDeps: () => CatalogRouteDependen
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "connection_fault_patch",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = connectionIdParamSchema.safeParse(rawId);

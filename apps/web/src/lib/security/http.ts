@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import { AppError, fromZodError, toAppError, type ValidationErrorDetail } from "@carilaba/domain";
+import {
+  AppError,
+  fromZodError,
+  scrubSensitiveText,
+  toAppError,
+  type ValidationErrorDetail,
+} from "@carilaba/domain";
 import type { z } from "zod";
 
 import { logSecurityEvent } from "./logger";
@@ -9,7 +15,8 @@ const MAX_DEFAULT_JSON_BYTES = 16 * 1024;
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9._-]{8,64}$/;
 
 export function getOrCreateRequestId(request: Request): string {
-  const incoming = request.headers.get("x-request-id")?.trim();
+  const incoming =
+    request.headers.get("x-request-id")?.trim() || request.headers.get("x-correlation-id")?.trim();
   if (incoming && REQUEST_ID_PATTERN.test(incoming)) {
     return incoming;
   }
@@ -109,7 +116,10 @@ export async function parseStrictJsonBody<T>(
   if (!result.success) {
     const details: ValidationErrorDetail[] = result.error.issues.slice(0, 10).map((issue) => ({
       field: issue.path.length > 0 ? issue.path.join(".") : "body",
-      issue: issue.code === "unrecognized_keys" ? "Field tidak diizinkan." : issue.message,
+      issue:
+        issue.code === "unrecognized_keys"
+          ? "Field tidak diizinkan."
+          : scrubSensitiveText(issue.message),
     }));
 
     throw new AppError({
@@ -219,7 +229,9 @@ export function jsonSuccess<T>(
   const headers = new Headers(options.headers);
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("X-Request-Id", options.requestId);
+  headers.set("X-Correlation-Id", options.requestId);
   headers.set("Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
 
   return new Response(JSON.stringify(body), {
     status: options.status ?? 200,
@@ -236,13 +248,27 @@ export function jsonError(error: unknown, requestId: string): Response {
       level: "error",
       requestId,
       errorCode: appError.code,
+      metadata: {
+        errorCategory: appError.category,
+        errorName: error instanceof Error ? error.name : undefined,
+      },
+    });
+  } else if (appError.statusCode === 401 || appError.statusCode === 403) {
+    logSecurityEvent({
+      event: "http_authz_denied",
+      level: "warn",
+      requestId,
+      errorCode: appError.code,
+      metadata: { statusCode: appError.statusCode },
     });
   }
 
   const headers = new Headers();
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("X-Request-Id", requestId);
+  headers.set("X-Correlation-Id", requestId);
   headers.set("Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
 
   if (typeof appError.retryAfter === "number" && appError.retryAfter > 0) {
     headers.set("Retry-After", String(Math.ceil(appError.retryAfter)));

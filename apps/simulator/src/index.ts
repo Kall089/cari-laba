@@ -1,4 +1,8 @@
-export { loadSimulatorConfig, type SimulatorRuntimeConfig } from "./config.ts";
+export {
+  assertSimulatorRealWriteDisabled,
+  loadSimulatorConfig,
+  type SimulatorRuntimeConfig,
+} from "./config.ts";
 export {
   evaluateWriteFault,
   parsePositiveIdrBigInt,
@@ -23,7 +27,10 @@ export {
 export { createSimulatorRequestHandler, type SimulatorHandlerOptions } from "./routes/handler.ts";
 export {
   emitSimulatorLog,
+  scrubSimulatorSensitiveText,
+  serializeSimulatorLog,
   type SimulatorLogEvent,
+  type SimulatorLogLevel,
   type SimulatorLogObserver,
 } from "./routes/logger.ts";
 export {

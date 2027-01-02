@@ -20,8 +20,9 @@ import {
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
-import { resolvePrismaClient } from "../unit-of-work";
+import { DEFAULT_TX_OPTIONS, resolvePrismaClient } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function toRecordObject(value: Prisma.JsonValue | unknown): Readonly<Record<string, unknown>> {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -268,20 +269,21 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
       const connectionIds = Array.from(new Set(listings.map((l) => l.connectionId)));
       const foundListingIds = listings.map((l) => l.id);
 
-      const [products, connections, latestCostRows, latestSalesRows] = await Promise.all([
-        client.product.findMany({
-          where: {
-            workspaceId,
-            id: { in: productIds },
-          },
-        }),
-        client.marketplaceConnection.findMany({
-          where: {
-            workspaceId,
-            id: { in: connectionIds },
-          },
-        }),
-        client.$queryRaw<RawLatestProductCostRow[]>(Prisma.sql`
+      const [products, connections, latestCostRows, latestSalesRows, activeExecReservations] =
+        await Promise.all([
+          client.product.findMany({
+            where: {
+              workspaceId,
+              id: { in: productIds },
+            },
+          }),
+          client.marketplaceConnection.findMany({
+            where: {
+              workspaceId,
+              id: { in: connectionIds },
+            },
+          }),
+          client.$queryRaw<RawLatestProductCostRow[]>(Prisma.sql`
           SELECT DISTINCT ON (product_id)
             id,
             workspace_id,
@@ -304,7 +306,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
             AND product_id IN (${Prisma.join(productIds.map((id) => Prisma.sql`${id}::uuid`))})
           ORDER BY product_id ASC, version DESC
         `),
-        client.$queryRaw<RawLatestSalesStatRow[]>(Prisma.sql`
+          client.$queryRaw<RawLatestSalesStatRow[]>(Prisma.sql`
           SELECT DISTINCT ON (listing_id)
             id,
             workspace_id,
@@ -319,10 +321,23 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
           FROM listing_sales_stats
           WHERE workspace_id = ${workspaceId}::uuid
             AND listing_id IN (${Prisma.join(foundListingIds.map((id) => Prisma.sql`${id}::uuid`))})
-            AND UPPER(period_type) = 'MONTH'
-          ORDER BY listing_id ASC, period_end DESC, period_start DESC, observed_at DESC NULLS LAST
+            AND UPPER(BTRIM(period_type)) = 'MONTH'
+          ORDER BY listing_id ASC, period_end DESC, period_start DESC, observed_at DESC NULLS LAST, created_at DESC, id DESC
         `),
-      ]);
+          client.listingReservation.findMany({
+            where: {
+              workspaceId,
+              listingId: { in: foundListingIds },
+              holderType: "EXECUTION",
+              releasedAt: null,
+            },
+            select: {
+              listingId: true,
+              reason: true,
+              executionId: true,
+            },
+          }),
+        ]);
 
       const productById = new Map(products.map((p) => [p.id, p]));
       const connectionById = new Map(connections.map((c) => [c.id, c]));
@@ -366,6 +381,13 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
         });
       }
 
+      const execReservationByListingId = new Map(
+        activeExecReservations.map((r) => [
+          r.listingId,
+          { reason: r.reason, executionId: r.executionId },
+        ]),
+      );
+
       for (const listing of listings) {
         const product = productById.get(listing.productId);
         const connection = connectionById.get(listing.connectionId);
@@ -389,6 +411,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
             version: listing.version,
             freshness: listing.freshness,
             observedAt: listing.observedAt,
+            requiresReconciliation: listing.requiresReconciliation,
           },
           product: {
             id: product.id,
@@ -412,6 +435,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
           },
           latestCost: costByProductId.get(product.id) ?? null,
           latestMonthlySalesStat: salesByListingId.get(listing.id) ?? null,
+          activeExecutionReservation: execReservationByListingId.get(listing.id) ?? null,
         });
       }
 
@@ -424,6 +448,7 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
   public async createRecommendations(
     inputs: readonly CreatePriceRecommendationPersistenceInput[],
     tx: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<readonly PersistedPriceRecommendationRecord[]> {
     if (inputs.length === 0) {
       return [];
@@ -433,6 +458,17 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
     const created: PersistedPriceRecommendationRecord[] = [];
 
     try {
+      const workspaceIds = Array.from(new Set(inputs.map((i) => i.workspaceId))).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      for (const workspaceId of workspaceIds) {
+        await lockAndVerifyActiveWorkspaceForMutation(
+          client,
+          workspaceId,
+          options?.expectedResetEpoch,
+        );
+      }
+
       // CP06-F05 Transactional execution fencing: when recommendations belong to an AgentRun,
       // lock the referenced `agent_runs` row FOR UPDATE and require `status = 'RUNNING'` inside
       // the same transaction so timed-out/failed runs can never commit late recommendations.
@@ -562,9 +598,16 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
     recommendationId: string,
     status: "STALE" | "EXPIRED",
     tx?: TransactionScope,
+    options?: { readonly expectedResetEpoch?: bigint },
   ): Promise<boolean> {
-    const client = resolvePrismaClient(this.prisma, tx);
-    try {
+    const run = async (client: ReturnType<typeof resolvePrismaClient>) => {
+      if (options?.expectedResetEpoch !== undefined) {
+        await lockAndVerifyActiveWorkspaceForMutation(
+          client,
+          workspaceId,
+          options.expectedResetEpoch,
+        );
+      }
       const updated = await client.priceRecommendation.updateMany({
         where: {
           workspaceId,
@@ -576,6 +619,13 @@ export class PrismaPriceRecommendationRepository implements RecommendationPersis
         },
       });
       return updated.count > 0;
+    };
+
+    try {
+      if (tx) {
+        return await run(resolvePrismaClient(this.prisma, tx));
+      }
+      return await this.prisma.$transaction(async (innerTx) => run(innerTx), DEFAULT_TX_OPTIONS);
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
     }

@@ -283,7 +283,8 @@ export interface ListingReservationRepository {
 export interface OutboxEventRecord {
   readonly eventId: string;
   readonly workspaceId: string;
-  readonly executionId: string;
+  readonly executionId: string | null;
+  readonly demoResetId: string | null;
   readonly type: string;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly status: OutboxStatus;

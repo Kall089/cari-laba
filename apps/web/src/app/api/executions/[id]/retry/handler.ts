@@ -46,6 +46,11 @@ export function createExecutionRetryPostHandler(getDeps: () => ApprovalExecution
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "execution_retry",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = executionIdParamSchema.safeParse(rawId);

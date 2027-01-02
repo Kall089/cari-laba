@@ -47,7 +47,10 @@ import {
 
 import { requiresOutboundGeminiCall } from "./gemini/context-builder";
 import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
-import { executeAgentWorkflow } from "./workflows/agent-orchestrator";
+import {
+  executeAgentWorkflow,
+  type AgentWorkflowUsageTelemetry,
+} from "./workflows/agent-orchestrator";
 import { executeFixedWorkflow } from "./workflows/margin-review";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -305,23 +308,6 @@ export class AgentRunManager {
       });
     }
 
-    // Consume daily paid-run slot (40/UTC day) ONLY for AGENT requests requiring outbound Gemini (`GEMINI_BUDGET.md §1.2`).
-    if (request.mode === "AGENT" && agentRequiresLlm && this.budgetLedgerPort !== null) {
-      const dailySlot = await this.budgetLedgerPort.consumeDailyPaidRunSlot({
-        billingProject: this.billingProject,
-        dailyCap: this.dailyPaidRunCap,
-        now,
-      });
-      if (!dailySlot.allowed) {
-        throw new AppError({
-          code: "BUDGET_LIMIT",
-          message:
-            "Kuota harian penggunaan AI telah tercapai. Kamu tetap bisa menggunakan analisis terpandu (Tanpa AI).",
-          retryAfter: dailySlot.retryAfterSeconds,
-        });
-      }
-    }
-
     const sanitizedContext: Record<string, unknown> = {
       resetEpoch: actor.resetEpoch.toString(10),
       workflowType:
@@ -334,8 +320,9 @@ export class AgentRunManager {
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     };
 
-    // CP06-F01: Stale reaping, global per-user active cap (max 2), live workspace check,
-    // replyToRunId supersede, and QUEUED run + seq=1 event execute in ONE serialized transaction.
+    // CP06-F01 & PHD-09: Stale reaping, global per-user active cap (max 2), live workspace check,
+    // replyToRunId supersede, QUEUED run + seq=1 event, AND daily paid-run slot consumption execute
+    // inside ONE atomic transaction so rejected pre-run requests NEVER burn a daily Gemini slot.
     const created = await this.unitOfWork.runInTransaction(async (tx) => {
       const run = await this.runRepo.createRunWithInitialEvent(
         {
@@ -368,6 +355,26 @@ export class AgentRunManager {
         },
         tx,
       );
+
+      // Consume daily paid-run slot (40/UTC day) ONLY after concurrency/reset/replyToRunId pass (`PHD-09`, `GEMINI_BUDGET.md §1.2`).
+      if (request.mode === "AGENT" && agentRequiresLlm && this.budgetLedgerPort !== null) {
+        const dailySlot = await this.budgetLedgerPort.consumeDailyPaidRunSlot(
+          {
+            billingProject: this.billingProject,
+            dailyCap: this.dailyPaidRunCap,
+            now,
+          },
+          tx,
+        );
+        if (!dailySlot.allowed) {
+          throw new AppError({
+            code: "BUDGET_LIMIT",
+            message:
+              "Kuota harian penggunaan AI telah tercapai. Kamu tetap bisa menggunakan analisis terpandu (Tanpa AI).",
+            retryAfter: dailySlot.retryAfterSeconds,
+          });
+        }
+      }
 
       await this.auditLogRepo.append(
         {
@@ -407,6 +414,7 @@ export class AgentRunManager {
           request,
           options.correlationId,
           sanitizedContext,
+          created.parentClarificationContext ?? null,
         );
       });
     } catch {
@@ -481,6 +489,7 @@ export class AgentRunManager {
       correlationId,
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
     },
+    priorClarificationContext: Readonly<Record<string, unknown>> | null = null,
   ): Promise<void> {
     const startedAt = this.now();
     const claimed = await this.runRepo.claimQueuedRun(actor.workspaceId, runId, startedAt);
@@ -493,6 +502,41 @@ export class AgentRunManager {
       readonly status: "done" | "failed";
       readonly at: string;
     }> = [];
+    let latestAgentTelemetry: AgentWorkflowUsageTelemetry | null = null;
+    const buildPersistedRunUsage = (
+      endedAt: Date,
+      finalStatus: string,
+      errorCode: string | null = null,
+    ): {
+      readonly inputTokens: number | null;
+      readonly outputTokens: number | null;
+      readonly usage: Readonly<Record<string, unknown>>;
+    } => {
+      const latencyMs = Math.max(0, endedAt.getTime() - startedAt.getTime());
+      return {
+        inputTokens: latestAgentTelemetry ? latestAgentTelemetry.inputTokens : null,
+        outputTokens: latestAgentTelemetry ? latestAgentTelemetry.outputTokens : null,
+        usage: {
+          mode: request.mode,
+          finalStatus,
+          latencyMs,
+          toolCallCount: toolCallRecords.length,
+          modelCallsUsed: latestAgentTelemetry?.modelCallsUsed ?? 0,
+          reservedMicroUsd: latestAgentTelemetry?.reservedMicroUsd ?? "0",
+          settledMicroUsd: latestAgentTelemetry?.settledMicroUsd ?? "0",
+          heldMicroUsd: latestAgentTelemetry?.heldMicroUsd ?? "0",
+          earlyWarningTriggered: latestAgentTelemetry?.earlyWarningTriggered ?? false,
+          validationOutcome:
+            latestAgentTelemetry?.validationOutcome ??
+            (errorCode
+              ? "failed"
+              : request.mode === "FIXED"
+                ? "deterministic_fixed"
+                : "local_short_circuit"),
+          ...(errorCode ? { errorCode } : {}),
+        },
+      };
+    };
 
     const deadlineMs = startedAt.getTime() + this.executionBudgetMs;
     const abortController = new AbortController();
@@ -545,6 +589,7 @@ export class AgentRunManager {
                 actor,
                 runId,
                 request,
+                priorClarificationContext,
                 correlationId,
                 gateway: this.geminiGateway,
                 budgetLedger: this.budgetLedgerPort,
@@ -573,6 +618,9 @@ export class AgentRunManager {
                 checkDeadline,
                 signal: abortController.signal,
                 verifyWorkspaceActive: () => this.verifyLiveWorkspaceForExecution(actor),
+                onTelemetrySnapshot: (snapshot) => {
+                  latestAgentTelemetry = snapshot;
+                },
                 now: this.now,
               });
             })()
@@ -604,6 +652,7 @@ export class AgentRunManager {
 
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
+      const persistedUsage = buildPersistedRunUsage(safeEndedAt, outcome.finalStatus);
 
       let transitioned: boolean;
       if (outcome.finalStatus === "WAITING_CLARIFICATION") {
@@ -621,6 +670,9 @@ export class AgentRunManager {
           endedAt: null,
           toolCallRecords,
           sanitizedContext: mergedContext,
+          inputTokens: persistedUsage.inputTokens,
+          outputTokens: persistedUsage.outputTokens,
+          usage: persistedUsage.usage,
         });
       } else {
         transitioned = await this.runRepo.transitionRunStatus({
@@ -630,6 +682,9 @@ export class AgentRunManager {
           toStatus: "COMPLETED",
           endedAt: safeEndedAt,
           toolCallRecords,
+          inputTokens: persistedUsage.inputTokens,
+          outputTokens: persistedUsage.outputTokens,
+          usage: persistedUsage.usage,
         });
       }
 
@@ -669,6 +724,12 @@ export class AgentRunManager {
       const finishedAt = this.now();
       const safeEndedAt = finishedAt.getTime() < startedAt.getTime() ? startedAt : finishedAt;
 
+      const persistedFailureUsage = buildPersistedRunUsage(
+        safeEndedAt,
+        executionTimedOut ? "TIMED_OUT" : "FAILED",
+        appError.code,
+      );
+
       if (executionTimedOut) {
         const completedWithPersistedRecommendations = await this.runRepo
           .completeTimedOutRunWithPersistedRecommendations({
@@ -677,6 +738,9 @@ export class AgentRunManager {
             fromStatuses: ["RUNNING"],
             endedAt: safeEndedAt,
             toolCallRecords,
+            inputTokens: persistedFailureUsage.inputTokens,
+            outputTokens: persistedFailureUsage.outputTokens,
+            usage: persistedFailureUsage.usage,
           })
           .catch(() => false);
 
@@ -725,6 +789,9 @@ export class AgentRunManager {
           endedAt: safeEndedAt,
           errorCode: appError.code,
           toolCallRecords,
+          inputTokens: persistedFailureUsage.inputTokens,
+          outputTokens: persistedFailureUsage.outputTokens,
+          usage: persistedFailureUsage.usage,
         })
         .catch(() => ({ transitioned: false }));
 

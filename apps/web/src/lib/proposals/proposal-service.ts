@@ -498,6 +498,24 @@ export class ProposalService implements ProposalCreationPort {
       }
     }
 
+    // Re-sample current timestamp AFTER outbound provider HTTP calls so proposals that expired
+    // while waiting on provider latency cannot slip through as non-expired (`PHE-A07`).
+    const commitNow = this.now();
+    if (preSnapshot.proposal.expiresAt.getTime() <= commitNow.getTime()) {
+      await this.proposalRepo.expireProposalIfPastDeadline(
+        actor.workspaceId,
+        proposalId,
+        actor.userId,
+        actor.resetEpoch,
+        options.correlationId,
+        commitNow,
+      );
+      throw new AppError({
+        code: "EXPIRED",
+        message: "Masa berlaku usulan telah habis dan tidak dapat direvisi.",
+      });
+    }
+
     const result = await this.unitOfWork.runInTransaction((tx) =>
       this.proposalRepo.commitRevisedProposal(
         {
@@ -512,14 +530,17 @@ export class ProposalService implements ProposalCreationPort {
           correlationId: options.correlationId,
           idempotencyKey,
           requestHash,
-          now,
+          now: commitNow,
           evaluateItem: ({ context, requestedPrice, isChanged }) => {
-            if (!context.connection.capabilities.includes("UPDATE_PRICE")) {
+            if (
+              !context.connection.capabilities.includes("UPDATE_PRICE") ||
+              !context.connection.capabilities.includes("GET_PRICE")
+            ) {
               throw new AppError({
                 code: "CAPABILITY_UNAVAILABLE",
                 message:
-                  "Koneksi marketplace tidak mendukung capability perubahan harga (UPDATE_PRICE).",
-                details: [{ field: "connection.capabilities", issue: "update_price_unsupported" }],
+                  "Koneksi marketplace harus mendukung capability UPDATE_PRICE dan GET_PRICE untuk revisi usulan.",
+                details: [{ field: "connection.capabilities", issue: "capability_unsupported" }],
               });
             }
 
@@ -649,14 +670,23 @@ export class ProposalService implements ProposalCreationPort {
     const verifiedItems: Array<{ readonly monthlyDelta: IdrAmount | null }> = [];
 
     if (runId !== null) {
-      // Deduplicate initial run recommendations per listingId (latest within run, non-noop only)
+      // ADR-010 §2.2 + PHC-05:
+      // - potensiAwal preserves the INITIAL non-noop recommendation per listingId in the run.
+      // - RECOMMEND-only potensi uses the LATEST non-noop recommendation per listingId in the run.
+      const initialRecByListing = new Map<
+        string,
+        (typeof data.initialRunRecommendations)[number]
+      >();
       const latestRecByListing = new Map<string, (typeof data.initialRunRecommendations)[number]>();
       for (const rec of data.initialRunRecommendations) {
         if (rec.expectedPrice !== rec.targetPrice) {
+          if (!initialRecByListing.has(rec.listingId)) {
+            initialRecByListing.set(rec.listingId, rec);
+          }
           latestRecByListing.set(rec.listingId, rec);
         }
       }
-      for (const rec of latestRecByListing.values()) {
+      for (const rec of initialRecByListing.values()) {
         potensiAwalItems.push({ monthlyDelta: rec.monthlyDelta });
       }
 
@@ -747,10 +777,10 @@ export class ProposalService implements ProposalCreationPort {
     const disetujuiAgg = sumNullableMonthlyDeltas(approvedItems);
     const terbuktiAgg = sumNullableMonthlyDeltas(verifiedItems);
 
-    const excludedWithoutValidVolumeCount =
-      potensiItems.length > 0
-        ? potensiAgg.excludedWithoutValidVolumeCount
-        : potensiAwalAgg.excludedWithoutValidVolumeCount;
+    const excludedWithoutValidVolumeCount = Math.max(
+      potensiAwalAgg.excludedWithoutValidVolumeCount,
+      potensiAgg.excludedWithoutValidVolumeCount,
+    );
 
     return {
       runId,

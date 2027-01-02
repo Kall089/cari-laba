@@ -147,6 +147,7 @@ export const priceExecutionOutboxPayloadSchema = z
   .object({
     eventId: z.string().uuid(),
     executionId: z.string().uuid(),
+    correlationId: z.string().min(1).max(128).optional(),
   })
   .strict();
 
@@ -186,6 +187,14 @@ export function assertApprovedPriceGuardrailsOnSnapshot(params: {
     currencyCode,
     inputProvenance,
   } = params;
+
+  if (expectedPrice <= 0n) {
+    throw new AppError({
+      code: "COST_INVALID",
+      message: "Harga awal (expectedPrice) harus berupa nominal Rupiah lebih besar dari nol.",
+      details: [{ field: "expectedPrice", issue: "must_be_positive" }],
+    });
+  }
 
   if (targetPrice === expectedPrice) {
     throw new AppError({
@@ -342,17 +351,17 @@ export function assertExecutionRetryEligible(input: ExecutionCasTransitionInput)
     });
   }
 
-  if (!input.canRetry) {
-    throw new AppError({
-      code: "RETRY_NOT_ALLOWED",
-      message: "Eksekusi gagal ini tidak memenuhi syarat untuk dicoba ulang.",
-    });
-  }
-
   if (input.now.getTime() >= input.executeBy.getTime()) {
     throw new AppError({
       code: "EXPIRED",
       message: "Batas waktu pelaksanaan (executeBy) telah terlewati. Buat usulan baru.",
+    });
+  }
+
+  if (!input.canRetry) {
+    throw new AppError({
+      code: "RETRY_NOT_ALLOWED",
+      message: "Eksekusi gagal ini tidak memenuhi syarat untuk dicoba ulang.",
     });
   }
 }

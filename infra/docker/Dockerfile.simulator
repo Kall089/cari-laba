@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1.7
+# ADR-001 & ADR-005: CariLaba Marketplace Simulator A/B (Railway Singapore)
+FROM node:24-alpine AS base
+
+WORKDIR /app
+ENV NODE_ENV=production
+ENV SIMULATOR_HOST=0.0.0.0
+ENV SIMULATOR_PORT=4010
+ENV REAL_WRITE_ENABLED=false
+
+COPY package.json package-lock.json ./
+COPY apps/simulator/package.json apps/simulator/package.json
+
+RUN npm ci --omit=dev --workspace=@carilaba/simulator --include-workspace-root
+
+COPY apps/simulator apps/simulator
+
+USER node
+
+EXPOSE 4010
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.SIMULATOR_PORT || '4010') + '/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "--experimental-strip-types", "apps/simulator/src/cli.ts"]

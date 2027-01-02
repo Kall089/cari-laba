@@ -63,6 +63,7 @@ export interface ProductCostPersistencePort {
     workspaceId: string,
     productId: string,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<LockedProductForCostUpdate | null>;
 
   findLatestProductCost(
@@ -104,6 +105,7 @@ export interface UpdateConnectionFeeRateInput {
   readonly connectionId: string;
   readonly feeRate: DecimalRate;
   readonly updatedAt: Date;
+  readonly expectedResetEpoch?: bigint;
 }
 
 export interface UpdateConnectionFeeRateResult {

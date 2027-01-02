@@ -5,6 +5,7 @@ import {
   computeBreakEvenPrice,
   computeTargetMarginPrice,
   computeUnitContribution,
+  isMarginBelowThreshold,
 } from "../finance/profitability";
 import {
   DECIMAL_RATE_ONE_SCALED,
@@ -264,6 +265,29 @@ export function evaluateListingPriceRecommendation(
     });
   }
 
+  // 2.5 Guardrail #9 (MVP_CORE_MAXIMIZATION §5.5 #9, ADR-010 §2.3, ADR-013):
+  // Block quarantined (UNVERIFIED) or execution-reserved listings from recommendation generation.
+  // PENDING_PROPOSAL reservations remain eligible per ADR-010 supersede flow.
+  if (listing.requiresReconciliation === true) {
+    throw new AppError({
+      code: "LISTING_BUSY",
+      message:
+        "Listing sedang dikarantina (UNVERIFIED) dan memerlukan rekonsiliasi sebelum dapat direkomendasikan harganya.",
+      details: [
+        { field: "listing.requiresReconciliation", issue: "listing_requires_reconciliation" },
+      ],
+    });
+  }
+
+  if (context.activeExecutionReservation) {
+    throw new AppError({
+      code: "LISTING_BUSY",
+      message:
+        "Listing sedang terkunci oleh eksekusi harga aktif atau proses pemulihan sehingga belum dapat direkomendasikan.",
+      details: [{ field: "listing.reservation", issue: "listing_execution_reserved" }],
+    });
+  }
+
   // 3. Connection status & UPDATE_PRICE capability validation
   if (connection.status !== "CONNECTED") {
     throw new AppError({
@@ -361,8 +385,11 @@ export function evaluateListingPriceRecommendation(
       rawComputedPrice = computed.rawTargetPriceCeil;
 
       // BUSINESS_RULES §6.5 / §9.6: if current margin already meets/exceeds target, do NOT force increase
-      targetAlreadyMet =
-        current.exactContributionScaled >= expectedPrice * pricing.targetMargin.scaled;
+      targetAlreadyMet = !isMarginBelowThreshold(
+        current.exactContributionScaled,
+        expectedPrice,
+        pricing.targetMargin,
+      );
       targetPrice = targetAlreadyMet ? expectedPrice : computed.targetPrice;
       break;
     }
@@ -382,6 +409,30 @@ export function evaluateListingPriceRecommendation(
       targetPrice = computed.targetPrice;
       break;
     }
+  }
+
+  // 7.5 Reject explicit or post-rounding relative no-ops (`targetPrice === expectedPrice`).
+  // TARGET_MARGIN intentionally preserves `targetAlreadyMet === true` without raising price.
+  if (
+    (pricing.mode === "EXPLICIT_PRICE" || pricing.mode === "RELATIVE_PRICE") &&
+    targetPrice === expectedPrice
+  ) {
+    throw new AppError({
+      code: "VALIDATION_ERROR",
+      message:
+        pricing.mode === "RELATIVE_PRICE"
+          ? "Perubahan harga relatif setelah pembulatan menghasilkan harga yang sama dengan harga saat ini (no-op). Tentukan persentase atau nominal target baru."
+          : "Harga target eksplisit sama dengan harga listing saat ini (no-op). Masukkan nominal harga baru yang berbeda.",
+      details: [
+        {
+          field: "targetPrice",
+          issue:
+            pricing.mode === "RELATIVE_PRICE"
+              ? "relative_price_rounded_to_noop"
+              : "noop_price_change",
+        },
+      ],
+    });
   }
 
   // 8. Recalculate contribution & margin at final targetPrice
@@ -686,6 +737,14 @@ export function evaluateRecommendationStaleness(input: {
 
   if (listing.freshness !== "FRESH") {
     reasons.push("listing_freshness_not_fresh");
+  }
+
+  if (listing.requiresReconciliation === true) {
+    reasons.push("listing_requires_reconciliation");
+  }
+
+  if (currentContext.activeExecutionReservation) {
+    reasons.push("listing_execution_reserved");
   }
 
   if (listing.price === null || listing.price !== recommendation.expectedPrice) {

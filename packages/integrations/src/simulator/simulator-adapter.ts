@@ -344,6 +344,7 @@ export class SimulatorMarketplaceAdapter implements MarketplaceAdapter, Simulato
     const collected: NormalizedMarketplaceProduct[] = [];
     let cursor: string | null = null;
     let observedResetEpoch = expected.resetEpoch;
+    let latestObservedAt = new Date(0);
     let guardPages = 0;
 
     do {
@@ -362,6 +363,9 @@ export class SimulatorMarketplaceAdapter implements MarketplaceAdapter, Simulato
         { cursor, limit: 200 },
       );
       observedResetEpoch = page.resetEpoch;
+      if (page.observedAt.getTime() > latestObservedAt.getTime()) {
+        latestObservedAt = page.observedAt;
+      }
       collected.push(...page.items);
       cursor = page.nextCursor;
     } while (cursor !== null);
@@ -381,6 +385,8 @@ export class SimulatorMarketplaceAdapter implements MarketplaceAdapter, Simulato
       computedDigest,
       expectedDigest: expected.expectedDigest,
       observedResetEpoch,
+      observedAt: latestObservedAt,
+      items: collected,
     };
   }
 }

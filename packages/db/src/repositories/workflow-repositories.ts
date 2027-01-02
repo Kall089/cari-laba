@@ -458,6 +458,7 @@ export class PrismaOutboxRepository implements OutboxRepository {
       eventId: row.eventId,
       workspaceId: row.workspaceId,
       executionId: row.executionId,
+      demoResetId: row.demoResetId,
       type: row.type,
       payload: toRecordObject(row.payload),
       status: row.status,

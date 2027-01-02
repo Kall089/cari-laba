@@ -19,7 +19,8 @@
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "canary:health": "node scripts/canary-health.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

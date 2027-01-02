@@ -48,6 +48,18 @@ export function mapPrismaErrorToAppError(error: unknown): AppError {
       }
 
       if (
+        modelName === "demoreset" ||
+        target.includes("demo_resets") ||
+        rawMessage.includes("uq_demo_resets_active_workspace")
+      ) {
+        return new AppError({
+          code: "RESET_BUSY",
+          message: "Workspace sedang dalam proses reset lain yang aktif.",
+          cause: error,
+        });
+      }
+
+      if (
         modelName === "idempotencyrecord" ||
         target.includes("idempotency_records") ||
         rawMessage.includes("uq_idempotency_records")

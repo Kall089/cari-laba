@@ -1,6 +1,7 @@
 import {
   getPrismaClient,
   PrismaProposalLifecycleRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
@@ -16,12 +17,15 @@ import {
   getDefaultAuthDependencies,
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
+import { logSecurityEvent } from "@/lib/security/logger";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 
 import { ProposalService } from "./proposal-service";
 
 export interface ProposalRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly proposalService: ProposalService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface CreateProposalDependenciesOptions {
@@ -52,7 +56,27 @@ export function createProposalDependencies(
   } else {
     const simConfig = loadSimulatorClientConfig(env);
     if (simConfig !== null) {
-      const httpClient = new SimulatorHttpClient(simConfig);
+      const httpClient = new SimulatorHttpClient(simConfig, {
+        telemetryObserver: (entry) => {
+          let requestId = "simulator-client";
+          let metadata: Record<string, unknown> = { entry };
+          try {
+            const parsed = JSON.parse(entry) as Record<string, unknown>;
+            if (typeof parsed.correlationId === "string" && parsed.correlationId.length > 0) {
+              requestId = parsed.correlationId;
+            }
+            metadata = parsed;
+          } catch {
+            // Keep fallback string entry
+          }
+          logSecurityEvent({
+            event: "simulator_http_telemetry",
+            level: "warn",
+            requestId,
+            metadata,
+          });
+        },
+      });
       const marketplaceAdapter = new SimulatorMarketplaceAdapter(httpClient, { env });
       providerConstraintPort = new SimulatorPriceConstraintAdapter(marketplaceAdapter);
     } else {
@@ -69,9 +93,15 @@ export function createProposalDependencies(
     ...(options.now ? { now: options.now } : {}),
   });
 
+  const mutationRateLimiter = new MutationRateLimiter({
+    store: new PrismaRateLimitRepository(prisma),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   return {
     auth,
     proposalService,
+    mutationRateLimiter,
   };
 }
 

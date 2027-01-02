@@ -53,6 +53,11 @@ export function createProductCostPatchHandler(getDeps: () => ProductCostRouteDep
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "product_cost_patch",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = productIdParamSchema.safeParse(rawId);

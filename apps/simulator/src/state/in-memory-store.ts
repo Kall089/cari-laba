@@ -549,4 +549,8 @@ export class InMemorySimulatorStore implements SimulatorStateStore {
       effectApplied: false,
     });
   }
+
+  public async ping(): Promise<boolean> {
+    return true;
+  }
 }

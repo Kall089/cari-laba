@@ -3,6 +3,7 @@ import {
   PrismaAgentRunRepository,
   PrismaAuditLogRepository,
   PrismaGeminiConsentRepository,
+  PrismaRateLimitRepository,
   PrismaUnitOfWork,
   type PrismaClient,
 } from "@carilaba/db";
@@ -25,6 +26,7 @@ import {
   getDefaultAuthDependencies,
   type AuthRequestDependencies,
 } from "@/lib/auth/actor-resolver";
+import { MutationRateLimiter } from "@/lib/security/mutation-rate-limit";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -157,6 +159,7 @@ export class GeminiConsentService {
 export interface ConsentRouteDependencies {
   readonly auth: AuthRequestDependencies;
   readonly consentService: GeminiConsentService;
+  readonly mutationRateLimiter?: MutationRateLimiter;
 }
 
 export interface CreateConsentDependenciesOptions {
@@ -181,9 +184,15 @@ export function createConsentDependencies(
     now: options.now,
   });
 
+  const mutationRateLimiter = new MutationRateLimiter({
+    store: new PrismaRateLimitRepository(prisma),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   return {
     auth,
     consentService,
+    mutationRateLimiter,
   };
 }
 

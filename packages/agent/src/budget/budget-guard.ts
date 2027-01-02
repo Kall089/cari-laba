@@ -35,6 +35,7 @@ export interface GuardedModelTurnInput {
   readonly perCallMaxOutputTokens?: number;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly correlationId?: string;
   readonly verifyConsentBeforeCall: () => Promise<void>;
   readonly verifyWorkspaceBeforeCall: () => Promise<void>;
 }
@@ -228,6 +229,7 @@ export class AgentRunBudgetGuard {
       const response = await this.gateway.generateTurn(generateRequest, {
         signal: input.signal,
         timeoutMs: input.timeoutMs,
+        ...(input.correlationId ? { correlationId: input.correlationId } : {}),
       });
 
       this.cumulativeInputTokens += response.usage.inputTokens;

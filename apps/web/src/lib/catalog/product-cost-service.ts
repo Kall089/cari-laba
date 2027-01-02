@@ -109,6 +109,7 @@ export class ProductCostService {
         actor.workspaceId,
         productId,
         tx,
+        actor.resetEpoch,
       );
 
       if (!lockedProduct) {

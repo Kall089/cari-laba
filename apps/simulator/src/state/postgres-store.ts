@@ -914,4 +914,13 @@ export class PostgresSimulatorStore implements SimulatorStateStore {
       return response;
     });
   }
+
+  public async ping(): Promise<boolean> {
+    try {
+      await this.pool.query("SELECT 1");
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }

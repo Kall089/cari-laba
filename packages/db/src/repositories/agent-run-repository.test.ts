@@ -42,15 +42,18 @@ describe("CP-02 + CP-06 PrismaAgentRunRepository & PrismaRateLimitRepository uni
       },
       createdAt: now,
     });
-    const queryRawMock = vi.fn().mockResolvedValue([
-      {
-        id: PARENT_RUN_ID,
-        user_id: USER_ID,
-        status: "WAITING_CLARIFICATION",
-        sanitized_context: { resetEpoch: "1" },
-        started_at: new Date("2026-12-21T07:55:00.000Z"),
-      },
-    ]);
+    const queryRawMock = vi
+      .fn()
+      .mockResolvedValueOnce([{ reset_state: "ACTIVE", reset_epoch: 1n }])
+      .mockResolvedValueOnce([
+        {
+          id: PARENT_RUN_ID,
+          user_id: USER_ID,
+          status: "WAITING_CLARIFICATION",
+          sanitized_context: { resetEpoch: "1" },
+          started_at: new Date("2026-12-21T07:55:00.000Z"),
+        },
+      ]);
 
     const txClient = {
       $queryRaw: queryRawMock,
@@ -117,15 +120,18 @@ describe("CP-02 + CP-06 PrismaAgentRunRepository & PrismaRateLimitRepository uni
   it("CP06-F07: rejects replyToRunId with 409 RESET_EPOCH_MISMATCH when resetEpoch advanced OR missing (fail-closed)", async () => {
     for (const parentCtx of [{ resetEpoch: "1" }, {}, { resetEpoch: "invalid" }]) {
       const txClient = {
-        $queryRaw: vi.fn().mockResolvedValue([
-          {
-            id: PARENT_RUN_ID,
-            user_id: USER_ID,
-            status: "WAITING_CLARIFICATION",
-            sanitized_context: parentCtx,
-            started_at: new Date("2026-12-21T07:55:00.000Z"),
-          },
-        ]),
+        $queryRaw: vi
+          .fn()
+          .mockResolvedValueOnce([{ reset_state: "ACTIVE", reset_epoch: 2n }])
+          .mockResolvedValueOnce([
+            {
+              id: PARENT_RUN_ID,
+              user_id: USER_ID,
+              status: "WAITING_CLARIFICATION",
+              sanitized_context: parentCtx,
+              started_at: new Date("2026-12-21T07:55:00.000Z"),
+            },
+          ]),
       };
       const prisma = {
         $transaction: vi.fn(async (cb: (client: unknown) => Promise<unknown>) => cb(txClient)),

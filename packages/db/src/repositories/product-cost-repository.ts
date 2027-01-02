@@ -26,6 +26,7 @@ import {
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
 import { resolvePrismaClient } from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 const COST_UPDATE_IDEMPOTENCY_OPERATION = "PATCH_PRODUCT_COST";
 const COST_UPDATE_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -125,9 +126,12 @@ export class PrismaProductCostRepository
     workspaceId: string,
     productId: string,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<LockedProductForCostUpdate | null> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       const rows = await client.$queryRaw<LockedProductRow[]>(Prisma.sql`
         SELECT id, workspace_id, status
         FROM products
@@ -303,6 +307,7 @@ export class PrismaProductCostRepository
           resourceType: "ProductCost",
           resourceId: input.productId,
           responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + COST_UPDATE_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },
@@ -328,6 +333,12 @@ export class PrismaProductCostRepository
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(
+        client,
+        input.workspaceId,
+        input.expectedResetEpoch,
+      );
+
       const lockedRows = await client.$queryRaw<LockedConnectionFeeRow[]>(Prisma.sql`
         SELECT id, workspace_id, fee_rate
         FROM marketplace_connections
@@ -431,6 +442,8 @@ export class PrismaProductCostRepository
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId);
+
       const proposalRows = await client.$queryRaw<LockedProposalRow[]>(Prisma.sql`
         SELECT id, workspace_id, version, status, reset_epoch, expires_at
         FROM proposals
@@ -520,7 +533,19 @@ export class PrismaProductCostRepository
       }
 
       // Re-read authoritative post-lock snapshots inside the same transaction
-      const [listings, connections, recommendations, latestCostRows] = await Promise.all([
+      const [products, listings, connections, recommendations, latestCostRows] = await Promise.all([
+        sortedProductIds.length > 0
+          ? client.product.findMany({
+              where: {
+                workspaceId,
+                id: { in: sortedProductIds },
+              },
+              select: {
+                id: true,
+                status: true,
+              },
+            })
+          : Promise.resolve([]),
         client.marketplaceListing.findMany({
           where: {
             workspaceId,
@@ -565,6 +590,7 @@ export class PrismaProductCostRepository
           : Promise.resolve([]),
       ]);
 
+      const productById = new Map(products.map((row) => [row.id, row]));
       const listingById = new Map(listings.map((row) => [row.id, row]));
       const connectionById = new Map(connections.map((row) => [row.id, row]));
       const recById = new Map(recommendations.map((row) => [row.id, row]));
@@ -572,6 +598,7 @@ export class PrismaProductCostRepository
 
       const selectedItems: ProposalApprovalItemSnapshotContext[] = itemRows.map((item) => {
         const listingRow = listingById.get(item.listingId) ?? null;
+        const productRow = listingRow ? (productById.get(listingRow.productId) ?? null) : null;
         const connRow = listingRow ? (connectionById.get(listingRow.connectionId) ?? null) : null;
         const recRow = recById.get(item.recommendationId) ?? null;
         const costRow = listingRow ? (costByProductId.get(listingRow.productId) ?? null) : null;
@@ -617,6 +644,7 @@ export class PrismaProductCostRepository
                 freshness: listingRow.freshness,
               }
             : null,
+          productStatus: productRow?.status ?? null,
           latestCost: costRow
             ? {
                 workspaceId: costRow.workspace_id,

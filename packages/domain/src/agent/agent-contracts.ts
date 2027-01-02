@@ -341,14 +341,26 @@ export const marginReviewWorkflowInputSchema = z
       }
     }
 
-    // CP07-F04: Reject threshold/target inversion when both maxMarginPct and target margin are explicit.
+    // CP07-F04 + PHC-07: Reject threshold/target inversion when both are explicit OR when one uses
+    // workflow defaults in RECOMMEND/PROPOSE without explicit listingIds or non-TARGET_MARGIN pricing.
     const explicitTargetStr =
       val.targetMarginPct ??
       (val.pricing?.mode === "TARGET_MARGIN" ? val.pricing.targetMargin : undefined);
-    if (val.maxMarginPct !== undefined && explicitTargetStr !== undefined) {
+    const shouldCheckDefaultInversion =
+      val.action !== "ANALYSIS_ONLY" &&
+      val.listingIds === undefined &&
+      (val.pricing === undefined || val.pricing.mode === "TARGET_MARGIN") &&
+      (val.maxMarginPct !== undefined || explicitTargetStr !== undefined);
+    if (
+      (val.maxMarginPct !== undefined && explicitTargetStr !== undefined) ||
+      shouldCheckDefaultInversion
+    ) {
       try {
-        const maxRate = parseUnitIntervalDecimalRate(val.maxMarginPct, "maxMarginPct");
-        const targetRate = parseUnitIntervalDecimalRate(explicitTargetStr, "targetMarginPct");
+        const effectiveMaxStr = val.maxMarginPct ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.maxMarginPct;
+        const effectiveTargetStr =
+          explicitTargetStr ?? MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct;
+        const maxRate = parseUnitIntervalDecimalRate(effectiveMaxStr, "maxMarginPct");
+        const targetRate = parseUnitIntervalDecimalRate(effectiveTargetStr, "targetMarginPct");
         if (compareRates(targetRate, maxRate) < 0) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -541,6 +553,7 @@ export interface CreateAgentRunPersistenceResult {
   readonly initialEvent: AgentEventDetailsRecord;
   readonly supersededRunId: string | null;
   readonly reapedRunIds: readonly string[];
+  readonly parentClarificationContext?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface TransitionAgentRunStatusInput {
@@ -552,6 +565,9 @@ export interface TransitionAgentRunStatusInput {
   readonly errorCode?: string | null;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
   readonly sanitizedContext?: Readonly<Record<string, unknown>>;
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface FailAgentRunWithErrorInput {
@@ -562,6 +578,9 @@ export interface FailAgentRunWithErrorInput {
   readonly endedAt: Date;
   readonly errorCode: string;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface CompleteTimedOutAgentRunInput {
@@ -570,6 +589,9 @@ export interface CompleteTimedOutAgentRunInput {
   readonly fromStatuses: readonly AgentRunStatus[];
   readonly endedAt: Date;
   readonly toolCallRecords?: readonly Readonly<Record<string, unknown>>[];
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly usage?: Readonly<Record<string, unknown>>;
 }
 
 export interface LiveWorkspaceResetSnapshot {
@@ -890,6 +912,10 @@ export interface AgentGeminiGatewayPort {
   ): Promise<number | null>;
   generateTurn(
     request: GeminiModelGenerateRequest,
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly correlationId?: string;
+    },
   ): Promise<GeminiModelTurnResponse>;
 }

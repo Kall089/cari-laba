@@ -1,18 +1,25 @@
 import {
   AGENT_EVENT_SCHEMA_VERSION,
   AppError,
-  compareRates,
   evaluateListingProfitability,
+  formatDecimalRate,
+  formatNullableIdrToString,
+  formatScaledSalesUnits,
+  isAppError,
+  isMarginAtOrBelowThreshold,
   MARGIN_REVIEW_WORKFLOW_DEFAULTS,
+  MAX_NESTED_LISTINGS_PER_PRODUCT,
   MAX_RECOMMENDATION_LISTINGS,
   parseUnitIntervalDecimalRate,
   resolveAuthoritativeConnectionFeeRate,
+  RISK_SENSITIVITY_DISCLAIMER,
   type ActorContext,
   type AgentCatalogReadPort,
   type AgentClarificationOption,
   type AgentEventPayload,
   type AgentRecommendationPort,
   type CreateAgentRunRequest,
+  type DataFreshness,
   type DecimalRate,
   type IdrAmount,
   type MarginReviewAction,
@@ -41,6 +48,7 @@ import {
   MAX_CLARIFICATION_LABEL_LENGTH,
   PROJECTION_SENSITIVITY_DISCLAIMER,
   PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
+  STALE_DATA_DISCLAIMER,
   trustedText,
   TrustedNumberRegistry,
   untrustedLabel,
@@ -96,17 +104,27 @@ interface EvaluatedMarginListing {
   readonly unitCost: IdrAmount;
   readonly feeRate: DecimalRate;
   readonly currentContribution: IdrAmount;
+  readonly exactContributionScaled: bigint;
   readonly currentMargin: DecimalRate;
   readonly breakEvenPrice: IdrAmount;
   readonly costCompleteness: "COMPLETE" | "ESTIMATED";
   readonly costVersion: number;
+  readonly freshness: DataFreshness;
+  readonly asOf: string | null;
 }
 
 interface SkippedMarginListing {
   readonly listingId: string;
   readonly productName: string;
   readonly connectionDisplayName: string;
-  readonly reason: "COST_INCOMPLETE" | "MISSING_FEE_RATE" | "MISSING_PRICE" | "INACTIVE_ENTITY";
+  readonly reason:
+    | "COST_INCOMPLETE"
+    | "MISSING_FEE_RATE"
+    | "INVALID_FEE_RATE"
+    | "INVALID_COST_OR_CURRENCY"
+    | "MISSING_PRICE"
+    | "INVALID_PRICE"
+    | "INACTIVE_ENTITY";
 }
 
 function formatListingLabel(context: RecommendationListingContext): string {
@@ -224,7 +242,9 @@ async function loadAllActiveCatalogProducts(
 function buildSkipDisclosureNote(input: {
   readonly incompleteCount: number;
   readonly missingFeeCount: number;
+  readonly invalidDataCount: number;
   readonly missingPriceCount: number;
+  readonly invalidPriceCount?: number;
   readonly inactiveCount: number;
   readonly catalogTruncated: boolean;
   readonly nestedListingsTruncatedCount: number;
@@ -243,9 +263,20 @@ function buildSkipDisclosureNote(input: {
       `${input.missingFeeCount} listing dilewati karena tarif fee koneksi belum dikonfigurasi`,
     );
   }
+  if (input.invalidDataCount > 0) {
+    input.registry.addInteger(input.invalidDataCount);
+    parts.push(
+      `${input.invalidDataCount} listing dilewati karena konfigurasi biaya, fee, atau mata uang tidak valid`,
+    );
+  }
   if (input.missingPriceCount > 0) {
     input.registry.addInteger(input.missingPriceCount);
     parts.push(`${input.missingPriceCount} listing dilewati karena harga listing belum tersedia`);
+  }
+  const invalidPriceCount = input.invalidPriceCount ?? 0;
+  if (invalidPriceCount > 0) {
+    input.registry.addInteger(invalidPriceCount);
+    parts.push(`${invalidPriceCount} listing dilewati karena harga listing tidak valid`);
   }
   if (input.inactiveCount > 0) {
     input.registry.addInteger(input.inactiveCount);
@@ -258,8 +289,9 @@ function buildSkipDisclosureNote(input: {
   }
   if (input.nestedListingsTruncatedCount > 0) {
     input.registry.addInteger(input.nestedListingsTruncatedCount);
+    input.registry.addInteger(MAX_NESTED_LISTINGS_PER_PRODUCT);
     parts.push(
-      `${input.nestedListingsTruncatedCount} produk memiliki lebih dari 10 listing sehingga sebagian listing tidak dimuat`,
+      `${input.nestedListingsTruncatedCount} produk memiliki lebih dari ${MAX_NESTED_LISTINGS_PER_PRODUCT} listing sehingga sebagian listing tidak dimuat`,
     );
   }
   if (parts.length === 0) {
@@ -594,6 +626,7 @@ export async function executeFixedWorkflow(
     const coverageNote = buildSkipDisclosureNote({
       incompleteCount: 0,
       missingFeeCount: 0,
+      invalidDataCount: 0,
       missingPriceCount: 0,
       inactiveCount: 0,
       catalogTruncated,
@@ -728,6 +761,7 @@ export async function executeFixedWorkflow(
 
   const evaluated: EvaluatedMarginListing[] = [];
   const skipped: SkippedMarginListing[] = [];
+  let firstCalculationError: AppError | null = null;
 
   try {
     for (const id of candidateListingIds) {
@@ -752,12 +786,16 @@ export async function executeFixedWorkflow(
           listingId: item.listing.id,
           productName: item.product.name,
           connectionDisplayName: item.connection.displayName,
-          reason: "MISSING_PRICE",
+          reason: item.listing.price === null ? "MISSING_PRICE" : "INVALID_PRICE",
         });
         continue;
       }
 
-      if (!item.latestCost || item.latestCost.completeness === "INCOMPLETE") {
+      if (
+        !item.latestCost ||
+        item.latestCost.completeness === "INCOMPLETE" ||
+        item.latestCost.cogs === null
+      ) {
         skipped.push({
           listingId: item.listing.id,
           productName: item.product.name,
@@ -770,22 +808,48 @@ export async function executeFixedWorkflow(
       let feeRate: DecimalRate;
       try {
         feeRate = resolveAuthoritativeConnectionFeeRate(item.connection, ctx.actor.workspaceId);
-      } catch {
+      } catch (error) {
         skipped.push({
           listingId: item.listing.id,
           productName: item.product.name,
           connectionDisplayName: item.connection.displayName,
-          reason: "MISSING_FEE_RATE",
+          reason:
+            isAppError(error) && error.code === "COST_INCOMPLETE"
+              ? "MISSING_FEE_RATE"
+              : "INVALID_FEE_RATE",
         });
         continue;
       }
 
-      const prof = evaluateListingProfitability({
-        sellingPrice: item.listing.price,
-        costRecord: item.latestCost,
-        effectiveFeeRate: feeRate,
-        listingCurrencyCode: item.listing.currencyCode,
-      });
+      let prof;
+      try {
+        prof = evaluateListingProfitability({
+          sellingPrice: item.listing.price,
+          costRecord: item.latestCost,
+          effectiveFeeRate: feeRate,
+          listingCurrencyCode: item.listing.currencyCode,
+          productUnit: item.product.unit,
+        });
+      } catch (error) {
+        if (
+          isAppError(error) &&
+          (error.code === "COST_INCOMPLETE" ||
+            error.code === "COST_INVALID" ||
+            error.code === "VALIDATION_ERROR")
+        ) {
+          if (firstCalculationError === null) {
+            firstCalculationError = error;
+          }
+          skipped.push({
+            listingId: item.listing.id,
+            productName: item.product.name,
+            connectionDisplayName: item.connection.displayName,
+            reason: "INVALID_COST_OR_CURRENCY",
+          });
+          continue;
+        }
+        throw error;
+      }
 
       evaluated.push({
         listingId: item.listing.id,
@@ -797,11 +861,20 @@ export async function executeFixedWorkflow(
         unitCost: prof.fixedUnitCost,
         feeRate,
         currentContribution: prof.current.contribution,
+        exactContributionScaled: prof.current.exactContributionScaled,
         currentMargin: prof.current.margin,
         breakEvenPrice: prof.breakEven.breakEvenPrice,
         costCompleteness: item.latestCost.completeness === "ESTIMATED" ? "ESTIMATED" : "COMPLETE",
         costVersion: item.latestCost.version,
+        freshness: item.listing.freshness,
+        asOf: item.listing.observedAt ? item.listing.observedAt.toISOString() : null,
       });
+    }
+
+    // CP08-F07: If NO listing could be evaluated and at least one explicit domain calculation
+    // error occurred, surface failure cleanly via calculate_margins:failed rather than masking it.
+    if (evaluated.length === 0 && firstCalculationError !== null) {
+      throw firstCalculationError;
     }
   } catch (error) {
     ctx.recordToolCall("calculate_margins", "failed");
@@ -822,14 +895,19 @@ export async function executeFixedWorkflow(
     message: "Perhitungan margin kontribusi selesai.",
   });
 
-  const lowMarginListings = evaluated.filter(
-    (entry) => compareRates(entry.currentMargin, maxMarginRate) <= 0,
+  const lowMarginListings = evaluated.filter((entry) =>
+    isMarginAtOrBelowThreshold(entry.exactContributionScaled, entry.sellingPrice, maxMarginRate),
   );
   const incompleteCount = skipped.filter((s) => s.reason === "COST_INCOMPLETE").length;
   const missingFeeCount = skipped.filter((s) => s.reason === "MISSING_FEE_RATE").length;
+  const invalidDataCount = skipped.filter(
+    (s) => s.reason === "INVALID_FEE_RATE" || s.reason === "INVALID_COST_OR_CURRENCY",
+  ).length;
   const missingPriceCount = skipped.filter((s) => s.reason === "MISSING_PRICE").length;
+  const invalidPriceCount = skipped.filter((s) => s.reason === "INVALID_PRICE").length;
   const inactiveCount = skipped.filter((s) => s.reason === "INACTIVE_ENTITY").length;
   const estimatedCount = evaluated.filter((e) => e.costCompleteness === "ESTIMATED").length;
+  const staleListingCount = evaluated.filter((e) => e.freshness !== "FRESH").length;
 
   // Branch A: ANALYSIS_ONLY
   if (action === "ANALYSIS_ONLY") {
@@ -851,11 +929,16 @@ export async function executeFixedWorkflow(
     if (incompleteCount > 0) {
       disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
     }
+    if (staleListingCount > 0) {
+      disclaimers.push(STALE_DATA_DISCLAIMER);
+    }
 
     const skipDisclosure = buildSkipDisclosureNote({
       incompleteCount,
       missingFeeCount,
+      invalidDataCount,
       missingPriceCount,
+      invalidPriceCount,
       inactiveCount,
       catalogTruncated,
       nestedListingsTruncatedCount,
@@ -878,9 +961,12 @@ export async function executeFixedWorkflow(
             lowMarginCount: 0,
             incompleteCount,
             missingFeeCount,
+            invalidDataCount,
             missingPriceCount,
+            invalidPriceCount,
             inactiveCount,
             estimatedCount,
+            staleListingCount,
             catalogTruncated,
             nestedListingsTruncatedCount,
             skippedListings: skipped,
@@ -961,9 +1047,12 @@ export async function executeFixedWorkflow(
           displayedCount: displayedSlice.length - clamped.omittedBulletCount,
           incompleteCount,
           missingFeeCount,
+          invalidDataCount,
           missingPriceCount,
+          invalidPriceCount,
           inactiveCount,
           estimatedCount,
+          staleListingCount,
           catalogTruncated,
           nestedListingsTruncatedCount,
           items: displayListings.map((item) => ({
@@ -973,11 +1062,14 @@ export async function executeFixedWorkflow(
             connectionDisplayName: item.connectionDisplayName,
             sellingPrice: item.sellingPrice.toString(10),
             unitCost: item.unitCost.toString(10),
+            feeRate: formatDecimalRate(item.feeRate),
             currentContribution: item.currentContribution.toString(10),
-            currentMargin: formatPercentDisplay(item.currentMargin),
+            currentMargin: formatDecimalRate(item.currentMargin),
             breakEvenPrice: item.breakEvenPrice.toString(10),
             costCompleteness: item.costCompleteness,
             costVersion: item.costVersion,
+            freshness: item.freshness,
+            asOf: item.asOf,
           })),
           skippedListings: skipped,
         },
@@ -1019,11 +1111,16 @@ export async function executeFixedWorkflow(
     if (incompleteCount > 0) {
       disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
     }
+    if (staleListingCount > 0) {
+      disclaimers.push(STALE_DATA_DISCLAIMER);
+    }
 
     const skipDisclosure = buildSkipDisclosureNote({
       incompleteCount,
       missingFeeCount,
+      invalidDataCount,
       missingPriceCount,
+      invalidPriceCount,
       inactiveCount,
       catalogTruncated,
       nestedListingsTruncatedCount,
@@ -1042,8 +1139,11 @@ export async function executeFixedWorkflow(
           eligibleCount: 0,
           incompleteCount,
           missingFeeCount,
+          invalidDataCount,
           missingPriceCount,
+          invalidPriceCount,
           inactiveCount,
+          staleListingCount,
           catalogTruncated,
           nestedListingsTruncatedCount,
           skippedListings: skipped,
@@ -1220,6 +1320,12 @@ export async function executeFixedWorkflow(
     if (proposalEligibleItems.some((i) => i.recommendation.costCompleteness === "ESTIMATED")) {
       disclaimers.push(ESTIMATED_COST_DISCLAIMER);
     }
+    if (incompleteCount > 0) {
+      disclaimers.push(INCOMPLETE_COST_DISCLAIMER);
+    }
+    if (staleListingCount > 0) {
+      disclaimers.push(STALE_DATA_DISCLAIMER);
+    }
 
     const noopSuffix =
       noopReadyCount > 0
@@ -1333,7 +1439,9 @@ export async function executeFixedWorkflow(
   const skipDisclosure = buildSkipDisclosureNote({
     incompleteCount,
     missingFeeCount,
+    invalidDataCount,
     missingPriceCount,
+    invalidPriceCount,
     inactiveCount,
     catalogTruncated,
     nestedListingsTruncatedCount,
@@ -1378,30 +1486,69 @@ export async function executeFixedWorkflow(
         noopExcludedCount: noopReadyCount,
         incompleteCount,
         missingFeeCount,
+        invalidDataCount,
         missingPriceCount,
+        invalidPriceCount,
         inactiveCount,
+        staleListingCount,
         catalogTruncated,
         nestedListingsTruncatedCount,
+        skippedListings: skipped,
         summary: {
           requestedCount: batchResult.summary.requestedCount,
           readyCount: batchResult.summary.readyCount,
           rejectedCount: batchResult.summary.rejectedCount,
+          excludedWithoutValidVolumeCount:
+            batchResult.summary.aggregatedMonthlyImpact.excludedWithoutValidVolumeCount,
+          isSensitivitySimulation: true,
+          disclaimer: batchResult.summary.aggregatedMonthlyImpact.disclaimer,
           aggregatedMonthlyDelta:
             batchResult.summary.aggregatedMonthlyImpact.totalMonthlyDelta !== null
               ? batchResult.summary.aggregatedMonthlyImpact.totalMonthlyDelta.toString(10)
               : null,
         },
-        recommendations: readyItems.map((item) => ({
-          recommendationId: item.recommendation.id,
-          listingId: item.listingId,
-          expectedPrice: item.recommendation.expectedPrice.toString(10),
-          targetPrice: item.recommendation.targetPrice.toString(10),
-          currentMargin: formatPercentDisplay(item.recommendation.currentMargin),
-          targetMargin: formatPercentDisplay(item.recommendation.targetMargin),
-          costVersion: item.recommendation.costVersion,
-          costCompleteness: item.recommendation.costCompleteness,
-          targetAlreadyMet: item.targetAlreadyMet,
-        })),
+        recommendations: readyItems.map((item) => {
+          const rec = item.recommendation;
+          const breakEvenPrice =
+            typeof rec.assumptions.breakEvenPriceIdr === "string"
+              ? rec.assumptions.breakEvenPriceIdr
+              : null;
+          const breakEvenDropRate =
+            typeof rec.assumptions.breakEvenDropRate === "string"
+              ? rec.assumptions.breakEvenDropRate
+              : null;
+          return {
+            recommendationId: rec.id,
+            listingId: item.listingId,
+            mode: rec.mode,
+            expectedPrice: rec.expectedPrice.toString(10),
+            targetPrice: rec.targetPrice.toString(10),
+            unitCost: rec.unitCost.toString(10),
+            feeRate: formatDecimalRate(rec.feeRate),
+            breakEvenPrice,
+            currentContribution: rec.currentContribution.toString(10),
+            targetContribution: rec.targetContribution.toString(10),
+            currentMargin: formatDecimalRate(rec.currentMargin),
+            targetMargin: formatDecimalRate(rec.targetMargin),
+            monthlyUnits:
+              rec.monthlyUnitsScaled !== null
+                ? formatScaledSalesUnits(rec.monthlyUnitsScaled)
+                : null,
+            monthlyDelta: formatNullableIdrToString(rec.monthlyDelta),
+            breakEvenDropRate,
+            riskScenarios: rec.riskScenarios,
+            assumptions: rec.assumptions,
+            costVersion: rec.costVersion,
+            snapshotVersion: rec.snapshotVersion,
+            costCompleteness: rec.costCompleteness,
+            targetAlreadyMet: item.targetAlreadyMet,
+            isSensitivitySimulation: true,
+            disclaimer:
+              typeof rec.assumptions.riskDisclaimer === "string"
+                ? rec.assumptions.riskDisclaimer
+                : RISK_SENSITIVITY_DISCLAIMER,
+          };
+        }),
         rejected: rejectedItems.map((r) => ({
           listingId: r.listingId,
           errorCode: r.errorCode,

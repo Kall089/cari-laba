@@ -45,7 +45,7 @@ import {
 import { toCurrencyCode } from "./catalog-repositories";
 import { PrismaProductCostRepository } from "./product-cost-repository";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toNullableAuditUuid(value: string | null | undefined): string | null {
   if (!value) {
@@ -289,6 +289,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
           resourceType: input.resourceType,
           resourceId: input.resourceId,
           responseSnapshot: input.responseSnapshot as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + APPROVAL_EXECUTION_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },
@@ -565,12 +566,19 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         }
 
         const capabilities = parseCapabilities(listing.connection.capabilities);
-        if (!capabilities.includes("UPDATE_PRICE")) {
+        if (!capabilities.includes("UPDATE_PRICE") || !capabilities.includes("GET_PRICE")) {
           throw new AppError({
             code: "CAPABILITY_UNAVAILABLE",
             message:
-              "Koneksi marketplace tidak mendukung capability perubahan harga (UPDATE_PRICE).",
-            details: [{ field: "connection.capabilities", issue: "update_price_unsupported" }],
+              "Koneksi marketplace harus mendukung capability UPDATE_PRICE dan GET_PRICE untuk menjalankan persetujuan ini.",
+            details: [
+              {
+                field: "connection.capabilities",
+                issue: !capabilities.includes("UPDATE_PRICE")
+                  ? "update_price_unsupported"
+                  : "get_price_unsupported",
+              },
+            ],
           });
         }
 
@@ -688,6 +696,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         const outboxPayload = priceExecutionOutboxPayloadSchema.parse({
           eventId,
           executionId,
+          correlationId: input.correlationId,
         });
 
         await client.outboxEvent.create({
@@ -894,6 +903,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
                 listingId: exec.listing_id,
                 holderType: "EXECUTION",
                 executionId: exec.id,
+                reason: "FAILED_RETRYABLE",
                 releasedAt: null,
               },
               data: {
@@ -1064,6 +1074,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         client.marketplaceListing.findUnique({
           where: { workspaceId_id: { workspaceId: input.workspaceId, id: exec.listing_id } },
           include: {
+            product: { select: { status: true } },
             connection: { select: { status: true, capabilities: true } },
           },
         }),
@@ -1081,10 +1092,10 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         });
       }
 
-      if (!listing || listing.status !== "ACTIVE") {
+      if (!listing || listing.status !== "ACTIVE" || listing.product.status !== "ACTIVE") {
         throw new AppError({
           code: "STALE_DATA",
-          message: "Listing terkait eksekusi tidak lagi aktif.",
+          message: "Produk atau listing terkait eksekusi tidak lagi aktif.",
         });
       }
 
@@ -1095,13 +1106,16 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         });
       }
 
+      const retryCapabilities = parseCapabilities(listing.connection.capabilities);
       if (
         listing.connection.status !== "CONNECTED" ||
-        !parseCapabilities(listing.connection.capabilities).includes("UPDATE_PRICE")
+        !retryCapabilities.includes("UPDATE_PRICE") ||
+        !retryCapabilities.includes("GET_PRICE")
       ) {
         throw new AppError({
           code: "CAPABILITY_UNAVAILABLE",
-          message: "Koneksi marketplace tidak aktif atau tidak mendukung UPDATE_PRICE.",
+          message:
+            "Koneksi marketplace tidak aktif atau tidak mendukung UPDATE_PRICE dan GET_PRICE.",
         });
       }
 
@@ -1118,7 +1132,11 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
 
       const currentRes = activeReservations[0];
       if (currentRes) {
-        if (currentRes.holder_type !== "EXECUTION" || currentRes.execution_id !== exec.id) {
+        if (
+          currentRes.holder_type !== "EXECUTION" ||
+          currentRes.execution_id !== exec.id ||
+          currentRes.reason !== "FAILED_RETRYABLE"
+        ) {
           throw new AppError({
             code: "LISTING_BUSY",
             message: "Listing sedang direservasi oleh proses lain sehingga retry ditolak.",
@@ -1159,6 +1177,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
       const outboxPayload = priceExecutionOutboxPayloadSchema.parse({
         eventId,
         executionId: exec.id,
+        correlationId: input.correlationId,
       });
 
       await client.outboxEvent.create({
@@ -1343,7 +1362,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
         },
       });
 
-      // Only release reservation when listing is NOT under reconciliation quarantine
+      // Only release FAILED_RETRYABLE reservation when listing is NOT under reconciliation quarantine
       if (listing && !listing.requiresReconciliation) {
         await client.listingReservation.updateMany({
           where: {
@@ -1351,6 +1370,7 @@ export class PrismaApprovalExecutionRepository implements ApprovalExecutionPersi
             listingId: exec.listing_id,
             holderType: "EXECUTION",
             executionId: exec.id,
+            reason: "FAILED_RETRYABLE",
             releasedAt: null,
           },
           data: {

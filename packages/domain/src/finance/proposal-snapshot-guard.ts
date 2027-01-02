@@ -1,4 +1,5 @@
 import type { ProductCostRecord } from "../catalog/cost-dto";
+import type { ProductStatus } from "../enums/domain-enums";
 import { AppError } from "../errors/app-error";
 import type {
   MarketplaceConnectionRecord,
@@ -46,6 +47,7 @@ export interface ProposalApprovalItemSnapshotContext {
   readonly item: ProposalItemRecord;
   readonly recommendation: ProposalApprovalRecommendationSnapshot | null;
   readonly listing: ProposalApprovalListingSnapshot | null;
+  readonly productStatus?: ProductStatus | null;
   readonly latestCost: ProposalApprovalCostSnapshot | null;
   readonly connection: ProposalApprovalConnectionSnapshot | null;
 }
@@ -172,6 +174,15 @@ export function assertProposalItemsSnapshotsCurrent(
       throw new AppError({
         code: "NOT_FOUND",
         message: "Listing terkait usulan tidak ditemukan pada workspace ini.",
+      });
+    }
+
+    if (entry.productStatus !== undefined && entry.productStatus !== "ACTIVE") {
+      throw new AppError({
+        code: "STALE_DATA",
+        message:
+          "Produk terkait usulan tidak lagi aktif. Buat rekomendasi dan usulan baru dari produk aktif.",
+        details: [{ field: "product.status", issue: "product_not_active" }],
       });
     }
 

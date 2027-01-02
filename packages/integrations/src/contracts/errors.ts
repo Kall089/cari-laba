@@ -1,4 +1,4 @@
-import { AppError } from "@carilaba/domain";
+import { AppError, scrubSensitiveText } from "@carilaba/domain";
 
 /**
  * Canonical 15-code internal integration error taxonomy (INTEGRATION_CONTRACTS.md §12.1).
@@ -39,21 +39,8 @@ export interface NormalizedIntegrationError {
   readonly conflictReason?: IntegrationConflictReason;
 }
 
-const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
-const CONNECTION_URI_PATTERN =
-  /\b(postgres(?:ql)?|redis|rediss|mysql|mongodb(?:\+srv)?):\/\/[^\s"']+/gi;
-
 export function redactSensitiveText(input: string, secretsToScrub: readonly string[] = []): string {
-  let result = input
-    .replace(BEARER_PATTERN, "Bearer [REDACTED]")
-    .replace(CONNECTION_URI_PATTERN, "$1://[REDACTED]");
-
-  for (const secret of secretsToScrub) {
-    if (secret && secret.length >= 4) {
-      result = result.split(secret).join("[REDACTED]");
-    }
-  }
-  return result;
+  return scrubSensitiveText(input, secretsToScrub);
 }
 
 export class IntegrationError extends Error {

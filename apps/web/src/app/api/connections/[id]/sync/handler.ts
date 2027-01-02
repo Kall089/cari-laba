@@ -26,6 +26,11 @@ export function createConnectionSyncPostHandler(getDeps: () => CatalogRouteDepen
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "connection_sync",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = connectionIdParamSchema.safeParse(rawId);

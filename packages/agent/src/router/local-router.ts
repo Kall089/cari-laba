@@ -65,7 +65,7 @@ const PURE_GREETING_PATTERN =
   /^(?:halo+|hai+|hey+|hi+|hello+|selamat\s+(?:pagi|siang|sore|malam)|pagi|siang|sore|malam|permisi|assalam\w*|tes+|test+|apa\s+kabar)(?:[\s,!?.~]*(?:admin|carilaba|bot|agent|kak|bro|sis|min|teman|ya|dong))*[\s,!?.~]*$/i;
 
 const APPROVAL_INTENT_PATTERN =
-  /(?:^|\b)(?:setuju|approve|approved|acc|ok\s+eksekusi|langsung\s+(?:ubah|eksekusi|jalankan|ganti)\s+harga|eksekusi\s+(?:sekarang|proposal|perubahan)|jalankan\s+proposal|terapkan\s+harga\s+sekarang)(?:\b|$)/i;
+  /(?:^|\b)(?:setuju|setujui|approve|approved|acc|oke?\s+eksekusi|konfirmasi\s+eksekusi|lanjut(?:kan)?\s+eksekusi|langsung\s+(?:ubah|eksekusi|jalankan|ganti|update|terapkan)\s+harga|(?:ubah|ganti|update|terapkan)\s+harga\s+(?:secara\s+)?langsung|eksekusi\s+(?:sekarang|proposal|perubahan)|jalankan\s+proposal|terapkan\s+harga\s+sekarang)(?:\b|$)/i;
 
 const MARGIN_TRIGGER_PATTERN =
   /(?:cek\s+margin|periksa\s+margin|analisis\s+margin|margin\s+(?:rendah|tipis|kecil|produk|listing|di\s*bawah|kurang|<|<=)|untung\s+tipis|profitabilitas|rugi|margin\s+review|rekomendasi\s+harga|hitung\s+(?:margin|harga\s+target))/i;
@@ -83,7 +83,7 @@ const OFFTOPIC_KEYWORD_PATTERN =
   /(?:cuaca|hujan|ramalan|politik|presiden|pemilu|resep\s+masak|masakan|sepak\s*bola|pertandingan|lirik\s+lagu|puisi|cerpen|lelucon|joke|film|bioskop|horoskop|zodiak|coding\s+python|javascript|kripto|bitcoin|saham|ibukota|ibu\s+kota|sejarah\s+dunia)/i;
 
 const BUSINESS_DOMAIN_KEYWORD_PATTERN =
-  /(?:margin|harga|produk|sku|toko|marketplace|biaya|hpp|cogs|fee|komisi|proposal|eksekusi|stok|penjualan|omzet|untung|rugi|laba|katalog|listing|varian|diskon|iklan)/i;
+  /(?:margin|harga|produk|sku|toko|marketplace|biaya|hpp|cogs|fee|komisi|proposal|eksekusi|penjualan|omzet|untung|rugi|laba|katalog|listing|varian|diskon|iklan)/i;
 
 /**
  * Exact string-based percentage to decimal rate converter for strictly open interval `(0%, 100%)`
@@ -290,25 +290,33 @@ export function routeLocalFixedRequest(input: {
     const resolvedTargetStr =
       target.status === "valid" ? target.rate : MARGIN_REVIEW_WORKFLOW_DEFAULTS.targetMarginPct;
 
-    // CP07-F04: Reject impossible threshold/target inversion when both are explicit (or explicit target < effective max).
-    if (threshold.status === "valid" && target.status === "valid") {
-      const maxRate = parseUnitIntervalDecimalRate(resolvedMaxStr, "maxMarginPct");
-      const targetRate = parseUnitIntervalDecimalRate(resolvedTargetStr, "targetMarginPct");
-      if (compareRates(targetRate, maxRate) < 0) {
-        return {
-          kind: "clarification_needed",
-          clarificationKind: "pricing_parameter",
-          reason: "target_below_threshold",
-          detail: `Target margin (${target.raw}%) lebih rendah dari ambang batas (${threshold.raw}%). Pastikan target margin >= ambang batas margin.`,
-        };
-      }
-    }
-
     let action: MarginReviewAction = "ANALYSIS_ONLY";
     if (PROPOSE_ACTION_PATTERN.test(trimmed)) {
       action = "PROPOSE";
     } else if (RECOMMEND_ACTION_PATTERN.test(trimmed) || target.status === "valid") {
       action = "RECOMMEND";
+    }
+
+    // CP07-F04 + PHC-07: Reject impossible threshold/target inversion when both are explicit OR
+    // when RECOMMEND/PROPOSE pairs an explicit parameter with a workflow default such that target < max.
+    if (
+      (threshold.status === "valid" && target.status === "valid") ||
+      (action !== "ANALYSIS_ONLY" && (threshold.status === "valid" || target.status === "valid"))
+    ) {
+      const maxRate = parseUnitIntervalDecimalRate(resolvedMaxStr, "maxMarginPct");
+      const targetRate = parseUnitIntervalDecimalRate(resolvedTargetStr, "targetMarginPct");
+      if (compareRates(targetRate, maxRate) < 0) {
+        const displayTarget =
+          target.status === "valid" ? `${target.raw}%` : "15% (default workflow)";
+        const displayThreshold =
+          threshold.status === "valid" ? `${threshold.raw}%` : "10% (default workflow)";
+        return {
+          kind: "clarification_needed",
+          clarificationKind: "pricing_parameter",
+          reason: "target_below_threshold",
+          detail: `Target margin (${displayTarget}) lebih rendah dari ambang batas (${displayThreshold}). Pastikan target margin >= ambang batas margin.`,
+        };
+      }
     }
 
     return {

@@ -48,6 +48,11 @@ export function createExecutionAbandonPostHandler(
         requireCsrf: true,
         requestId,
       });
+      await deps.mutationRateLimiter?.enforce(
+        resolved.actor.workspaceId,
+        "execution_abandon",
+        requestId,
+      );
 
       const { id: rawId } = await context.params;
       const parsedId = executionIdParamSchema.safeParse(rawId);

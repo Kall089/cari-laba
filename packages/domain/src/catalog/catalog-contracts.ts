@@ -16,8 +16,17 @@ import {
   type SimulatorFailMode,
 } from "../enums/domain-enums";
 import { AppError } from "../errors/app-error";
+import { evaluateListingProfitability } from "../finance/profitability";
 import {
+  formatDecimalRate,
+  nullableDecimalRateStringSchema,
+  nullableNonNegativeDecimalRateStringSchema,
+  parseDecimalRate,
+} from "../money/decimal-rate";
+import {
+  formatIdrToString,
   formatNullableIdrToString,
+  nullableIdrStringSchema,
   nullablePositiveIdrStringSchema,
   type CurrencyCode,
   type IdrAmount,
@@ -163,6 +172,7 @@ export const listProductsQuerySchema = z
     cursor: z.string().uuid().optional(),
     limit: paginationLimitQuerySchema,
     q: z.string().trim().min(1).max(120).optional(),
+    category: z.string().trim().min(1).max(120).optional(),
     status: productStatusSchema.optional(),
     connectionId: z.string().uuid().optional(),
     costCompleteness: costCompletenessSchema.optional(),
@@ -188,6 +198,19 @@ export const connectionIdParamSchema = z.string().uuid();
 // Public Response DTO Schemas (API_CONTRACTS.md §7.2, §7.4, §7.5)
 // ============================================================================
 
+export const nestedListingProfitabilityDtoSchema = z
+  .object({
+    effectiveFeeRate: nullableNonNegativeDecimalRateStringSchema,
+    contributionPerUnit: nullableIdrStringSchema,
+    margin: nullableDecimalRateStringSchema,
+    breakEvenPrice: nullablePositiveIdrStringSchema,
+    eligible: z.boolean(),
+    exclusionReason: z.string().max(120).nullable(),
+  })
+  .strict();
+
+export type NestedListingProfitabilityDto = z.infer<typeof nestedListingProfitabilityDtoSchema>;
+
 export const nestedListingDtoSchema = z
   .object({
     id: z.string().uuid(),
@@ -205,6 +228,7 @@ export const nestedListingDtoSchema = z
     freshness: dataFreshnessSchema,
     observedAt: z.string().datetime({ offset: true }).nullable(),
     requiresReconciliation: z.boolean(),
+    profitability: nestedListingProfitabilityDtoSchema.optional(),
   })
   .strict();
 
@@ -244,7 +268,10 @@ export const connectionDtoSchema = z
     displayName: z.string().min(1).max(160),
     isSimulator: z.boolean(),
     status: connectionStatusSchema,
+    feeRate: nullableNonNegativeDecimalRateStringSchema.optional(),
     capabilities: connectionCapabilitiesDtoSchema,
+    simulatorFailMode: simulatorFailModeSchema.nullable().optional(),
+    simulatorFailListingId: z.string().max(255).nullable().optional(),
     lastSyncedAt: z.string().datetime({ offset: true }).nullable(),
     lastSyncErrorCode: z.string().max(80).nullable(),
   })
@@ -637,6 +664,7 @@ export interface SimulatorFaultPersistencePort {
     failListingId: string | null,
     updatedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void>;
 
   findFaultControlIdempotency(
@@ -670,6 +698,7 @@ export interface CatalogConnectionRecord {
   readonly displayName: string;
   readonly isSimulator: boolean;
   readonly status: ConnectionStatus;
+  readonly feeRate?: string | null;
   readonly capabilities: readonly ProviderCapability[];
   readonly simulatorFailMode?: SimulatorFailMode | null;
   readonly simulatorFailListingId?: string | null;
@@ -716,6 +745,7 @@ export interface CatalogProductSummaryRecord {
 
 export interface CatalogProductListFilter {
   readonly q?: string;
+  readonly category?: string;
   readonly status?: ProductStatus;
   readonly connectionId?: string;
   readonly costCompleteness?: CostCompleteness;
@@ -786,6 +816,7 @@ export interface CatalogPersistencePort {
     plan: readonly SyncListingUpsertPlanItem[],
     syncedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<{ readonly syncedCount: number }>;
 
   markConnectionSyncSucceeded(
@@ -801,6 +832,7 @@ export interface CatalogPersistencePort {
     errorCode: string,
     failedAt: Date,
     tx?: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void>;
 }
 
@@ -808,7 +840,102 @@ export interface CatalogPersistencePort {
 // Pure DTO Formatters
 // ============================================================================
 
-export function toNestedListingDto(record: CatalogNestedListingRecord): NestedListingDto {
+/**
+ * Computes read-only per-listing profitability for `/api/products` using the SINGLE canonical
+ * domain engine (`evaluateListingProfitability`, `MVP_CORE_MAXIMIZATION.md §3.2`, `PHF-UX-04`).
+ * Never approximates missing cost/fee/price as zero; returns an explicit `exclusionReason`.
+ */
+export function computeCatalogListingProfitability(
+  listing: CatalogNestedListingRecord,
+  latestCost: ProductCostRecord | null,
+  connectionFeeRateRaw: string | null | undefined,
+): NestedListingProfitabilityDto {
+  const effectiveFeeRateStr = connectionFeeRateRaw ?? null;
+
+  if (listing.status !== "ACTIVE") {
+    return {
+      effectiveFeeRate: effectiveFeeRateStr,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "listing_inactive",
+    };
+  }
+  if (listing.requiresReconciliation) {
+    return {
+      effectiveFeeRate: effectiveFeeRateStr,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "listing_requires_reconciliation",
+    };
+  }
+  if (listing.price === null || listing.price <= 0n) {
+    return {
+      effectiveFeeRate: effectiveFeeRateStr,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "listing_price_missing",
+    };
+  }
+  if (!latestCost || latestCost.completeness === "INCOMPLETE" || latestCost.cogs === null) {
+    return {
+      effectiveFeeRate: effectiveFeeRateStr,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "cost_incomplete",
+    };
+  }
+  if (!effectiveFeeRateStr) {
+    return {
+      effectiveFeeRate: null,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "connection_fee_rate_missing",
+    };
+  }
+
+  try {
+    const feeRate = parseDecimalRate(effectiveFeeRateStr, "connection.feeRate");
+    const evaluation = evaluateListingProfitability({
+      sellingPrice: listing.price,
+      costRecord: latestCost,
+      effectiveFeeRate: feeRate,
+      listingCurrencyCode: listing.currencyCode,
+    });
+    const eligible = listing.freshness === "FRESH";
+    return {
+      effectiveFeeRate: formatDecimalRate(evaluation.effectiveFeeRate),
+      contributionPerUnit: formatIdrToString(evaluation.current.contribution),
+      margin: formatDecimalRate(evaluation.current.margin),
+      breakEvenPrice: formatIdrToString(evaluation.breakEven.breakEvenPrice),
+      eligible,
+      exclusionReason: eligible ? null : `listing_freshness_${listing.freshness.toLowerCase()}`,
+    };
+  } catch {
+    return {
+      effectiveFeeRate: effectiveFeeRateStr,
+      contributionPerUnit: null,
+      margin: null,
+      breakEvenPrice: null,
+      eligible: false,
+      exclusionReason: "financial_inputs_invalid",
+    };
+  }
+}
+
+export function toNestedListingDto(
+  record: CatalogNestedListingRecord,
+  profitability?: NestedListingProfitabilityDto,
+): NestedListingDto {
   return {
     id: record.id,
     connectionId: record.connectionId,
@@ -825,6 +952,7 @@ export function toNestedListingDto(record: CatalogNestedListingRecord): NestedLi
     freshness: record.freshness,
     observedAt: record.observedAt ? record.observedAt.toISOString() : null,
     requiresReconciliation: record.requiresReconciliation,
+    ...(profitability ? { profitability } : {}),
   };
 }
 
@@ -832,6 +960,7 @@ export function toProductCatalogItemDto(
   product: CatalogProductSummaryRecord,
   latestCost: ProductCostRecord | null,
   slice: BoundedProductListingsSlice | undefined,
+  connectionFeeRates?: ReadonlyMap<string, string | null>,
 ): ProductCatalogItemDto {
   const boundedListings = (slice?.listings ?? []).slice(0, MAX_NESTED_LISTINGS_PER_PRODUCT);
   const hasMoreListings =
@@ -846,7 +975,18 @@ export function toProductCatalogItemDto(
     unit: product.unit,
     status: product.status,
     cost: toProductCostDto(latestCost),
-    listings: boundedListings.map(toNestedListingDto),
+    listings: boundedListings.map((listing) =>
+      toNestedListingDto(
+        listing,
+        connectionFeeRates
+          ? computeCatalogListingProfitability(
+              listing,
+              latestCost,
+              connectionFeeRates.get(listing.connectionId) ?? null,
+            )
+          : undefined,
+      ),
+    ),
     hasMoreListings,
   };
 }
@@ -859,7 +999,14 @@ export function toConnectionDto(record: CatalogConnectionRecord): ConnectionDto 
     displayName: record.displayName,
     isSimulator: record.isSimulator,
     status: record.status,
+    ...(record.feeRate !== undefined ? { feeRate: record.feeRate } : {}),
     capabilities: mapCapabilitiesToApiDto(record.capabilities),
+    ...(record.simulatorFailMode !== undefined
+      ? { simulatorFailMode: record.simulatorFailMode }
+      : {}),
+    ...(record.simulatorFailListingId !== undefined
+      ? { simulatorFailListingId: record.simulatorFailListingId }
+      : {}),
     lastSyncedAt: record.lastSyncedAt ? record.lastSyncedAt.toISOString() : null,
     lastSyncErrorCode: record.lastSyncErrorCode,
   };

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import {
   createPrismaClient,
   PrismaAgentBudgetLedgerRepository,
@@ -544,19 +546,51 @@ describePg(
       const repo = new PrismaAgentToolReadRepository(prisma);
       const now = new Date("2026-12-21T08:00:00.000Z");
 
-      // Sales summary: remove sales stats for listingA2 so null !== "0" is proven
+      // Sales summary: remove sales stats for listingA2 and insert ONLY a WEEK stat -> 30d MUST return null (REV-02)
       await prisma.listingSalesStat.deleteMany({
         where: { workspaceId: catalog.workspaceAId, listingId: catalog.listingA2Id },
       });
-      const salesA = await repo.getSalesSummary(catalog.workspaceAId, { period: "30d" });
-      const itemA2 = salesA.items.find((i) => i.listingId === catalog.listingA2Id);
-      expect(itemA2).toBeDefined();
-      expect(itemA2?.unitsSold).toBeNull();
-      expect(salesA.items.every((i) => i.listingId !== catalog.listingB1Id)).toBe(true);
+      await prisma.listingSalesStat.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          listingId: catalog.listingA2Id,
+          periodStart: new Date("2026-12-14T00:00:00.000Z"),
+          periodEnd: new Date("2026-12-20T00:00:00.000Z"),
+          periodType: "WEEK",
+          units: "15.500",
+          source: "SIMULATOR_SYNTHETIC",
+          observedAt: now,
+        },
+      });
+      const salesA30d = await repo.getSalesSummary(catalog.workspaceAId, { period: "30d" });
+      const itemA2For30d = salesA30d.items.find((i) => i.listingId === catalog.listingA2Id);
+      expect(itemA2For30d).toBeDefined();
+      expect(itemA2For30d?.unitsSold).toBeNull();
+      expect(itemA2For30d?.periodType).toBeNull();
+      expect(salesA30d.items.every((i) => i.listingId !== catalog.listingB1Id)).toBe(true);
 
-      // Cost config: COMPLETE for productA1, INCOMPLETE for productA2, cross-tenant null for productB1
+      const salesA7d = await repo.getSalesSummary(catalog.workspaceAId, { period: "7d" });
+      const itemA2For7d = salesA7d.items.find((i) => i.listingId === catalog.listingA2Id);
+      expect(itemA2For7d?.unitsSold).toBe("15.5");
+      expect(itemA2For7d?.periodType).toBe("WEEK");
+
+      // REV-08: preserve string[] ESTIMATE assumption bases in getProductCostConfig
+      await prisma.productCost.updateMany({
+        where: { workspaceId: catalog.workspaceAId, productId: catalog.productA1Id },
+        data: {
+          completeness: "ESTIMATED",
+          assumptions: {
+            adsPerUnit: ["ROAS 30 hari", "Rata-rata kampanye utama"],
+            sampleDays: 30,
+          },
+        },
+      });
+
+      // Cost config: ESTIMATED with array assumption preserved for productA1, INCOMPLETE for productA2, cross-tenant null for productB1
       const costA1 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA1Id);
-      expect(costA1?.costCompleteness).toBe("COMPLETE");
+      expect(costA1?.costCompleteness).toBe("ESTIMATED");
+      expect(costA1?.cost?.assumptions.adsPerUnit).toBe("ROAS 30 hari; Rata-rata kampanye utama");
+      expect(costA1?.cost?.assumptions.sampleDays).toBe("30");
       const costA2 = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productA2Id);
       expect(costA2?.costCompleteness).toBe("INCOMPLETE");
       const crossCost = await repo.getProductCostConfig(catalog.workspaceAId, catalog.productB1Id);
@@ -573,6 +607,8 @@ describePg(
           source: "AGENT",
           expiresAt: new Date(now.getTime() + 15 * 60_000),
           resetEpoch: 0n,
+          createdAt: now,
+          updatedAt: now,
         },
       });
       expect(await repo.getProposalStatusView(catalog.workspaceAId, proposalB.id, now)).toBeNull();
@@ -629,7 +665,9 @@ describePg(
       expect(page1.items).toHaveLength(1);
       expect(page1.items[0]?.id).toBe(logA2.id);
       expect(page1.hasMore).toBe(true);
-      expect(page1.nextCursor).toBe(logA2.id);
+      // PHD-07: canonical ADR-013 opaque filter-bound cursor (not raw audit_log UUID)
+      expect(page1.nextCursor).toBeTruthy();
+      expect(page1.nextCursor).not.toBe(logA2.id);
 
       const page2 = await repo.listSanitizedActivity(catalog.workspaceAId, {
         limit: 5,
@@ -863,6 +901,287 @@ describePg(
       expect(actorA.workspaceId).not.toBe(
         (await prisma.workspace.findFirstOrThrow({ where: { name: { contains: "Beta" } } })).id,
       );
+    });
+
+    it("5) Phase D (PHD-02 + PHD-07 + PHD-09): enforces ADR-013 get_proposal_status (lazy EXPIRED, mixed VERIFIED+UNVERIFIED -> PARTIAL, unknownAt/verifyBy/requiresReconciliation), ADR-013 get_activity links/evidence/resetEpoch, and getProductCostConfig missingRequiredFields", async () => {
+      const { catalog, actorA } = await seedActorsAndCatalog();
+      const repo = new PrismaAgentToolReadRepository(prisma);
+      const now = new Date("2026-12-25T10:00:00.000Z");
+
+      // A) PHD-09: getProductCostConfig exposes missingRequiredFields on INCOMPLETE cost
+      const incompleteCost = await repo.getProductCostConfig(
+        catalog.workspaceAId,
+        catalog.productA2Id,
+      );
+      expect(incompleteCost?.costCompleteness).toBe("INCOMPLETE");
+      expect(incompleteCost?.missingRequiredFields).toEqual(["cogs"]);
+
+      // B) PHD-02: Expired PENDING proposal returns effective status EXPIRED (not stale PENDING)
+      const expiredProp = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: randomUUID(),
+          version: 1,
+          status: "PENDING",
+          source: "AGENT",
+          createdAt: new Date("2026-12-25T09:30:00.000Z"),
+          expiresAt: new Date("2026-12-25T09:45:00.000Z"),
+          resetEpoch: 0n,
+          summary: {},
+          createdBy: actorA.userId,
+        },
+      });
+      const expiredView = await repo.getProposalStatusView(
+        catalog.workspaceAId,
+        expiredProp.id,
+        now,
+      );
+      expect(expiredView?.status).toBe("EXPIRED");
+
+      // C) PHD-02: Mixed VERIFIED + UNVERIFIED approved proposal -> canonical ADR-013 PARTIAL + unknownAt/verifyBy/requiresReconciliation
+      const mixedProp = await prisma.proposal.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalGroupId: randomUUID(),
+          version: 1,
+          status: "APPROVED",
+          source: "AGENT",
+          createdAt: new Date("2026-12-25T09:50:00.000Z"),
+          expiresAt: new Date("2026-12-25T10:15:00.000Z"),
+          resetEpoch: 0n,
+          summary: {},
+          createdBy: actorA.userId,
+        },
+      });
+      const [rec1, rec2] = await Promise.all([
+        prisma.priceRecommendation.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            listingId: catalog.listingA1Id,
+            productId: catalog.productA1Id,
+            mode: "TARGET_MARGIN",
+            targetMarginPct: "0.150000",
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            feeRate: "0.190000",
+            unitCost: 71_000n,
+            currentContribution: 10_000n,
+            targetContribution: 19_720n,
+            currentMargin: "0.100000",
+            targetMargin: "0.176071",
+            costVersion: 1,
+            snapshotVersion: 1,
+            costCompleteness: "COMPLETE",
+            currencyCode: "IDR",
+            assumptions: {},
+            riskScenarios: [],
+            inputProvenance: { source: "OWNER_FORM", resetEpoch: "0" },
+            status: "READY",
+          },
+        }),
+        prisma.priceRecommendation.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            listingId: catalog.listingA2Id,
+            productId: catalog.productA1Id,
+            mode: "TARGET_MARGIN",
+            targetMarginPct: "0.150000",
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            feeRate: "0.190000",
+            unitCost: 71_000n,
+            currentContribution: 10_000n,
+            targetContribution: 19_720n,
+            currentMargin: "0.100000",
+            targetMargin: "0.176071",
+            costVersion: 1,
+            snapshotVersion: 1,
+            costCompleteness: "COMPLETE",
+            currencyCode: "IDR",
+            assumptions: {},
+            riskScenarios: [],
+            inputProvenance: { source: "OWNER_FORM", resetEpoch: "0" },
+            status: "READY",
+          },
+        }),
+      ]);
+      const [pi1, pi2] = await Promise.all([
+        prisma.proposalItem.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            proposalId: mixedProp.id,
+            recommendationId: rec1.id,
+            listingId: catalog.listingA1Id,
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            costVersion: 1,
+            snapshotVersion: 1,
+            effectiveFeeRate: "0.190000",
+          },
+        }),
+        prisma.proposalItem.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            proposalId: mixedProp.id,
+            recommendationId: rec2.id,
+            listingId: catalog.listingA2Id,
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            costVersion: 1,
+            snapshotVersion: 1,
+            effectiveFeeRate: "0.190000",
+          },
+        }),
+      ]);
+      const approval = await prisma.approval.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          proposalId: mixedProp.id,
+          proposalVersion: 1,
+          actorId: actorA.userId,
+          decision: "APPROVED",
+          selectedItemsHash: "hash-phd-02",
+        },
+      });
+      const [ai1, ai2] = await Promise.all([
+        prisma.approvalItem.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            approvalId: approval.id,
+            proposalId: mixedProp.id,
+            proposalItemId: pi1.id,
+            listingId: catalog.listingA1Id,
+          },
+        }),
+        prisma.approvalItem.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            approvalId: approval.id,
+            proposalId: mixedProp.id,
+            proposalItemId: pi2.id,
+            listingId: catalog.listingA2Id,
+          },
+        }),
+      ]);
+      await prisma.marketplaceListing.update({
+        where: { workspaceId_id: { workspaceId: catalog.workspaceAId, id: catalog.listingA2Id } },
+        data: { requiresReconciliation: true },
+      });
+      const unknownAt = new Date("2026-12-25T09:58:00.000Z");
+      const verifyBy = new Date("2026-12-25T09:59:00.000Z");
+      const [execVerified, execUnverified] = await Promise.all([
+        prisma.execution.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            proposalId: mixedProp.id,
+            proposalItemId: pi1.id,
+            approvalId: approval.id,
+            approvalItemId: ai1.id,
+            listingId: catalog.listingA1Id,
+            status: "VERIFIED",
+            attempts: 1,
+            canRetry: false,
+            executeBy: new Date("2026-12-25T10:15:00.000Z"),
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            readBackPrice: 112_000n,
+            readBackAt: now,
+            resetEpoch: 0n,
+          },
+        }),
+        prisma.execution.create({
+          data: {
+            workspaceId: catalog.workspaceAId,
+            proposalId: mixedProp.id,
+            proposalItemId: pi2.id,
+            approvalId: approval.id,
+            approvalItemId: ai2.id,
+            listingId: catalog.listingA2Id,
+            status: "UNVERIFIED",
+            attempts: 1,
+            canRetry: false,
+            executeBy: new Date("2026-12-25T10:15:00.000Z"),
+            expectedPrice: 100_000n,
+            targetPrice: 112_000n,
+            unknownAt,
+            verifyBy,
+            resetEpoch: 0n,
+          },
+        }),
+      ]);
+
+      const mixedView = await repo.getProposalStatusView(catalog.workspaceAId, mixedProp.id, now);
+      expect(mixedView?.status).toBe("APPROVED");
+      expect(mixedView?.derivedExecutionOutcome).toBe("PARTIAL");
+      const unverifiedDto = mixedView?.executions.find((e) => e.executionId === execUnverified.id);
+      expect(unverifiedDto?.canRetry).toBe(false);
+      expect(unverifiedDto?.unknownAt).toBe(unknownAt.toISOString());
+      expect(unverifiedDto?.verifyBy).toBe(verifyBy.toISOString());
+      expect(unverifiedDto?.requiresReconciliation).toBe(true);
+
+      // D) PHD-07: listSanitizedActivity returns ADR-013 resetEpoch, links, hydrated execution evidence, and filter-bound opaque cursor
+      await prisma.auditLog.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          actorType: "WORKER",
+          actorId: null,
+          event: "EXECUTION_VERIFIED",
+          entityType: "Execution",
+          entityId: execVerified.id,
+          proposalId: mixedProp.id,
+          executionId: execVerified.id,
+          version: 1,
+          payloadRedacted: { secretShouldNeverAppear: "hidden" },
+          resetEpoch: 0n,
+          createdAt: now,
+        },
+      });
+      await prisma.auditLog.create({
+        data: {
+          workspaceId: catalog.workspaceAId,
+          actorType: "USER",
+          actorId: actorA.userId,
+          event: "PRICE_RECOMMENDATIONS_GENERATED",
+          entityType: "PriceRecommendation",
+          entityId: rec1.id,
+          proposalId: mixedProp.id,
+          executionId: null,
+          version: 1,
+          payloadRedacted: {},
+          resetEpoch: 0n,
+          createdAt: new Date(now.getTime() - 1000),
+        },
+      });
+
+      const page1 = await repo.listSanitizedActivity(catalog.workspaceAId, {
+        proposalId: mixedProp.id,
+        limit: 1,
+      });
+      expect(page1.items).toHaveLength(1);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).not.toBeNull();
+      expect(page1.items[0]?.event).toBe("EXECUTION_VERIFIED");
+      expect(page1.items[0]?.resetEpoch).toBe("0");
+      expect(page1.items[0]?.links?.proposalId).toBe(mixedProp.id);
+      expect(page1.items[0]?.links?.executionId).toBe(execVerified.id);
+      expect(page1.items[0]?.evidence?.observedPrice).toBe("112000");
+      expect(JSON.stringify(page1)).not.toContain("secretShouldNeverAppear");
+
+      // Cursor is bound to proposalId filter: using it without proposalId MUST reject
+      await expect(
+        repo.listSanitizedActivity(catalog.workspaceAId, {
+          cursor: page1.nextCursor!,
+          limit: 1,
+        }),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
+      // Valid next page with matching proposalId succeeds
+      const page2 = await repo.listSanitizedActivity(catalog.workspaceAId, {
+        proposalId: mixedProp.id,
+        cursor: page1.nextCursor!,
+        limit: 5,
+      });
+      expect(page2.items.some((i) => i.event === "PRICE_RECOMMENDATIONS_GENERATED")).toBe(true);
     });
   },
 );

@@ -2,18 +2,19 @@ import {
   AGENT_MAX_TOOL_CALLS_PER_RUN,
   AppError,
   calculateMarginsToolInputSchema,
-  compareRates,
   DEFAULT_TOOL_PAGE_LIMIT,
   evaluateListingProfitability,
   formatDecimalRate,
   formatIdrToString,
   formatNullableIdrToString,
+  formatScaledSalesUnits,
   getActivityToolInputSchema,
   getCostConfigToolInputSchema,
   getProductsToolInputSchema,
   getProposalStatusToolInputSchema,
   getSalesSummaryToolInputSchema,
   isAppError,
+  isMarginAtOrBelowThreshold,
   MVP_TOOL_NAMES,
   parseDecimalRate,
   parseIdrString,
@@ -21,9 +22,11 @@ import {
   proposePriceChangeToolInputSchema,
   recommendPriceToolInputSchema,
   resolveAuthoritativeConnectionFeeRate,
+  RISK_SENSITIVITY_DISCLAIMER,
   type ActorContext,
   type AgentActivityReadPort,
   type AgentCatalogReadPort,
+  type AgentClarificationKind,
   type AgentCostConfigReadPort,
   type AgentProposalReadPort,
   type AgentRecommendationPort,
@@ -262,6 +265,8 @@ export interface AgentToolExecutorOptions {
   readonly runId: string;
   readonly userMessage: string;
   readonly structuredWorkflowPricing?: RecommendationPricingInputDto;
+  readonly allowedTools?: ReadonlySet<MvpToolName>;
+  readonly onProposalCreated?: (proposal: CreatedProposalRefSummary) => Promise<void>;
   readonly correlationId: string;
   readonly catalogPort: AgentCatalogReadPort;
   readonly salesPort: AgentSalesReadPort | null;
@@ -297,15 +302,7 @@ function registerNumericStringIntoRegistry(
     return;
   }
   if (/^[+-]?\d+\.\d+$/.test(trimmed)) {
-    const clean = trimmed.replace(/\.0+$/, "");
-    // Register exact integer/decimal token if integer or decimal units (e.g. sales units "12.5")
-    if (!clean.includes(".")) {
-      try {
-        registry.addInteger(BigInt(clean));
-      } catch {
-        // Ignore
-      }
-    }
+    registry.addDecimalString(trimmed);
   }
 }
 
@@ -347,6 +344,8 @@ export class AgentToolExecutor {
   private readonly runId: string;
   private readonly userMessage: string;
   private readonly structuredWorkflowPricing?: RecommendationPricingInputDto;
+  private readonly allowedTools: ReadonlySet<MvpToolName> | null;
+  private readonly onProposalCreated?: (proposal: CreatedProposalRefSummary) => Promise<void>;
   private readonly correlationId: string;
   private readonly catalogPort: AgentCatalogReadPort;
   private readonly salesPort: AgentSalesReadPort | null;
@@ -362,9 +361,17 @@ export class AgentToolExecutor {
 
   private executedToolCalls = 0;
   private readonly knownEntityLabels = new Set<string>();
-  private readonly observedOptions: ObservedToolEntityOption[] = [];
+  private readonly observedOptionsByKind: Record<
+    ObservedToolEntityOption["kind"],
+    ObservedToolEntityOption[]
+  > = {
+    product: [],
+    listing: [],
+    connection: [],
+  };
   private readonly executedFacts: ExecutedToolFactRecord[] = [];
   private createdProposalRef: CreatedProposalRefSummary | null = null;
+  private proposalRefEmittedCount = 0;
 
   // Flags driving automatic mandatory domain disclaimers (never left to LLM memory).
   public sawMarginCalculation = false;
@@ -374,12 +381,16 @@ export class AgentToolExecutor {
   public sawProposalDeferred = false;
   public sawUncertainExecution = false;
   public sawStaleOrUnavailableData = false;
+  public sawVerifiedExecution = false;
+  public sawDisallowedOrRefusedToolAttempt = false;
 
   constructor(options: AgentToolExecutorOptions) {
     this.actor = options.actor;
     this.runId = options.runId;
     this.userMessage = options.userMessage;
     this.structuredWorkflowPricing = options.structuredWorkflowPricing;
+    this.allowedTools = options.allowedTools ?? null;
+    this.onProposalCreated = options.onProposalCreated;
     this.correlationId = options.correlationId;
     this.catalogPort = options.catalogPort;
     this.salesPort = options.salesPort;
@@ -403,7 +414,40 @@ export class AgentToolExecutor {
   }
 
   public getObservedOptions(): readonly ObservedToolEntityOption[] {
-    return this.observedOptions;
+    return [
+      ...this.observedOptionsByKind.product,
+      ...this.observedOptionsByKind.listing,
+      ...this.observedOptionsByKind.connection,
+    ];
+  }
+
+  /**
+   * Returns clarification options strictly matching `clarification.kind` (`PHD-04`):
+   * - `product` -> product options only (never evicted by listings)
+   * - `listing` / `variant` -> listing options only
+   * - `connection` -> connection options only
+   * - `scope` -> listing options if available, else product options
+   * - `pricing_parameter` / `intent` -> empty array (never attach unrelated product/listing IDs)
+   */
+  public getObservedOptionsForKind(
+    kind: AgentClarificationKind,
+  ): readonly ObservedToolEntityOption[] {
+    switch (kind) {
+      case "product":
+        return this.observedOptionsByKind.product.slice(0, 10);
+      case "listing":
+      case "variant":
+        return this.observedOptionsByKind.listing.slice(0, 10);
+      case "connection":
+        return this.observedOptionsByKind.connection.slice(0, 10);
+      case "scope":
+        return this.observedOptionsByKind.listing.length > 0
+          ? this.observedOptionsByKind.listing.slice(0, 10)
+          : this.observedOptionsByKind.product.slice(0, 10);
+      case "pricing_parameter":
+      case "intent":
+        return [];
+    }
   }
 
   public getExecutedFacts(): readonly ExecutedToolFactRecord[] {
@@ -414,22 +458,33 @@ export class AgentToolExecutor {
     return this.createdProposalRef;
   }
 
+  public hasEmittedProposalRef(): boolean {
+    return this.proposalRefEmittedCount > 0;
+  }
+
   private trackLabel(raw: string | null | undefined): string {
     const clean = boundDisplayLabel(raw ?? "", 160);
-    if (clean.length >= 4 && /[A-Za-z]/.test(clean)) {
+    // Never exempt currency/percentage-shaped strings from C08 number grounding (`PHD-03`).
+    if (
+      clean.length >= 4 &&
+      /[A-Za-z]/.test(clean) &&
+      !/^\s*[+-]?(?:Rp|\d)/i.test(clean) &&
+      !/\d\s*%/.test(clean)
+    ) {
       this.knownEntityLabels.add(clean);
     }
     return clean;
   }
 
   private trackOption(option: ObservedToolEntityOption): void {
-    if (this.observedOptions.length >= 20) {
+    const bucket = this.observedOptionsByKind[option.kind];
+    if (bucket.length >= 20) {
       return;
     }
-    if (this.observedOptions.some((o) => o.id === option.id && o.kind === option.kind)) {
+    if (bucket.some((o) => o.id === option.id)) {
       return;
     }
-    this.observedOptions.push({
+    bucket.push({
       id: option.id,
       label: boundDisplayLabel(option.label, 240),
       kind: option.kind,
@@ -469,6 +524,7 @@ export class AgentToolExecutor {
   ): Promise<AgentToolExecutionResult> {
     // 1. Strict allowlist enforcement (`C07`).
     if (!isMvpToolName(rawToolName)) {
+      this.sawDisallowedOrRefusedToolAttempt = true;
       return {
         allowed: false,
         toolName: rawToolName,
@@ -479,6 +535,31 @@ export class AgentToolExecutor {
           errorCode: "TOOL_NOT_ALLOWED",
           message:
             "Tool tidak terdaftar dalam allowlist 8 tool MVP CariLaba dan ditolak oleh server.",
+        },
+      };
+    }
+
+    // 1b. Run-scoped intent/action precondition gate (`PHD-01`, `MVP_CORE_MAXIMIZATION.md §7.6/§8.5/§10.2`).
+    if (this.allowedTools && !this.allowedTools.has(rawToolName)) {
+      this.sawDisallowedOrRefusedToolAttempt = true;
+      const reasonMessage =
+        rawToolName === "propose_price_change"
+          ? "Pembuatan draf proposal ditolak karena pemilik tidak meminta pembuatan proposal secara eksplisit pada permintaan ini."
+          : `Tool ${rawToolName} tidak diizinkan untuk cakupan aksi permintaan saat ini.`;
+      this.executedFacts.push({
+        toolName: rawToolName,
+        ok: false,
+        summaryLines: [reasonMessage],
+      });
+      return {
+        allowed: true,
+        toolName: rawToolName,
+        schemaError: false,
+        ok: false,
+        responsePayload: {
+          ok: false,
+          errorCode: "FORBIDDEN",
+          message: reasonMessage,
         },
       };
     }
@@ -521,6 +602,18 @@ export class AgentToolExecutor {
         ) {
           throw error;
         }
+        if (
+          error.code === "STALE_DATA" ||
+          error.code === "EXPIRED" ||
+          error.code === "LISTING_BUSY"
+        ) {
+          this.sawStaleOrUnavailableData = true;
+        }
+        this.executedFacts.push({
+          toolName: rawToolName,
+          ok: false,
+          summaryLines: [error.message],
+        });
         return {
           allowed: true,
           toolName: rawToolName,
@@ -622,6 +715,7 @@ export class AgentToolExecutor {
     const sanitizedProducts: Array<Record<string, unknown>> = [];
     const summaryLines: string[] = [];
     let skippedIncomplete = 0;
+    let skippedInvalid = 0;
 
     for (const product of filteredProducts) {
       const cleanName = this.trackLabel(product.name);
@@ -648,6 +742,13 @@ export class AgentToolExecutor {
           ? sanitizeDisplayText(listing.variantLabel)
           : null;
         const cleanConnName = ctx ? this.trackLabel(ctx.connection.displayName) : null;
+        if (ctx) {
+          this.trackOption({
+            id: ctx.connection.id,
+            label: `${cleanConnName ?? ctx.connection.provider} (${ctx.connection.provider})`,
+            kind: "connection",
+          });
+        }
 
         this.trackOption({
           id: listing.id,
@@ -663,16 +764,22 @@ export class AgentToolExecutor {
         let computedContribution: string | null = null;
         let belowThreshold = true;
 
-        if (ctx && ctx.listing.price !== null) {
-          if (ctx.latestCost && ctx.latestCost.completeness !== "INCOMPLETE") {
+        if (ctx && ctx.listing.price !== null && ctx.listing.price > 0n) {
+          if (
+            ctx.latestCost &&
+            ctx.latestCost.completeness !== "INCOMPLETE" &&
+            ctx.latestCost.cogs !== null
+          ) {
             let feeRate = null;
+            let feeWasMissing = false;
             try {
               feeRate = resolveAuthoritativeConnectionFeeRate(
                 ctx.connection,
                 this.actor.workspaceId,
               );
-            } catch {
+            } catch (error) {
               feeRate = null;
+              feeWasMissing = isAppError(error) && error.code === "COST_INCOMPLETE";
             }
             if (feeRate !== null) {
               try {
@@ -690,14 +797,35 @@ export class AgentToolExecutor {
                 this.registry.addDecimalRatePercent(evaluation.current.margin);
                 computedMarginPct = formatDecimalRate(evaluation.current.margin);
                 computedContribution = formatIdrToString(evaluation.current.contribution);
-                if (maxMarginRate && compareRates(evaluation.current.margin, maxMarginRate) >= 0) {
+                if (
+                  maxMarginRate &&
+                  !isMarginAtOrBelowThreshold(
+                    evaluation.current.exactContributionScaled,
+                    evaluation.current.sellingPrice,
+                    maxMarginRate,
+                  )
+                ) {
                   belowThreshold = false;
                 }
-              } catch {
-                // Incomplete/invalid cost skipped safely
-                skippedIncomplete += 1;
-                this.sawIncompleteCost = true;
+              } catch (error) {
+                if (isAppError(error) && error.code === "COST_INCOMPLETE") {
+                  skippedIncomplete += 1;
+                  this.sawIncompleteCost = true;
+                } else {
+                  skippedInvalid += 1;
+                  this.sawStaleOrUnavailableData = true;
+                }
                 belowThreshold = maxMarginRate === null;
+              }
+            } else {
+              if (feeWasMissing) {
+                skippedIncomplete += 1;
+              } else {
+                skippedInvalid += 1;
+              }
+              this.sawStaleOrUnavailableData = true;
+              if (maxMarginRate) {
+                belowThreshold = false;
               }
             }
           } else {
@@ -707,6 +835,12 @@ export class AgentToolExecutor {
               belowThreshold = false;
             }
           }
+        } else {
+          skippedInvalid += 1;
+          this.sawStaleOrUnavailableData = true;
+          if (maxMarginRate) {
+            belowThreshold = false;
+          }
         }
 
         if (listing.freshness !== "FRESH") {
@@ -714,14 +848,20 @@ export class AgentToolExecutor {
         }
 
         if (belowThreshold) {
+          if (listing.observedAt) {
+            this.registry.addDateString(listing.observedAt);
+          }
           renderedListings.push({
             listingId: listing.id,
             connectionId: listing.connectionId,
             connectionDisplayName: cleanConnName,
+            provider: listing.provider,
             variantLabel: cleanVariant,
             price: listing.price,
             currencyCode: listing.currencyCode,
             freshness: listing.freshness,
+            observedAt: listing.observedAt,
+            requiresReconciliation: ctx?.listing.requiresReconciliation ?? false,
             currentMargin: computedMarginPct,
             currentContribution: computedContribution,
           });
@@ -738,16 +878,33 @@ export class AgentToolExecutor {
         sku: cleanSku,
         unit: product.unit,
         costCompleteness: productCompleteness,
+        hasMoreListings: product.hasMoreListings,
         listings: renderedListings,
       });
     }
 
     this.registry.addInteger(sanitizedProducts.length);
     this.registry.addInteger(skippedIncomplete);
+    this.registry.addInteger(skippedInvalid);
     summaryLines.push(`Ditemukan ${sanitizedProducts.length} produk aktif yang sesuai cakupan.`);
     if (skippedIncomplete > 0) {
       summaryLines.push(
-        `${skippedIncomplete} listing memiliki biaya belum lengkap (INCOMPLETE) sehingga dilewati dari evaluasi margin.`,
+        `${skippedIncomplete} listing memiliki biaya atau fee koneksi belum lengkap sehingga dilewati dari evaluasi margin.`,
+      );
+    }
+    if (skippedInvalid > 0) {
+      summaryLines.push(
+        `${skippedInvalid} listing memiliki harga, fee, biaya, atau mata uang tidak valid/belum tersedia sehingga dilewati dari evaluasi margin.`,
+      );
+    }
+    if (page.hasMore) {
+      summaryLines.push(
+        "Daftar produk bersifat paginasi dan masih terdapat halaman berikutnya (hasMore=true).",
+      );
+    }
+    if (sanitizedProducts.some((p) => p.hasMoreListings === true)) {
+      summaryLines.push(
+        "Sebagian produk memiliki lebih dari batas tampilan listing per produk (hasMoreListings=true).",
       );
     }
 
@@ -767,6 +924,7 @@ export class AgentToolExecutor {
         untrustedFieldsNote: UNTRUSTED_DATA_NOTE,
         returnedCount: sanitizedProducts.length,
         skippedIncompleteCount: skippedIncomplete,
+        skippedInvalidCount: skippedInvalid,
         hasMore: page.hasMore,
         nextCursor: page.nextCursor,
         items: sanitizedProducts,
@@ -809,6 +967,9 @@ export class AgentToolExecutor {
       const cleanProduct = this.trackLabel(item.productName);
       const cleanConn = this.trackLabel(item.connectionDisplayName);
       registerNumericStringIntoRegistry(this.registry, item.unitsSold);
+      this.registry.addDateString(item.periodStart);
+      this.registry.addDateString(item.periodEnd);
+      this.registry.addDateString(item.observedAt);
       if (item.freshness !== "FRESH") {
         this.sawStaleOrUnavailableData = true;
       }
@@ -820,9 +981,11 @@ export class AgentToolExecutor {
         connectionDisplayName: cleanConn,
         provider: item.provider,
         unitsSold: item.unitsSold,
+        periodType: item.periodType,
         periodStart: item.periodStart,
         periodEnd: item.periodEnd,
         source: item.source,
+        isEstimated: item.isEstimated ?? false,
         observedAt: item.observedAt,
         freshness: item.freshness,
       };
@@ -831,6 +994,11 @@ export class AgentToolExecutor {
     const summaryLines = [
       `Ringkasan penjualan periode ${result.period} mencakup ${sanitizedItems.length} listing dengan status cakupan data ${result.coverageStatus}.`,
     ];
+    if (result.truncated) {
+      summaryLines.push(
+        "Hasil ringkasan penjualan dipotong pada batas maksimum tampilan; persempit filter connectionId atau listingIds untuk cakupan lengkap.",
+      );
+    }
     this.executedFacts.push({
       toolName: "get_sales_summary",
       ok: true,
@@ -847,6 +1015,7 @@ export class AgentToolExecutor {
         untrustedFieldsNote: UNTRUSTED_DATA_NOTE,
         period: result.period,
         coverageStatus: result.coverageStatus,
+        truncated: result.truncated ?? false,
         missingDataNote:
           result.coverageStatus !== "COMPLETE"
             ? "Nilai unitsSold null berarti data penjualan tidak tersedia, bukan nol unit."
@@ -915,6 +1084,25 @@ export class AgentToolExecutor {
       registerIdrString(this.registry, view.cost.otherFixedPerUnit);
     }
 
+    const sanitizedCost = view.cost
+      ? {
+          ...view.cost,
+          source: boundDisplayLabel(view.cost.source, 200),
+          assumptions: Object.fromEntries(
+            Object.entries(view.cost.assumptions).map(([k, v]) => [
+              sanitizeDisplayText(k),
+              boundDisplayLabel(v, 240),
+            ]),
+          ),
+        }
+      : null;
+    if (view.cost?.createdAt) {
+      this.registry.addDateString(view.cost.createdAt);
+    }
+
+    const missingRequiredFields =
+      view.missingRequiredFields ?? (!view.cost || view.cost.cogs === null ? ["cogs"] : []);
+
     const sanitizedConnections = view.listingConnections.map((c) => {
       registerDecimalRateString(this.registry, c.feeRate);
       return {
@@ -948,7 +1136,11 @@ export class AgentToolExecutor {
         unit: view.unit,
         costCompleteness: view.costCompleteness,
         costVersion: view.costVersion,
-        cost: view.cost,
+        missingRequiredFields,
+        hasMoreListings: view.hasMoreListings ?? false,
+        feeSeparationNote:
+          "Fee marketplace diambil dari koneksi toko (marketplace_connections.fee_rate), terpisah dari komponen biaya produk.",
+        cost: sanitizedCost,
         listingConnections: sanitizedConnections,
       },
     };
@@ -996,9 +1188,13 @@ export class AgentToolExecutor {
         skipped.push({ listingId, productName: cleanName, reason: "INACTIVE_ENTITY" });
         continue;
       }
-      if (ctx.listing.price === null) {
+      if (ctx.listing.price === null || ctx.listing.price <= 0n) {
         this.sawStaleOrUnavailableData = true;
-        skipped.push({ listingId, productName: cleanName, reason: "MISSING_PRICE" });
+        skipped.push({
+          listingId,
+          productName: cleanName,
+          reason: ctx.listing.price === null ? "MISSING_PRICE" : "INVALID_PRICE",
+        });
         continue;
       }
       if (!ctx.latestCost || ctx.latestCost.completeness === "INCOMPLETE") {
@@ -1007,28 +1203,54 @@ export class AgentToolExecutor {
         continue;
       }
       let feeRate = null;
+      let feeRateErrorReason: "MISSING_FEE_RATE" | "INVALID_FEE_RATE" = "MISSING_FEE_RATE";
       try {
         feeRate = resolveAuthoritativeConnectionFeeRate(ctx.connection, this.actor.workspaceId);
-      } catch {
+      } catch (error) {
         feeRate = null;
+        feeRateErrorReason =
+          isAppError(error) && error.code === "COST_INCOMPLETE"
+            ? "MISSING_FEE_RATE"
+            : "INVALID_FEE_RATE";
       }
       if (feeRate === null) {
         this.sawStaleOrUnavailableData = true;
-        skipped.push({ listingId, productName: cleanName, reason: "MISSING_FEE_RATE" });
+        skipped.push({ listingId, productName: cleanName, reason: feeRateErrorReason });
         continue;
       }
 
-      const evalResult = evaluateListingProfitability({
-        sellingPrice: ctx.listing.price,
-        costRecord: ctx.latestCost,
-        effectiveFeeRate: feeRate,
-        listingCurrencyCode: ctx.listing.currencyCode,
-        productUnit: ctx.product.unit,
-      });
+      let evalResult;
+      try {
+        evalResult = evaluateListingProfitability({
+          sellingPrice: ctx.listing.price,
+          costRecord: ctx.latestCost,
+          effectiveFeeRate: feeRate,
+          listingCurrencyCode: ctx.listing.currencyCode,
+          productUnit: ctx.product.unit,
+        });
+      } catch (error) {
+        if (isAppError(error) && error.code === "COST_INCOMPLETE") {
+          this.sawIncompleteCost = true;
+          skipped.push({ listingId, productName: cleanName, reason: "COST_INCOMPLETE" });
+          continue;
+        }
+        if (
+          isAppError(error) &&
+          (error.code === "COST_INVALID" || error.code === "VALIDATION_ERROR")
+        ) {
+          this.sawStaleOrUnavailableData = true;
+          skipped.push({ listingId, productName: cleanName, reason: "COST_INVALID" });
+          continue;
+        }
+        throw error;
+      }
 
       this.sawMarginCalculation = true;
       if (evalResult.isEstimated) {
         this.sawEstimatedCost = true;
+      }
+      if (ctx.listing.freshness !== "FRESH") {
+        this.sawStaleOrUnavailableData = true;
       }
 
       this.registry.addIdr(evalResult.current.sellingPrice);
@@ -1039,6 +1261,19 @@ export class AgentToolExecutor {
       this.registry.addDecimalRatePercent(evalResult.effectiveFeeRate);
       this.registry.addDecimalRatePercent(evalResult.current.margin);
       this.registry.addInteger(ctx.latestCost.version);
+      this.registry.addInteger(ctx.listing.version);
+
+      const priceObservedAt = ctx.listing.observedAt ? ctx.listing.observedAt.toISOString() : null;
+      const monthlySalesUnits = ctx.latestMonthlySalesStat
+        ? formatScaledSalesUnits(ctx.latestMonthlySalesStat.unitsScaled)
+        : null;
+      registerNumericStringIntoRegistry(this.registry, monthlySalesUnits);
+      const salesPeriod = ctx.latestMonthlySalesStat
+        ? `${ctx.latestMonthlySalesStat.periodStart}..${ctx.latestMonthlySalesStat.periodEnd}`
+        : null;
+      const salesVolumeSource = ctx.latestMonthlySalesStat
+        ? ctx.latestMonthlySalesStat.source
+        : null;
 
       results.push({
         listingId,
@@ -1047,15 +1282,28 @@ export class AgentToolExecutor {
         variantLabel: ctx.listing.variantLabel
           ? sanitizeDisplayText(ctx.listing.variantLabel)
           : null,
+        connectionId: ctx.connection.id,
+        provider: ctx.connection.provider,
         connectionDisplayName: cleanConn,
+        currencyCode: evalResult.currencyCode,
         sellingPrice: formatIdrToString(evalResult.current.sellingPrice),
         unitCost: formatIdrToString(evalResult.fixedUnitCost),
         feeRate: formatDecimalRate(evalResult.effectiveFeeRate),
+        feeAmount: formatIdrToString(evalResult.current.feeAmount),
         contributionPerUnit: formatIdrToString(evalResult.current.contribution),
         margin: formatDecimalRate(evalResult.current.margin),
         breakEvenPrice: formatIdrToString(evalResult.breakEven.breakEvenPrice),
         costCompleteness: evalResult.costCompleteness,
+        isEstimated: evalResult.isEstimated,
+        assumptions: evalResult.assumptions,
         costVersion: ctx.latestCost.version,
+        snapshotVersion: ctx.listing.version,
+        priceObservedAt,
+        freshness: ctx.listing.freshness,
+        monthlySalesUnits,
+        salesPeriod,
+        salesVolumeSource,
+        asOf: priceObservedAt,
       });
 
       summaryLines.push(
@@ -1122,6 +1370,15 @@ export class AgentToolExecutor {
       };
     }
 
+    // Register validated pricing parameter that passed provenance check into C08 registry (`PHD-03`).
+    if (parsed.data.pricing.mode === "TARGET_MARGIN") {
+      registerDecimalRateString(this.registry, parsed.data.pricing.targetMargin);
+    } else if (parsed.data.pricing.mode === "EXPLICIT_PRICE") {
+      registerIdrString(this.registry, parsed.data.pricing.explicitPrice);
+    } else if (parsed.data.pricing.mode === "RELATIVE_PRICE") {
+      registerDecimalRateString(this.registry, parsed.data.pricing.relativePriceChange);
+    }
+
     const batch = await this.recommendationPort.generateRecommendations(
       this.actor,
       {
@@ -1145,6 +1402,7 @@ export class AgentToolExecutor {
     this.registry.addInteger(batch.summary.readyCount);
     this.registry.addInteger(batch.summary.rejectedCount);
     const agg = batch.summary.aggregatedMonthlyImpact;
+    this.registry.addInteger(agg.excludedWithoutValidVolumeCount);
     if (
       agg.includedCount > 0 &&
       agg.totalCurrentMonthlyContribution !== null &&
@@ -1173,9 +1431,67 @@ export class AgentToolExecutor {
         this.registry.addDecimalRatePercent(rec.currentMargin);
         this.registry.addDecimalRatePercent(rec.targetMargin);
         this.registry.addDecimalRatePercent(rec.feeRate);
+        this.registry.addInteger(rec.costVersion);
+        this.registry.addInteger(rec.snapshotVersion);
         if (rec.monthlyDelta !== null) {
           this.registry.addIdr(rec.monthlyDelta);
         }
+
+        const monthlyUnits =
+          rec.monthlyUnitsScaled !== null ? formatScaledSalesUnits(rec.monthlyUnitsScaled) : null;
+        registerNumericStringIntoRegistry(this.registry, monthlyUnits);
+
+        const breakEvenPrice =
+          typeof rec.assumptions.breakEvenPriceIdr === "string"
+            ? rec.assumptions.breakEvenPriceIdr
+            : null;
+        registerIdrString(this.registry, breakEvenPrice);
+
+        const breakEvenDropRate =
+          typeof rec.assumptions.breakEvenDropRate === "string"
+            ? rec.assumptions.breakEvenDropRate
+            : null;
+        registerDecimalRateString(this.registry, breakEvenDropRate);
+
+        for (const scenario of rec.riskScenarios) {
+          if (typeof scenario.volumeDropRate === "string") {
+            registerDecimalRateString(this.registry, scenario.volumeDropRate);
+          }
+          if (typeof scenario.scenarioUnits === "string") {
+            registerNumericStringIntoRegistry(this.registry, scenario.scenarioUnits);
+          }
+          if (typeof scenario.scenarioMonthlyContribution === "string") {
+            registerIdrString(this.registry, scenario.scenarioMonthlyContribution);
+          }
+          if (typeof scenario.scenarioMonthlyDelta === "string") {
+            registerIdrString(this.registry, scenario.scenarioMonthlyDelta);
+          }
+        }
+
+        const volumePeriodStart =
+          typeof rec.assumptions.volumePeriodStart === "string"
+            ? rec.assumptions.volumePeriodStart
+            : null;
+        const volumePeriodEnd =
+          typeof rec.assumptions.volumePeriodEnd === "string"
+            ? rec.assumptions.volumePeriodEnd
+            : null;
+        this.registry.addDateString(volumePeriodStart);
+        this.registry.addDateString(volumePeriodEnd);
+        const volumePeriod =
+          volumePeriodStart && volumePeriodEnd ? `${volumePeriodStart}..${volumePeriodEnd}` : null;
+        const volumeSource =
+          typeof rec.assumptions.volumeSource === "string" ? rec.assumptions.volumeSource : null;
+        const volumeObservedAt =
+          typeof rec.assumptions.volumeObservedAt === "string"
+            ? rec.assumptions.volumeObservedAt
+            : null;
+        this.registry.addDateString(volumeObservedAt);
+        const isEstimatedVolume = rec.assumptions.isEstimatedVolume === true;
+        const disclaimer =
+          typeof rec.assumptions.riskDisclaimer === "string"
+            ? rec.assumptions.riskDisclaimer
+            : RISK_SENSITIVITY_DISCLAIMER;
 
         itemsPayload.push({
           listingId: item.listingId,
@@ -1185,13 +1501,27 @@ export class AgentToolExecutor {
           expectedPrice: formatIdrToString(rec.expectedPrice),
           targetPrice: formatIdrToString(rec.targetPrice),
           targetAlreadyMet: item.targetAlreadyMet,
+          unitCost: formatIdrToString(rec.unitCost),
+          feeRate: formatDecimalRate(rec.feeRate),
+          breakEvenPrice,
           currentMargin: formatDecimalRate(rec.currentMargin),
           targetMargin: formatDecimalRate(rec.targetMargin),
           currentContribution: formatIdrToString(rec.currentContribution),
           targetContribution: formatIdrToString(rec.targetContribution),
+          monthlyUnits,
           monthlyDelta: formatNullableIdrToString(rec.monthlyDelta),
+          volumePeriod,
+          volumeSource,
+          volumeObservedAt,
+          isEstimatedVolume,
+          breakEvenDropRate,
+          riskScenarios: rec.riskScenarios,
+          assumptions: rec.assumptions,
           costCompleteness: rec.costCompleteness,
           costVersion: rec.costVersion,
+          snapshotVersion: rec.snapshotVersion,
+          isSensitivitySimulation: true,
+          disclaimer,
         });
 
         summaryLines.push(
@@ -1227,6 +1557,9 @@ export class AgentToolExecutor {
         mode: batch.mode,
         readyCount: batch.summary.readyCount,
         rejectedCount: batch.summary.rejectedCount,
+        excludedWithoutValidVolumeCount: agg.excludedWithoutValidVolumeCount,
+        isSensitivitySimulation: true,
+        disclaimer: agg.disclaimer,
         aggregatedMonthlyImpactStatus:
           agg.includedCount > 0 && agg.totalMonthlyDelta !== null ? "AVAILABLE" : "UNAVAILABLE",
         aggregatedMonthlyDelta:
@@ -1276,6 +1609,53 @@ export class AgentToolExecutor {
       );
 
       for (const rec of recommendations) {
+        if (
+          rec.status === "EXPIRED" ||
+          (rec.expiresAt !== null && rec.expiresAt.getTime() <= this.now().getTime())
+        ) {
+          this.sawStaleOrUnavailableData = true;
+          this.executedFacts.push({
+            toolName: "propose_price_change",
+            ok: false,
+            summaryLines: [
+              "Rekomendasi harga sudah kedaluwarsa (EXPIRED). Hitung ulang rekomendasi sebelum membuat proposal.",
+            ],
+          });
+          return {
+            allowed: true,
+            toolName: "propose_price_change",
+            schemaError: false,
+            ok: false,
+            responsePayload: {
+              ok: false,
+              errorCode: "EXPIRED",
+              message:
+                "Rekomendasi harga sudah kedaluwarsa. Hitung ulang rekomendasi sebelum membuat proposal.",
+            },
+          };
+        }
+        if (rec.status !== "READY") {
+          this.sawStaleOrUnavailableData = true;
+          this.executedFacts.push({
+            toolName: "propose_price_change",
+            ok: false,
+            summaryLines: [
+              `Rekomendasi berstatus ${rec.status} sehingga tidak lagi berlaku (STALE_DATA). Hitung ulang rekomendasi sebelum membuat proposal.`,
+            ],
+          });
+          return {
+            allowed: true,
+            toolName: "propose_price_change",
+            schemaError: false,
+            ok: false,
+            responsePayload: {
+              ok: false,
+              errorCode: "STALE_DATA",
+              message:
+                "Rekomendasi tidak lagi berstatus READY. Silakan hitung ulang rekomendasi sebelum membuat proposal.",
+            },
+          };
+        }
         if (rec.expectedPrice === rec.targetPrice) {
           return {
             allowed: true,
@@ -1292,19 +1672,50 @@ export class AgentToolExecutor {
         }
         const liveCtx = contexts.get(rec.listingId);
         if (
-          !liveCtx ||
-          liveCtx.listing.status !== "ACTIVE" ||
-          liveCtx.product.status !== "ACTIVE" ||
-          liveCtx.listing.price !== rec.expectedPrice ||
-          !liveCtx.latestCost ||
-          liveCtx.latestCost.version !== rec.costVersion
+          liveCtx &&
+          (liveCtx.listing.requiresReconciliation === true ||
+            Boolean(liveCtx.activeExecutionReservation))
         ) {
           this.sawStaleOrUnavailableData = true;
           this.executedFacts.push({
             toolName: "propose_price_change",
             ok: false,
             summaryLines: [
-              "Harga aktual atau versi biaya listing telah berubah sejak rekomendasi dihitung (STALE_DATA). Hitung ulang rekomendasi sebelum membuat proposal.",
+              "Listing sedang dalam proses eksekusi aktif atau membutuhkan rekonsiliasi (LISTING_BUSY) sehingga tidak dapat dibuatkan proposal baru.",
+            ],
+          });
+          return {
+            allowed: true,
+            toolName: "propose_price_change",
+            schemaError: false,
+            ok: false,
+            responsePayload: {
+              ok: false,
+              errorCode: "LISTING_BUSY",
+              message:
+                "Listing sedang dieksekusi atau membutuhkan rekonsiliasi. Selesaikan atau rekonsiliasi terlebih dahulu sebelum membuat proposal baru.",
+            },
+          };
+        }
+        if (
+          !liveCtx ||
+          liveCtx.listing.status !== "ACTIVE" ||
+          liveCtx.product.status !== "ACTIVE" ||
+          liveCtx.listing.freshness !== "FRESH" ||
+          liveCtx.listing.price !== rec.expectedPrice ||
+          liveCtx.listing.version !== rec.snapshotVersion ||
+          !liveCtx.latestCost ||
+          liveCtx.latestCost.version !== rec.costVersion ||
+          liveCtx.latestCost.completeness === "INCOMPLETE" ||
+          liveCtx.connection.feeRate === null ||
+          liveCtx.connection.feeRate.scaled !== rec.effectiveFeeRate.scaled
+        ) {
+          this.sawStaleOrUnavailableData = true;
+          this.executedFacts.push({
+            toolName: "propose_price_change",
+            ok: false,
+            summaryLines: [
+              "Harga aktual, fee koneksi, status kesegaran, atau versi biaya listing telah berubah sejak rekomendasi dihitung (STALE_DATA). Hitung ulang rekomendasi sebelum membuat proposal.",
             ],
           });
           return {
@@ -1316,11 +1727,26 @@ export class AgentToolExecutor {
               ok: false,
               errorCode: "STALE_DATA",
               message:
-                "Harga aktual atau versi biaya listing telah berubah sejak rekomendasi dibuat. Silakan refresh data dan hitung ulang rekomendasi.",
+                "Harga aktual, fee koneksi, atau versi biaya listing telah berubah sejak rekomendasi dibuat. Silakan refresh data dan hitung ulang rekomendasi.",
             },
           };
         }
       }
+    }
+
+    if (this.createdProposalRef !== null) {
+      return {
+        allowed: true,
+        toolName: "propose_price_change",
+        schemaError: false,
+        ok: false,
+        responsePayload: {
+          ok: false,
+          errorCode: "VALIDATION_ERROR",
+          message:
+            "Satu proses Agent hanya boleh membuat satu draf proposal. Tinjau draf proposal yang sudah dibuat di halaman Persetujuan.",
+        },
+      };
     }
 
     if (this.proposalCreationPort === null) {
@@ -1356,13 +1782,19 @@ export class AgentToolExecutor {
 
     this.registry.addInteger(created.version);
     this.registry.addInteger(created.itemCount);
-    this.createdProposalRef = {
+    this.registry.addDateString(created.expiresAt.toISOString());
+    const proposalRef: CreatedProposalRefSummary = {
       proposalId: created.proposalId,
       version: created.version,
       itemCount: created.itemCount,
       expiresAt: created.expiresAt.toISOString(),
       status: created.status,
     };
+    this.createdProposalRef = proposalRef;
+    if (this.onProposalCreated) {
+      await this.onProposalCreated(proposalRef);
+      this.proposalRefEmittedCount += 1;
+    }
 
     this.executedFacts.push({
       toolName: "propose_price_change",
@@ -1434,6 +1866,7 @@ export class AgentToolExecutor {
 
     this.registry.addInteger(view.version);
     this.registry.addInteger(view.itemCount);
+    this.registry.addDateString(view.expiresAt);
     for (const item of view.items) {
       registerIdrString(this.registry, item.expectedPrice);
       registerIdrString(this.registry, item.targetPrice);
@@ -1441,26 +1874,36 @@ export class AgentToolExecutor {
     }
 
     let hasUncertain = false;
+    let hasReconciliationQuarantine = false;
     for (const exec of view.executions) {
       this.registry.addInteger(exec.attempts);
       registerIdrString(this.registry, exec.expectedPrice);
       registerIdrString(this.registry, exec.targetPrice);
       registerIdrString(this.registry, exec.readBackPrice);
+      this.registry.addDateString(exec.readBackAt);
+      this.registry.addDateString(exec.unknownAt);
+      this.registry.addDateString(exec.verifyBy);
+      if (exec.status === "VERIFIED") {
+        this.sawVerifiedExecution = true;
+      }
       if (exec.status === "UNKNOWN" || exec.status === "UNVERIFIED") {
         hasUncertain = true;
       }
+      if (exec.requiresReconciliation === true) {
+        hasReconciliationQuarantine = true;
+      }
     }
 
-    if (hasUncertain) {
+    if (hasUncertain || hasReconciliationQuarantine) {
       this.sawUncertainExecution = true;
     }
 
     const summaryLines = [
       `Proposal versi ${view.version} (${view.itemCount} item) berstatus ${view.status}${view.derivedExecutionOutcome ? ` dengan ringkasan eksekusi ${view.derivedExecutionOutcome}` : ""}.`,
     ];
-    if (hasUncertain) {
+    if (hasUncertain || hasReconciliationQuarantine) {
       summaryLines.push(
-        "PERINGATAN: Terdapat eksekusi berstatus UNKNOWN atau UNVERIFIED. Harga aktual pada marketplace belum dapat dipastikan dan tidak boleh dilakukan retry paksa.",
+        "PERINGATAN: Terdapat eksekusi berstatus UNKNOWN atau UNVERIFIED / membutuhkan rekonsiliasi. Harga aktual pada marketplace belum dapat dipastikan dan tidak boleh dilakukan retry paksa.",
       );
     }
 
@@ -1512,6 +1955,36 @@ export class AgentToolExecutor {
     });
 
     this.registry.addInteger(page.items.length);
+    for (const item of page.items) {
+      this.registry.addDateString(item.occurredAt);
+      if (item.resetEpoch) {
+        registerNumericStringIntoRegistry(this.registry, item.resetEpoch);
+      }
+      if (item.links?.proposalVersion !== null && item.links?.proposalVersion !== undefined) {
+        this.registry.addInteger(item.links.proposalVersion);
+      }
+      if (item.attemptNumber !== null && item.attemptNumber !== undefined) {
+        this.registry.addInteger(item.attemptNumber);
+      }
+      if (item.evidence) {
+        registerIdrString(this.registry, item.evidence.expectedPrice);
+        registerIdrString(this.registry, item.evidence.targetPrice);
+        registerIdrString(this.registry, item.evidence.observedPrice);
+        this.registry.addDateString(item.evidence.readBackAt);
+        if (item.evidence.attempts !== null) {
+          this.registry.addInteger(item.evidence.attempts);
+        }
+        if (item.evidence.executionStatus === "VERIFIED") {
+          this.sawVerifiedExecution = true;
+        }
+        if (
+          item.evidence.executionStatus === "UNKNOWN" ||
+          item.evidence.executionStatus === "UNVERIFIED"
+        ) {
+          this.sawUncertainExecution = true;
+        }
+      }
+    }
     this.executedFacts.push({
       toolName: "get_activity",
       ok: true,

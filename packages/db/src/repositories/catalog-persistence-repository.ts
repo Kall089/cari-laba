@@ -2,9 +2,11 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   AppError,
   DEFAULT_CATALOG_PAGE_LIMIT,
+  formatDecimalRate,
   MAX_CATALOG_PAGE_LIMIT,
   MAX_NESTED_LISTINGS_PER_PRODUCT,
   parseCanonicalProvider,
+  parseDecimalRate,
   providerCapabilitySchema,
   simulatorFailModeSchema,
   updateConnectionFaultModeResponseDtoSchema,
@@ -35,8 +37,13 @@ import {
 } from "@carilaba/domain";
 
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
-import { resolvePrismaClient } from "../unit-of-work";
+import {
+  DEFAULT_TX_OPTIONS,
+  resolvePrismaClient,
+  type PrismaClientOrTransaction,
+} from "../unit-of-work";
 import { toCurrencyCode } from "./catalog-repositories";
+import { lockAndVerifyActiveWorkspaceForMutation } from "./workspace-fence";
 
 function normalizeCatalogPageLimit(limit: number): number {
   if (!Number.isFinite(limit) || limit <= 0) {
@@ -146,6 +153,25 @@ function parseSimulatorFailMode(value: string | null | undefined): SimulatorFail
   return parsed.success ? parsed.data : null;
 }
 
+function formatOptionalFeeRate(
+  value: Prisma.Decimal | string | number | null | undefined,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const raw =
+    typeof value === "string"
+      ? value
+      : typeof value === "number"
+        ? value.toFixed(6)
+        : value.toFixed(6);
+  try {
+    return formatDecimalRate(parseDecimalRate(raw, "connection.feeRate"));
+  } catch {
+    return null;
+  }
+}
+
 function mapConnectionRow(row: {
   id: string;
   workspaceId: string;
@@ -154,6 +180,7 @@ function mapConnectionRow(row: {
   displayName: string;
   isSimulator: boolean;
   status: ConnectionStatus;
+  feeRate?: Prisma.Decimal | string | number | null;
   capabilities: Prisma.JsonValue;
   simulatorFailMode?: string | null;
   simulatorFailListingId?: string | null;
@@ -170,6 +197,7 @@ function mapConnectionRow(row: {
     displayName: row.displayName,
     isSimulator: row.isSimulator,
     status: row.status,
+    feeRate: formatOptionalFeeRate(row.feeRate),
     capabilities: parseCapabilities(row.capabilities),
     simulatorFailMode: parseSimulatorFailMode(row.simulatorFailMode),
     simulatorFailListingId: row.simulatorFailListingId ?? null,
@@ -235,6 +263,10 @@ export class PrismaCatalogRepository
             )
           )`,
         );
+      }
+
+      if (filter.category) {
+        conditions.push(Prisma.sql`LOWER(COALESCE(p.category, '')) = LOWER(${filter.category})`);
       }
 
       if (filter.connectionId) {
@@ -535,6 +567,7 @@ export class PrismaCatalogRepository
           displayName: true,
           isSimulator: true,
           status: true,
+          feeRate: true,
           capabilities: true,
           simulatorFailMode: true,
           simulatorFailListingId: true,
@@ -591,6 +624,7 @@ export class PrismaCatalogRepository
           displayName: true,
           isSimulator: true,
           status: true,
+          feeRate: true,
           capabilities: true,
           simulatorFailMode: true,
           simulatorFailListingId: true,
@@ -673,10 +707,13 @@ export class PrismaCatalogRepository
     plan: readonly SyncListingUpsertPlanItem[],
     syncedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<{ readonly syncedCount: number }> {
     const client = resolvePrismaClient(this.prisma, tx);
 
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       const connection = await client.marketplaceConnection.findUnique({
         where: {
           workspaceId_id: {
@@ -851,9 +888,24 @@ export class PrismaCatalogRepository
     errorCode: string,
     failedAt: Date,
     tx?: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void> {
-    const client = resolvePrismaClient(this.prisma, tx);
-    try {
+    const runWork = async (client: PrismaClientOrTransaction): Promise<void> => {
+      if (expectedResetEpoch !== undefined) {
+        const wsRows = await client.$queryRaw<
+          readonly { readonly reset_state: string; readonly reset_epoch: bigint | string }[]
+        >(Prisma.sql`
+          SELECT reset_state::text AS reset_state, reset_epoch
+          FROM workspaces
+          WHERE id = ${workspaceId}::uuid
+          FOR SHARE
+        `);
+        const ws = wsRows[0];
+        if (!ws || ws.reset_state !== "ACTIVE" || BigInt(ws.reset_epoch) !== expectedResetEpoch) {
+          return;
+        }
+      }
+
       await client.marketplaceConnection.update({
         where: {
           workspaceId_id: {
@@ -866,6 +918,14 @@ export class PrismaCatalogRepository
           lastSyncErrorAt: failedAt,
         },
       });
+    };
+
+    try {
+      if (tx) {
+        await runWork(resolvePrismaClient(this.prisma, tx));
+      } else {
+        await this.prisma.$transaction(runWork, DEFAULT_TX_OPTIONS);
+      }
     } catch (error) {
       throw mapPrismaErrorToAppError(error);
     }
@@ -878,9 +938,12 @@ export class PrismaCatalogRepository
     failListingId: string | null,
     updatedAt: Date,
     tx: TransactionScope,
+    expectedResetEpoch?: bigint,
   ): Promise<void> {
     const client = resolvePrismaClient(this.prisma, tx);
     try {
+      await lockAndVerifyActiveWorkspaceForMutation(client, workspaceId, expectedResetEpoch);
+
       await client.marketplaceConnection.update({
         where: {
           workspaceId_id: {
@@ -971,6 +1034,7 @@ export class PrismaCatalogRepository
           resourceType: "MarketplaceConnection",
           resourceId: input.connectionId,
           responseSnapshot: input.responseSnapshot as unknown as Prisma.InputJsonValue,
+          createdAt: input.completedAt,
           expiresAt: new Date(input.completedAt.getTime() + FAULT_IDEMPOTENCY_TTL_MS),
           completedAt: input.completedAt,
         },
