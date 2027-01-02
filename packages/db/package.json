@@ -14,6 +14,7 @@
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "node --env-file-if-exists=.env --experimental-strip-types ./src/seeds/demo-auth.ts",
     "db:seed:catalog": "node --env-file-if-exists=.env --experimental-strip-types ./src/seeds/demo-catalog.ts",
+    "db:seed:showcase": "node --env-file-if-exists=.env --experimental-strip-types ./src/seeds/demo-showcase.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
