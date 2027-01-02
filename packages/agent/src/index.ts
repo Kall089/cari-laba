@@ -32,6 +32,7 @@ export {
   buildOfftopicSummary,
   buildSegmentedGroundedResponseSummary,
   buildUnsupportedFixedOfferSummary,
+  buildUnsupportedOperationSummary,
   clampSegmentedBodyBlocks,
   CONTRIBUTION_MARGIN_DISCLAIMER,
   ESTIMATED_COST_DISCLAIMER,
@@ -49,12 +50,19 @@ export {
   TrustedNumberRegistry,
   untrustedLabel,
   validateNumberGrounding,
+  validateResponseBlocksGrounding,
   validateSegmentedNumberGrounding,
+  type BlockValidationResult,
   type GroundedSummaryInput,
   type GroundedTextSegment,
   type NumberGroundingResult,
   type SegmentedGroundedSummaryInput,
 } from "./validator/templates-and-grounding";
+
+export {
+  buildRichGroundedFallbackNarrative,
+  composeDynamicResponseBlocks,
+} from "./composer/response-composer";
 
 export {
   executeFixedWorkflow,
@@ -70,8 +78,19 @@ export {
 } from "./budget/budget-guard";
 
 export {
+  buildBudgetedConversationContents,
+  classifyAnswerDepth,
+  compactEarlierToolResponses,
+  updateCompactedConversationMemory,
+  type AgentAnswerDepth,
+  type AnswerDepthProfile,
+} from "./gemini/context-budget";
+
+export {
+  buildAgentConversationContents,
   buildAgentSystemInstruction,
   buildInitialAgentUserContent,
+  hasExplicitProposalCreationIntent,
   requiresOutboundGeminiCall,
   type AgentPreRouteDecision,
 } from "./gemini/context-builder";
@@ -92,6 +111,7 @@ export {
   type CreatedProposalRefSummary,
   type ExecutedToolFactRecord,
   type ObservedToolEntityOption,
+  type ToolDatasetSnapshot,
 } from "./tools/tool-registry";
 
 export {

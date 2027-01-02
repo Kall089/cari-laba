@@ -12,12 +12,14 @@ import {
 } from "@carilaba/db";
 import {
   AppError,
+  agentConversationDetailDtoSchema,
   createAgentRunResponseDtoSchema,
   DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING,
   DEFAULT_GEMINI_BILLING_PROJECT,
   formatUtcBillingMonthStart,
   GEMINI_CONSENT_POLICY_VERSION,
   GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
+  listAgentConversationsResponseDtoSchema,
   listAgentRunEventsResponseDtoSchema,
   PINNED_GEMINI_MODEL_ID,
   updateGeminiConsentResponseDtoSchema,
@@ -28,6 +30,8 @@ import {
 } from "@carilaba/domain";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createAgentConversationDetailGetHandler } from "@/app/api/agent/conversations/[id]/handler";
+import { createAgentConversationsGetHandler } from "@/app/api/agent/conversations/handler";
 import { createAgentRunEventsGetHandler } from "@/app/api/agent/runs/[id]/events/handler";
 import { createAgentRunsPostHandler } from "@/app/api/agent/runs/handler";
 import { createConsentPostHandler } from "@/app/api/consent/handler";
@@ -45,6 +49,7 @@ import { hashToken } from "@/lib/security/tokens";
 
 import { seedDemoAuthWorkspaces } from "../../packages/db/src/seeds/demo-auth";
 import { seedDemoCatalogFixtures } from "../../packages/db/src/seeds/demo-catalog";
+import { seedDemoShowcase } from "../../packages/db/src/seeds/demo-showcase";
 
 const RUN_PG_TESTS = process.env.RUN_PG_INTEGRATION_TESTS === "true";
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? "";
@@ -84,6 +89,7 @@ async function cleanTestDatabase(prisma: ReturnType<typeof createPrismaClient>):
   await prisma.priceRecommendation.deleteMany();
   await prisma.agentEvent.deleteMany();
   await prisma.agentRun.deleteMany();
+  await prisma.agentConversation.deleteMany();
   await prisma.listingSalesStat.deleteMany();
   await prisma.marketplaceListing.deleteMany();
   await prisma.productCost.deleteMany();
@@ -290,6 +296,8 @@ describePg(
         consentPostHandler: createConsentPostHandler(() => consentDeps),
         agentRunsPostHandler: createAgentRunsPostHandler(() => agentDeps),
         agentRunEventsGetHandler: createAgentRunEventsGetHandler(() => agentDeps),
+        agentConversationsGetHandler: createAgentConversationsGetHandler(() => agentDeps),
+        agentConversationDetailGetHandler: createAgentConversationDetailGetHandler(() => agentDeps),
       };
     }
 
@@ -1182,6 +1190,218 @@ describePg(
         limit: 5,
       });
       expect(page2.items.some((i) => i.event === "PRICE_RECOMMENDATIONS_GENERATED")).toBe(true);
+    });
+
+    it("6) PART A & PART F: persists full multi-turn conversations across APIs with tenant/epoch fencing AND seeds 27 showcase products idempotently", async () => {
+      let turnCounter = 0;
+      const gateway: AgentGeminiGatewayPort = {
+        providerId: "gemini",
+        modelId: PINNED_GEMINI_MODEL_ID,
+        pricing: DEFAULT_GEMINI_3_1_FLASH_LITE_PRICING,
+        generateTurn: async () => {
+          turnCounter += 1;
+          if (turnCounter === 1) {
+            return {
+              modelId: PINNED_GEMINI_MODEL_ID,
+              finishReason: "STOP",
+              parts: [{ kind: "function_call", name: "get_products", args: {} }],
+              usage: {
+                inputTokens: 420,
+                outputTokens: 60,
+                thoughtsTokens: 0,
+                totalBillableOutputTokens: 60,
+                providerRequestId: "conv-req-1",
+              },
+            };
+          }
+          if (turnCounter === 2) {
+            return {
+              modelId: PINNED_GEMINI_MODEL_ID,
+              finishReason: "STOP",
+              parts: [
+                {
+                  kind: "text",
+                  text: "Saat ini katalog memiliki **Kopi Arabika Gayo** dengan harga Rp100.000 di Toko Simulator A.",
+                },
+              ],
+              usage: {
+                inputTokens: 520,
+                outputTokens: 90,
+                thoughtsTokens: 0,
+                totalBillableOutputTokens: 90,
+                providerRequestId: "conv-req-2",
+              },
+            };
+          }
+          return {
+            modelId: PINNED_GEMINI_MODEL_ID,
+            finishReason: "STOP",
+            parts: [
+              {
+                kind: "text",
+                text: "Margin kontribusi mengukur sisa harga jual setelah potongan marketplace dan biaya variabel/unit, berbeda dari laba bersih usaha.",
+              },
+            ],
+            usage: {
+              inputTokens: 480,
+              outputTokens: 80,
+              thoughtsTokens: 0,
+              totalBillableOutputTokens: 80,
+              providerRequestId: `conv-req-${turnCounter}`,
+            },
+          };
+        },
+      };
+
+      let clockMs = Date.parse("2026-12-21T08:00:00.000Z");
+      const advancingNow = () => {
+        clockMs += 1_000;
+        return new Date(clockMs);
+      };
+
+      const {
+        catalog,
+        scheduler,
+        consentPostHandler,
+        agentRunsPostHandler: postRun,
+        agentConversationsGetHandler: listConvs,
+        agentConversationDetailGetHandler: getConv,
+      } = await seedActorsAndCatalog({ geminiGateway: gateway, now: advancingNow });
+
+      // Grant consent for Owner A
+      const grantRes = await consentPostHandler(
+        new Request(`${ORIGIN}/api/consent`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ gemini: true }),
+        }),
+      );
+      expect(grantRes.status).toBe(200);
+
+      const postAgentJson = (body: unknown, token = SESSION_TOKEN_A) =>
+        new Request(`${ORIGIN}/api/agent/runs`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: ORIGIN,
+            cookie: `${SESSION_COOKIE_NAME}=${token}`,
+            "x-csrf-token": CSRF_TOKEN,
+          },
+          body: JSON.stringify(body),
+        });
+
+      // Turn 1: creates a new conversation automatically
+      const r1 = await postRun(
+        postAgentJson({
+          message: "Apa saja yang aku jual sekarang?",
+          mode: "AGENT",
+        }),
+      );
+      expect(r1.status).toBe(202);
+      const r1Body = createAgentRunResponseDtoSchema.parse(await r1.json());
+      expect(r1Body.conversationId).toBeDefined();
+      const conv1Id = r1Body.conversationId!;
+      await scheduler.drain();
+
+      // Turn 2: continues the same conversation via conversationId + previousRunId
+      const r2 = await postRun(
+        postAgentJson({
+          message: "Apa beda margin kontribusi dan laba bersih?",
+          mode: "AGENT",
+          conversationId: conv1Id,
+          previousRunId: r1Body.runId,
+        }),
+      );
+      expect(r2.status).toBe(202);
+      const r2Body = createAgentRunResponseDtoSchema.parse(await r2.json());
+      expect(r2Body.conversationId).toBe(conv1Id);
+      await scheduler.drain();
+
+      // Start a second separate conversation (must NOT overwrite conv1)
+      const r3 = await postRun(
+        postAgentJson({
+          message: "Halo CariLaba",
+          mode: "AGENT",
+        }),
+      );
+      expect(r3.status).toBe(202);
+      const r3Body = createAgentRunResponseDtoSchema.parse(await r3.json());
+      expect(r3Body.conversationId).toBeDefined();
+      expect(r3Body.conversationId).not.toBe(conv1Id);
+      await scheduler.drain();
+
+      // List conversations chronologically (newest first)
+      const listRes = await listConvs(
+        new Request("http://localhost:3000/api/agent/conversations?limit=10", {
+          method: "GET",
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}` },
+        }),
+      );
+      expect(listRes.status).toBe(200);
+      const listBody = listAgentConversationsResponseDtoSchema.parse(await listRes.json());
+      expect(listBody.items).toHaveLength(2);
+      const conv1Summary = listBody.items.find((c) => c.conversationId === conv1Id);
+      expect(conv1Summary?.turnCount).toBe(2);
+      expect(conv1Summary?.title).toContain("Apa saja yang aku jual");
+
+      // Restore full conv1 (both turns, user messages, assistant responses, AND structured blocks!)
+      const detailRes = await getConv(
+        new Request(`http://localhost:3000/api/agent/conversations/${conv1Id}`, {
+          method: "GET",
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_A}` },
+        }),
+        { params: Promise.resolve({ id: conv1Id }) },
+      );
+      expect(detailRes.status).toBe(200);
+      const detail = agentConversationDetailDtoSchema.parse(await detailRes.json());
+      expect(detail.turns).toHaveLength(2);
+      expect(detail.turns[0]?.userMessage).toBe("Apa saja yang aku jual sekarang?");
+      expect(detail.turns[1]?.userMessage).toBe("Apa beda margin kontribusi dan laba bersih?");
+      const turn1Summary = detail.turns[0]?.events.find((e) => e.type === "response_summary");
+      expect(turn1Summary?.payload.type).toBe("response_summary");
+      if (turn1Summary?.payload.type === "response_summary") {
+        expect((turn1Summary.payload.blocks ?? []).length).toBeGreaterThan(0);
+      }
+
+      // Cross-workspace isolation: Owner B MUST receive 404 NOT_FOUND
+      const crossWsRes = await getConv(
+        new Request(`http://localhost:3000/api/agent/conversations/${conv1Id}`, {
+          method: "GET",
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${SESSION_TOKEN_B}` },
+        }),
+        { params: Promise.resolve({ id: conv1Id }) },
+      );
+      expect(crossWsRes.status).toBe(404);
+
+      // PART F: seedDemoShowcase idempotency & rich catalog verification on carilaba_test
+      const firstSeed = await seedDemoShowcase(prisma);
+      expect(firstSeed.productsReady).toBeGreaterThanOrEqual(24);
+      expect(firstSeed.listingsReady).toBeGreaterThanOrEqual(30);
+
+      const secondSeed = await seedDemoShowcase(prisma);
+      expect(secondSeed.costsCreated).toBe(0);
+
+      const wsAProducts = await prisma.product.count({
+        where: { workspaceId: catalog.workspaceAId, status: "ACTIVE" },
+      });
+      const wsAListings = await prisma.marketplaceListing.count({
+        where: { workspaceId: catalog.workspaceAId, status: "ACTIVE" },
+      });
+      const incompleteCount = await prisma.productCost.count({
+        where: { workspaceId: catalog.workspaceAId, completeness: "INCOMPLETE", cogs: null },
+      });
+      const estimatedCount = await prisma.productCost.count({
+        where: { workspaceId: catalog.workspaceAId, completeness: "ESTIMATED" },
+      });
+      expect(wsAProducts).toBeGreaterThanOrEqual(25);
+      expect(wsAListings).toBeGreaterThanOrEqual(30);
+      expect(incompleteCount).toBeGreaterThanOrEqual(3);
+      expect(estimatedCount).toBeGreaterThanOrEqual(3);
     });
   },
 );

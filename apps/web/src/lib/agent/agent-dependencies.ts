@@ -106,6 +106,7 @@ function buildDefaultGeminiGatewayFromEnv(now?: () => Date): AgentGeminiGatewayP
   return new GeminiRestModelGateway({
     apiKey,
     modelId: configuredModelId,
+    enableRemoteCountTokens: true,
     now,
     telemetryObserver: (serialized) => {
       let parsed: Record<string, unknown> = {};

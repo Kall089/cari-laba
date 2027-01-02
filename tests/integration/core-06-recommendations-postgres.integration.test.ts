@@ -47,6 +47,7 @@ async function cleanTestDatabase(prisma: ReturnType<typeof createPrismaClient>):
   await prisma.priceRecommendation.deleteMany();
   await prisma.agentEvent.deleteMany();
   await prisma.agentRun.deleteMany();
+  await prisma.agentConversation.deleteMany();
   await prisma.listingSalesStat.deleteMany();
   await prisma.marketplaceListing.deleteMany();
   await prisma.productCost.deleteMany();

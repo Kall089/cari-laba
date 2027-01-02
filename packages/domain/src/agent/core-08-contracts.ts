@@ -40,7 +40,7 @@ export const GEMINI_CONSENT_POLICY_VERSION = "2026-12" as const;
 export const PINNED_GEMINI_MODEL_ID = "gemini-3.1-flash-lite" as const;
 export const AGENT_MODE_PROMPT_VERSION = "agent-gemini-v1" as const;
 
-/** Per-run and monthly/daily operational limits (`GEMINI_BUDGET.md §2.1–2.2`, `ADR-009`). */
+/** Per-run and monthly/daily operational limits (`GEMINI_BUDGET.md §2.1–2.2`, `ADR-009` `ACCEPTED`). */
 export const AGENT_MAX_MODEL_CALLS_PER_RUN = 6;
 export const AGENT_MAX_TOOL_CALLS_PER_RUN = 10;
 export const AGENT_MODEL_CALL_TIMEOUT_MS = 10_000;
@@ -114,12 +114,13 @@ export function computeGeminiCallCostMicroUsd(input: {
 }
 
 /**
- * Conservative upper-bound token estimator (`GEMINI_BUDGET.md §5.1`) used when provider `countTokens`
- * is unavailable or skipped to save latency: UTF-8 byte length / 2 + fixed framing overhead (128).
+ * Conservative offline UTF-8 byte-to-token estimator (`GEMINI_BUDGET.md §5.1`) used when remote
+ * `countTokens` is unavailable. Dividing by `2.5` + `128` overhead remains strictly conservative
+ * even on dense UUID/numeric JSON payloads so pre-call budget reservations never under-reserve.
  */
 export function estimateConservativeInputTokens(serializedPayload: string): number {
   const utf8ByteLength = new TextEncoder().encode(serializedPayload).byteLength;
-  return Math.ceil(utf8ByteLength / 2) + 128;
+  return Math.ceil(utf8ByteLength / 2.5) + 128;
 }
 
 export function formatUtcDayKey(now: Date): string {

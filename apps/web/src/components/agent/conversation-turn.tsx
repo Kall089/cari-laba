@@ -72,14 +72,16 @@ export function ConversationTurn({
       />
     );
 
+  const ownerPrompt = request?.message ?? turn.userMessage ?? null;
+
   return (
     <>
-      {request ? (
-        <OwnerTurn at={turn.sentAt}>{request.message}</OwnerTurn>
+      {ownerPrompt ? (
+        <OwnerTurn at={turn.sentAt}>{ownerPrompt}</OwnerTurn>
       ) : (
         startedAt && (
           <p className="text-center text-[13px] leading-[18px] text-text-secondary">
-            Percakapan {lowerFirst(formatDayTimeId(startedAt))}. Yang tersimpan hanya jawabannya.
+            Percakapan {lowerFirst(formatDayTimeId(startedAt))}.
           </p>
         )
       )}
@@ -99,8 +101,9 @@ export function ConversationTurn({
 
       {outcomes.map(({ eventId, payload, createdAt }) => {
         if (payload.type === "response_summary") {
-          // Ringkasan usulan sudah tampil sebagai pratinjau dengan harganya.
-          if (hasProposal) return null;
+          // Untuk alur tetap (tanpa blocks), ringkasan usulan sudah tampil sebagai pratinjau dengan harganya.
+          const hasDynamicBlocks = Array.isArray(payload.blocks) && payload.blocks.length > 0;
+          if (hasProposal && !hasDynamicBlocks) return null;
           const result = readPriceResult(payload.facts);
           return (
             <AgentAnswer
@@ -109,6 +112,7 @@ export function ConversationTurn({
               body={payload.body}
               at={createdAt}
               result={result}
+              {...(payload.blocks ? { blocks: payload.blocks } : {})}
               listings={listings}
               evidence={evidenceOf(result !== null)}
               actions={

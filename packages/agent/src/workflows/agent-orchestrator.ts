@@ -15,11 +15,15 @@ import {
   type AgentCatalogReadPort,
   type AgentClarificationKind,
   type AgentClarificationOption,
+  type AgentCompactedMemory,
+  type AgentConversationState,
+  type AgentConversationTurnRecord,
   type AgentCostConfigReadPort,
   type AgentEventPayload,
   type AgentGeminiGatewayPort,
   type AgentProposalReadPort,
   type AgentRecommendationPort,
+  type AgentResponseBlock,
   type AgentSalesReadPort,
   type CreateAgentRunRequest,
   type GeminiConsentPersistencePort,
@@ -31,8 +35,13 @@ import {
 
 import { AgentRunBudgetGuard } from "../budget/budget-guard";
 import {
+  buildRichGroundedFallbackNarrative,
+  composeDynamicResponseBlocks,
+} from "../composer/response-composer";
+import { classifyAnswerDepth, compactEarlierToolResponses } from "../gemini/context-budget";
+import {
+  buildAgentConversationContents,
   buildAgentSystemInstruction,
-  buildInitialAgentUserContent,
   hasExplicitProposalCreationIntent,
   requiresOutboundGeminiCall,
 } from "../gemini/context-builder";
@@ -44,9 +53,11 @@ import {
   buildGreetingSummary,
   buildOfftopicSummary,
   buildSegmentedGroundedResponseSummary,
+  buildUnsupportedOperationSummary,
   CONTRIBUTION_MARGIN_DISCLAIMER,
   ESTIMATED_COST_DISCLAIMER,
   INCOMPLETE_COST_DISCLAIMER,
+  MAX_AGENT_DEEP_SUMMARY_BODY_LENGTH,
   MAX_SUMMARY_BODY_LENGTH,
   PROJECTION_SENSITIVITY_DISCLAIMER,
   PROPOSAL_DEFERRED_CORE09_DISCLAIMER,
@@ -72,6 +83,8 @@ export interface AgentWorkflowExecutionContext {
   readonly runId: string;
   readonly request: CreateAgentRunRequest;
   readonly priorClarificationContext?: Readonly<Record<string, unknown>> | null;
+  readonly priorConversationTurns?: readonly AgentConversationTurnRecord[];
+  readonly persistedCompactedMemory?: AgentCompactedMemory | null;
   readonly correlationId: string;
   readonly gateway: AgentGeminiGatewayPort;
   readonly budgetLedger: AgentBudgetLedgerPort;
@@ -110,6 +123,7 @@ export interface AgentWorkflowUsageTelemetry {
 export interface AgentWorkflowExecutionOutcome {
   readonly finalStatus: "COMPLETED" | "WAITING_CLARIFICATION";
   readonly clarificationContext?: Readonly<Record<string, unknown>>;
+  readonly conversationState?: AgentConversationState;
   readonly telemetry?: AgentWorkflowUsageTelemetry;
 }
 
@@ -280,19 +294,26 @@ function buildDeterministicFallbackSummaryFromTools(
   executor: AgentToolExecutor,
   registry: TrustedNumberRegistry,
   disclaimers: readonly string[],
+  blocks: readonly AgentResponseBlock[],
 ) {
   const facts = executor.getExecutedFacts();
-  const lines = facts.flatMap((f) => f.summaryLines).slice(0, 12);
+  const dataset = executor.getDatasetSnapshot();
+  const richNarrative = buildRichGroundedFallbackNarrative(dataset, registry);
+  const lines = facts.flatMap((f) => f.summaryLines).slice(0, 20);
   const bodySegments: GroundedTextSegment[] = [];
 
-  if (lines.length === 0) {
+  if (richNarrative.length > 0) {
+    bodySegments.push(
+      ...segmentModelTextWithKnownEntityLabels(richNarrative, executor.getKnownEntityLabels()),
+    );
+  } else if (lines.length === 0) {
     bodySegments.push(
       trustedText(
-        "Permintaan telah diproses, namun tidak terdapat fakta numerik terverifikasi dari backend untuk ditampilkan. Gunakan mode Terpandu (FIXED) untuk analisis terstruktur.",
+        "Permintaan telah diproses, namun belum ada data bisnis yang sesuai pada workspace ini. Coba perjelas nama produk, toko, atau periksa kelengkapan data katalog Anda.",
       ),
     );
   } else {
-    bodySegments.push(trustedText("Ringkasan fakta terverifikasi dari backend CariLaba:\n"));
+    bodySegments.push(trustedText("Ringkasan data terverifikasi dari backend CariLaba:\n"));
     for (const line of lines) {
       const segs = segmentModelTextWithKnownEntityLabels(
         `- ${line}\n`,
@@ -307,7 +328,7 @@ function buildDeterministicFallbackSummaryFromTools(
     ? bodySegments
     : [
         trustedText(
-          "Hasil backend telah diproses, tetapi respons teks gagal validasi kecocokan angka. Tinjau data produk/rekomendasi melalui halaman Produk atau gunakan mode Terpandu (FIXED).",
+          "Data backend telah dibaca dan ditampilkan pada rincian terstruktur di bawah ini. Periksa kembali angka pada kartu dan tabel terverifikasi.",
         ),
       ];
 
@@ -336,6 +357,7 @@ function buildDeterministicFallbackSummaryFromTools(
       executedTools: facts.map((f) => f.toolName),
     },
     disclaimers,
+    blocks,
     registry,
   });
 }
@@ -386,6 +408,8 @@ export async function executeAgentWorkflow(
       await ctx.emitEvent(buildGreetingSummary("AGENT"));
     } else if (preRoute.kind === "offtopic") {
       await ctx.emitEvent(buildOfftopicSummary("AGENT"));
+    } else if (preRoute.kind === "unsupported_operation") {
+      await ctx.emitEvent(buildUnsupportedOperationSummary("AGENT", preRoute.reasonDetail));
     } else if (preRoute.kind === "approval_refusal") {
       await ctx.emitEvent(buildApprovalRefusalSummary("AGENT"));
     } else {
@@ -516,10 +540,14 @@ export async function executeAgentWorkflow(
     signal: ctx.signal,
   });
 
-  const systemInstruction = buildAgentSystemInstruction();
-  const contents: GeminiConversationContent[] = [
-    buildInitialAgentUserContent(ctx.request, ctx.priorClarificationContext ?? undefined),
-  ];
+  const depthProfile = classifyAnswerDepth(ctx.request);
+  const systemInstruction = buildAgentSystemInstruction(depthProfile);
+  let contents: GeminiConversationContent[] = buildAgentConversationContents(
+    ctx.request,
+    ctx.priorClarificationContext ?? undefined,
+    ctx.priorConversationTurns,
+    ctx.persistedCompactedMemory ?? null,
+  );
 
   await ctx.emitEvent({
     type: "progress",
@@ -533,9 +561,15 @@ export async function executeAgentWorkflow(
   let finalModelText = "";
   let planCompletedEmitted = false;
   let hitMaxModelCallCap = false;
+  let hitMidRunContextBudget = false;
 
   for (let turn = 0; turn < AGENT_MAX_MODEL_CALLS_PER_RUN; turn += 1) {
     ctx.checkDeadline();
+
+    // Compact earlier processed tool responses on turn >= 2 to prevent quadratic token growth (`PART B`).
+    if (turn >= 2) {
+      contents = compactEarlierToolResponses(contents);
+    }
 
     let response;
     try {
@@ -543,12 +577,26 @@ export async function executeAgentWorkflow(
         systemInstruction,
         contents,
         tools: runToolDeclarations,
+        perCallMaxOutputTokens: depthProfile.perCallMaxOutputTokens,
         signal: ctx.signal,
         timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
         correlationId: ctx.correlationId,
         verifyConsentBeforeCall: verifyLiveConsent,
         verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
       });
+    } catch (turnError) {
+      // Graceful mid-run budget handling (`PART B §4E`): if tools already returned authoritative
+      // backend facts before hitting per-run token/call budget, synthesize a grounded rich response
+      // instead of crashing the turn into an error.
+      if (
+        turnError instanceof AppError &&
+        turnError.code === "BUDGET_LIMIT" &&
+        toolExecutor.getExecutedFacts().length > 0
+      ) {
+        hitMidRunContextBudget = true;
+        break;
+      }
+      throw turnError;
     } finally {
       emitBudgetTelemetry("in_progress");
     }
@@ -592,8 +640,8 @@ export async function executeAgentWorkflow(
     for (const call of functionCalls) {
       ctx.checkDeadline();
 
-      const isKnownMvpTool = MVP_GEMINI_FUNCTION_DECLARATIONS.some((d) => d.name === call.name);
-      if (isKnownMvpTool) {
+      const isAllowedMvpTool = runAllowedTools.has(call.name as MvpToolName);
+      if (isAllowedMvpTool) {
         await ctx.emitEvent({
           type: "progress",
           schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
@@ -604,9 +652,27 @@ export async function executeAgentWorkflow(
         });
       }
 
-      const execution = await toolExecutor.executeToolCall(call.name, call.args);
+      let execution;
+      try {
+        execution = await toolExecutor.executeToolCall(call.name, call.args);
+      } catch (toolError) {
+        if (isAllowedMvpTool) {
+          ctx.recordToolCall(call.name as MvpToolName, "failed");
+          await ctx
+            .emitEvent({
+              type: "progress",
+              schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+              stage: "tool",
+              toolName: call.name as MvpToolName,
+              status: "failed",
+              message: `Tool ${call.name} dihentikan karena kendala batas atau status workspace.`,
+            })
+            .catch(() => undefined);
+        }
+        throw toolError;
+      }
 
-      if (execution.allowed) {
+      if (execution.allowed && isAllowedMvpTool) {
         const allowlistedName = call.name as MvpToolName;
         ctx.recordToolCall(allowlistedName, execution.ok ? "done" : "failed");
         await ctx.emitEvent({
@@ -743,18 +809,25 @@ export async function executeAgentWorkflow(
         observedOptionCount: options.length,
         toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
       },
+      conversationState: toolExecutor.buildConversationState(safeQuestion),
       telemetry: emitBudgetTelemetry("clarification"),
     };
   }
 
   const disclaimers = collectMandatoryDisclaimers(toolExecutor);
-  const telemetry = budgetGuard.getTelemetry();
+  const composedBlocks = composeDynamicResponseBlocks({
+    userMessage: ctx.request.message,
+    dataset: toolExecutor.getDatasetSnapshot(),
+    registry,
+    knownEntityLabels: toolExecutor.getKnownEntityLabels(),
+    answerDepth: depthProfile.depth,
+  });
 
-  if (finalModelText.length > 0) {
+  const validateCandidateProse = (rawProse: string) => {
     const boundedProse =
-      finalModelText.length <= MAX_SUMMARY_BODY_LENGTH
-        ? finalModelText
-        : `${finalModelText.slice(0, MAX_SUMMARY_BODY_LENGTH - 3).trimEnd()}...`;
+      rawProse.length <= MAX_AGENT_DEEP_SUMMARY_BODY_LENGTH
+        ? rawProse
+        : `${rawProse.slice(0, MAX_AGENT_DEEP_SUMMARY_BODY_LENGTH - 3).trimEnd()}...`;
     const bodySegments = segmentModelTextWithKnownEntityLabels(
       boundedProse,
       toolExecutor.getKnownEntityLabels(),
@@ -765,70 +838,164 @@ export async function executeAgentWorkflow(
       sawUncertainExecution: toolExecutor.sawUncertainExecution,
       hasVerifiedExecution: toolExecutor.sawVerifiedExecution,
     });
+    return { boundedProse, bodySegments, grounding, policyCheck };
+  };
 
-    if (grounding.valid && policyCheck.valid) {
-      await ctx.emitEvent({
-        type: "progress",
-        schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
-        stage: "validate",
-        status: "done",
-        message: "Validasi angka dan fakta backend selesai.",
+  let evaluatedProse = finalModelText.length > 0 ? validateCandidateProse(finalModelText) : null;
+
+  // §5E Bounded Corrective Model Turn: if Gemini's prose failed grounding or policy validation,
+  // attempt at most 1 bounded corrective rewrite when budget/call-limit/deadline allows.
+  if (
+    evaluatedProse !== null &&
+    (!evaluatedProse.grounding.valid || !evaluatedProse.policyCheck.valid) &&
+    budgetGuard.getTelemetry().modelCallsUsed < AGENT_MAX_MODEL_CALLS_PER_RUN
+  ) {
+    const issueParts: string[] = [];
+    if (!evaluatedProse.grounding.valid) {
+      issueParts.push(
+        `Angka tidak terverifikasi di backend: ${evaluatedProse.grounding.ungroundedTokens.slice(0, 8).join(", ")}.`,
+      );
+    }
+    if (!evaluatedProse.policyCheck.valid) {
+      issueParts.push(
+        `Pelanggaran kebijakan: ${evaluatedProse.policyCheck.violations.join(", ")}.`,
+      );
+    }
+
+    const correctiveContents: GeminiConversationContent[] = [
+      ...contents,
+      { role: "model", parts: [{ kind: "text", text: evaluatedProse.boundedProse }] },
+      {
+        role: "user",
+        parts: [
+          {
+            kind: "text",
+            text: [
+              `PERBAIKAN VALIDASI BACKEND: Jawaban sebelumnya ditolak karena: ${issueParts.join(" ")}`,
+              "Tulis ulang jawaban Bahasa Indonesia yang jelas dan langsung menjawab permintaan pemilik HANYA menggunakan angka persis yang berasal dari output tool backend di atas.",
+              "Jangan menyebut margin kontribusi sebagai laba bersih, jangan mengarang angka/rata-rata baru, dan jangan mengklaim harga toko sudah berubah tanpa status VERIFIED.",
+            ].join("\n"),
+          },
+        ],
+      },
+    ];
+
+    try {
+      ctx.checkDeadline();
+      const correctiveResp = await budgetGuard.executeGuardedModelTurn({
+        systemInstruction,
+        contents: correctiveContents,
+        tools: [],
+        perCallMaxOutputTokens: depthProfile.perCallMaxOutputTokens,
+        signal: ctx.signal,
+        timeoutMs: AGENT_MODEL_CALL_TIMEOUT_MS,
+        correlationId: ctx.correlationId,
+        verifyConsentBeforeCall: verifyLiveConsent,
+        verifyWorkspaceBeforeCall: ctx.verifyWorkspaceActive,
       });
-
-      const factsList = toolExecutor.getExecutedFacts();
-      const summaryTemplateId = createdProposal
-        ? "proposal_ready"
-        : toolExecutor.sawRecommendationProjection
-          ? "recommendation_ready"
-          : toolExecutor.sawDisallowedOrRefusedToolAttempt && factsList.every((f) => !f.ok)
-            ? "safe_refusal"
-            : "margin_list";
-
-      const summaryEvent = buildSegmentedGroundedResponseSummary({
-        templateId: summaryTemplateId,
-        titleSegments: [trustedText("Ringkasan CariLaba AI")],
-        bodySegments,
-        facts: {
-          mode: "AGENT",
-          modelId: ctx.gateway.modelId,
-          modelCallsUsed: telemetry.modelCallsUsed,
-          toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
-          executedTools: factsList.map((f) => f.toolName),
-          earlyWarningTriggered: telemetry.earlyWarningTriggered,
-        },
-        disclaimers,
-        registry,
-      });
-
-      await ctx.emitEvent(summaryEvent);
-      return {
-        finalStatus: "COMPLETED",
-        telemetry: emitBudgetTelemetry("passed"),
-      };
+      emitBudgetTelemetry("in_progress");
+      const correctedText = correctiveResp.parts
+        .filter((p): p is Extract<GeminiTurnPart, { readonly kind: "text" }> => p.kind === "text")
+        .map((p) => p.text.trim())
+        .filter((t) => t.length > 0)
+        .join("\n\n")
+        .trim();
+      if (correctedText.length > 0 && !CLARIFICATION_PREFIX_REGEX.test(correctedText)) {
+        const rechecked = validateCandidateProse(correctedText);
+        if (rechecked.grounding.valid && rechecked.policyCheck.valid) {
+          evaluatedProse = rechecked;
+        }
+      }
+    } catch (err) {
+      // Preserve fatal consent/reset errors; fall back safely on transient model/budget exhaustion.
+      if (
+        err instanceof AppError &&
+        (err.code === "CONSENT_REQUIRED" ||
+          err.code === "RESET_BUSY" ||
+          err.code === "RESET_FAILED" ||
+          err.code === "RESET_EPOCH_MISMATCH")
+      ) {
+        throw err;
+      }
     }
   }
 
-  // C08 & PHD-03/PHD-09 Safety Net: Model prose violated grounding/policy, was empty, or hit 6-call cap.
-  // Never emit hallucinated figures or forbidden claims — render deterministic grounded summary from tool facts.
+  const telemetry = budgetGuard.getTelemetry();
+
+  if (
+    evaluatedProse !== null &&
+    evaluatedProse.grounding.valid &&
+    evaluatedProse.policyCheck.valid
+  ) {
+    await ctx.emitEvent({
+      type: "progress",
+      schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
+      stage: "validate",
+      status: "done",
+      message: "Validasi angka dan fakta backend selesai.",
+    });
+
+    const factsList = toolExecutor.getExecutedFacts();
+    const summaryTemplateId = createdProposal
+      ? "proposal_ready"
+      : toolExecutor.sawRecommendationProjection
+        ? "recommendation_ready"
+        : toolExecutor.sawDisallowedOrRefusedToolAttempt && factsList.every((f) => !f.ok)
+          ? "safe_refusal"
+          : "margin_list";
+
+    const summaryEvent = buildSegmentedGroundedResponseSummary({
+      templateId: summaryTemplateId,
+      titleSegments: [trustedText("Ringkasan CariLaba AI")],
+      bodySegments: evaluatedProse.bodySegments,
+      facts: {
+        mode: "AGENT",
+        modelId: ctx.gateway.modelId,
+        modelCallsUsed: telemetry.modelCallsUsed,
+        toolCallsExecuted: toolExecutor.getExecutedToolCallCount(),
+        executedTools: factsList.map((f) => f.toolName),
+        earlyWarningTriggered: telemetry.earlyWarningTriggered,
+        composedBlockTypes: composedBlocks.map((b) => b.type),
+      },
+      disclaimers,
+      blocks: composedBlocks,
+      registry,
+    });
+
+    await ctx.emitEvent(summaryEvent);
+    return {
+      finalStatus: "COMPLETED",
+      conversationState: toolExecutor.buildConversationState(summaryEvent.body),
+      telemetry: emitBudgetTelemetry("passed"),
+    };
+  }
+
+  // C08 & PHD-03/PHD-09 Safety Net: Model prose violated grounding/policy even after corrective
+  // attempt, was empty, or hit 6-call cap. Render rich deterministic grounded summary + blocks
+  // directly from verified backend datasets (never hiding results behind bare counts).
   await ctx.emitEvent({
     type: "progress",
     schemaVersion: AGENT_EVENT_SCHEMA_VERSION,
     stage: "validate",
     status: "done",
-    message: hitMaxModelCallCap
-      ? "Batas maksimum panggilan model AI per proses (6 panggilan) tercapai; menyusun ringkasan terverifikasi langsung dari fakta backend."
-      : "Teks model tidak lolos validasi angka atau kebijakan keamanan; menyusun ringkasan terverifikasi langsung dari fakta backend.",
+    message: hitMidRunContextBudget
+      ? "Batas konteks per proses tercapai setelah data backend diambil; menyusun ringkasan terverifikasi."
+      : hitMaxModelCallCap
+        ? "Batas maksimum panggilan model AI per proses (6 panggilan) tercapai; menyusun rincian terverifikasi langsung dari data backend."
+        : "Menyusun rincian terverifikasi langsung dari data backend agar seluruh angka akurat.",
   });
 
   const fallbackSummary = buildDeterministicFallbackSummaryFromTools(
     toolExecutor,
     registry,
     disclaimers,
+    composedBlocks,
   );
   await ctx.emitEvent(fallbackSummary);
 
   return {
     finalStatus: "COMPLETED",
+    conversationState: toolExecutor.buildConversationState(fallbackSummary.body),
     telemetry: emitBudgetTelemetry("fallback_grounded"),
   };
 }

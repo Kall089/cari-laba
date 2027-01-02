@@ -141,7 +141,8 @@ export class AgentRunBudgetGuard {
     if (remainingOutputTokens <= 0) {
       throw new AppError({
         code: "BUDGET_LIMIT",
-        message: "Batas maksimum token keluaran AI per proses (2.000 token) telah tercapai.",
+        message:
+          "Jawaban kali ini mencapai batas panjang satu proses. Riwayat percakapan tetap tersimpan — silakan lanjutkan dengan pertanyaan lanjutan yang lebih fokus.",
       });
     }
 
@@ -182,7 +183,7 @@ export class AgentRunBudgetGuard {
       throw new AppError({
         code: "BUDGET_LIMIT",
         message:
-          "Batas maksimum token konteks AI per proses (12.000 token) terlampaui. Gunakan mode Terpandu (FIXED) atau persempit permintaan.",
+          "Data yang diproses untuk satu giliran ini cukup besar sehingga mencapai batas konteks per proses. Percakapan Anda tetap tersimpan — coba lanjutkan dengan fokus ke produk atau toko tertentu.",
       });
     }
 

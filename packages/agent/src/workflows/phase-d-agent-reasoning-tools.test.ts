@@ -675,7 +675,7 @@ describe("Phase D — Agent Reasoning & Tools Regression Suite (PHD-01..PHD-09)"
       ];
       for (const message of outOfScopeMessages) {
         const res = requiresOutboundGeminiCall({ mode: "AGENT", message });
-        expect(res).toEqual({ requiresLlm: false, kind: "offtopic" });
+        expect(res).toMatchObject({ requiresLlm: false, kind: "unsupported_operation" });
       }
 
       // RE-02: Indonesian colloquial preposition "buat produk ..." / "buat listing ..." MUST NOT be falsely refused

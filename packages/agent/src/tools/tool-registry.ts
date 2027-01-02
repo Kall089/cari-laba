@@ -27,15 +27,22 @@ import {
   type AgentActivityReadPort,
   type AgentCatalogReadPort,
   type AgentClarificationKind,
+  type AgentConversationEntityRef,
+  type AgentConversationState,
   type AgentCostConfigReadPort,
   type AgentProposalReadPort,
   type AgentRecommendationPort,
   type AgentSalesReadPort,
+  type CostCompleteness,
+  type DataFreshness,
   type GeminiFunctionDeclaration,
   type MvpToolName,
+  type PricingMode,
   type ProposalCreationPort,
   type ProposalStatus,
+  type ProposalStatusToolView,
   type RecommendationPricingInputDto,
+  type SanitizedActivityItemDto,
 } from "@carilaba/domain";
 
 import {
@@ -63,28 +70,18 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "get_products",
       description:
-        "Membaca daftar produk aktif beserta listing marketplace pada workspace pemilik saat ini. Opsional filter connectionId (UUID atau 'simulator-a'/'simulator-b'), search, completeness ('COMPLETE'|'ESTIMATED'|'INCOMPLETE'), maxMarginPct (string desimal e.g. '0.10'), cursor, dan limit (1..50).",
+        "Baca katalog produk & listing (harga, fee, modal, margin, break-even, kelengkapan). Filter opsional: connectionId (UUID/'simulator-a'/'simulator-b'), search, completeness, maxMarginPct ('0.15'), cursor, limit (1..50).",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
-          connectionId: {
-            type: "string",
-            description: "UUID koneksi atau kode 'simulator-a' / 'simulator-b'.",
-          },
-          search: {
-            type: "string",
-            description: "Kata kunci pencarian nama produk atau SKU.",
-          },
+          connectionId: { type: "string" },
+          search: { type: "string" },
           completeness: {
             type: "string",
             enum: ["COMPLETE", "ESTIMATED", "INCOMPLETE"],
           },
-          maxMarginPct: {
-            type: "string",
-            description:
-              "Ambang batas atas margin kontribusi sebagai string desimal, contoh '0.10' untuk 10%.",
-          },
+          maxMarginPct: { type: "string" },
           cursor: { type: "string" },
           limit: { type: "integer", minimum: 1, maximum: 50 },
         },
@@ -93,7 +90,7 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "get_sales_summary",
       description:
-        "Membaca ringkasan volume penjualan per listing pada periode '7d' atau '30d'. Menyertakan coverageStatus ('COMPLETE'|'PARTIAL'|'UNAVAILABLE') dan freshness; nilai null berarti data penjualan tidak tersedia (bukan nol).",
+        "Baca unit terjual per listing periode '7d'/'30d' + coverageStatus & freshness (null berarti tidak tersedia, bukan 0).",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
@@ -113,20 +110,20 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "get_cost_config",
       description:
-        "Membaca konfigurasi biaya versi terbaru untuk satu produk aktif (COGS, packaging, diskon, iklan, retur, biaya lain, completeness, assumptions, dan feeRate tiap koneksi).",
+        "Baca rincian 6 komponen biaya produk (cogs, packaging, sellerDiscount, adsPerUnit, returnsPerUnit, otherFixedPerUnit), kelengkapan, asumsi, dan fee toko.",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
         required: ["productId"],
         properties: {
-          productId: { type: "string", description: "UUID produk pada workspace saat ini." },
+          productId: { type: "string" },
         },
       },
     },
     {
       name: "calculate_margins",
       description:
-        "Menghitung kontribusi per unit, margin kontribusi, dan harga break-even secara deterministik melalui domain service untuk 1..20 listingIds.",
+        "Hitung kontribusi/unit, margin kontribusi, dan break-even untuk 1..20 listingIds.",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
@@ -144,7 +141,7 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "recommend_price",
       description:
-        "Menghitung dan menyimpan rekomendasi harga deterministik untuk 1..10 listingIds dengan tepat satu mode pricing ('TARGET_MARGIN', 'EXPLICIT_PRICE', atau 'RELATIVE_PRICE'). Angka target/nominal/persentase wajib berasal langsung dari instruksi pemilik.",
+        "Hitung rekomendasi harga deterministik untuk 1..10 listingIds (TARGET_MARGIN, EXPLICIT_PRICE, atau RELATIVE_PRICE [-0.30..+0.30]). Angka wajib dari pesan pemilik.",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
@@ -165,20 +162,9 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
                 type: "string",
                 enum: ["TARGET_MARGIN", "EXPLICIT_PRICE", "RELATIVE_PRICE"],
               },
-              targetMargin: {
-                type: "string",
-                description: "Untuk TARGET_MARGIN: rasio desimal (0,1), contoh '0.15' untuk 15%.",
-              },
-              explicitPrice: {
-                type: "string",
-                description:
-                  "Untuk EXPLICIT_PRICE: integer Rupiah string positif, contoh '110000'.",
-              },
-              relativePriceChange: {
-                type: "string",
-                description:
-                  "Untuk RELATIVE_PRICE: rasio desimal bertanda dalam [-0.30, +0.30], contoh '0.10' (+10%) atau '-0.05' (-5%).",
-              },
+              targetMargin: { type: "string" },
+              explicitPrice: { type: "string" },
+              relativePriceChange: { type: "string" },
             },
           },
         },
@@ -187,7 +173,7 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "propose_price_change",
       description:
-        "Membuat draf proposal internal perubahan harga dari 1..10 recommendationIds tersimpan (JANGAN kirim harga bebas). Tidak melakukan persetujuan atau penulisan ke marketplace.",
+        "Buat draf proposal internal dari 1..10 recommendationIds tersimpan (bukan approval/write marketplace).",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
@@ -205,20 +191,20 @@ export const MVP_GEMINI_FUNCTION_DECLARATIONS: readonly GeminiFunctionDeclaratio
     {
       name: "get_proposal_status",
       description:
-        "Membaca status otoritatif proposal beserta status eksekusi per listing (PENDING/APPROVED/VERIFIED/FAILED/UNKNOWN/UNVERIFIED/STALE/EXPIRED) dan kelayakan retry.",
+        "Baca status proposal & eksekusi per listing (PENDING/APPROVED/VERIFIED/FAILED/UNKNOWN/UNVERIFIED).",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
         required: ["proposalId"],
         properties: {
-          proposalId: { type: "string", description: "UUID proposal pada workspace saat ini." },
+          proposalId: { type: "string" },
         },
       },
     },
     {
       name: "get_activity",
       description:
-        "Membaca timeline aktivitas bisnis/audit tersanitasi pada workspace pemilik saat ini. Opsional filter proposalId, cursor, dan limit (1..50).",
+        "Baca riwayat aktivitas/audit workspace (opsional proposalId, cursor, limit 1..50).",
       parametersJsonSchema: {
         type: "object",
         additionalProperties: false,
@@ -250,6 +236,152 @@ export interface ExecutedToolFactRecord {
   readonly toolName: MvpToolName;
   readonly ok: boolean;
   readonly summaryLines: readonly string[];
+}
+
+export interface ToolProductListingSnapshot {
+  readonly productId: string;
+  readonly productName: string;
+  readonly sku: string | null;
+  readonly unit: string;
+  readonly costCompleteness: CostCompleteness;
+  readonly hasMoreListings: boolean;
+  readonly listingId: string;
+  readonly variantLabel: string | null;
+  readonly connectionId: string;
+  readonly connectionDisplayName: string;
+  readonly provider: string;
+  readonly price: string | null;
+  readonly feeRate: string | null;
+  readonly unitCost: string | null;
+  readonly breakEvenPrice: string | null;
+  readonly currentMargin: string | null;
+  readonly currentContribution: string | null;
+  readonly freshness: DataFreshness;
+  readonly observedAt: string | null;
+  readonly requiresReconciliation: boolean;
+}
+
+export interface ToolProductSummarySnapshot {
+  readonly productId: string;
+  readonly name: string;
+  readonly sku: string | null;
+  readonly costCompleteness: CostCompleteness;
+  readonly hasMoreListings: boolean;
+  readonly listingCount: number;
+}
+
+export interface ToolMarginEvaluationSnapshot {
+  readonly listingId: string;
+  readonly productId: string;
+  readonly productName: string;
+  readonly variantLabel: string | null;
+  readonly connectionId: string;
+  readonly provider: string;
+  readonly connectionDisplayName: string;
+  readonly sellingPrice: string;
+  readonly unitCost: string;
+  readonly feeRate: string;
+  readonly feeAmount: string;
+  readonly contributionPerUnit: string;
+  readonly margin: string;
+  readonly breakEvenPrice: string;
+  readonly costCompleteness: CostCompleteness;
+  readonly isEstimated: boolean;
+  readonly freshness: DataFreshness;
+  readonly monthlySalesUnits: string | null;
+}
+
+export interface ToolCostConfigSnapshot {
+  readonly productId: string;
+  readonly productName: string;
+  readonly sku: string | null;
+  readonly costCompleteness: CostCompleteness;
+  readonly costVersion: number | null;
+  readonly missingRequiredFields: readonly string[];
+  readonly hasMoreListings: boolean;
+  readonly cogs: string | null;
+  readonly packaging: string | null;
+  readonly sellerDiscount: string | null;
+  readonly adsPerUnit: string | null;
+  readonly returnsPerUnit: string | null;
+  readonly otherFixedPerUnit: string | null;
+  readonly listingConnections: readonly {
+    readonly listingId: string;
+    readonly connectionId: string;
+    readonly connectionDisplayName: string;
+    readonly provider: string;
+    readonly feeRate: string | null;
+  }[];
+}
+
+export interface ToolSalesSummarySnapshot {
+  readonly period: "7d" | "30d";
+  readonly coverageStatus: "COMPLETE" | "PARTIAL" | "UNAVAILABLE";
+  readonly truncated: boolean;
+  readonly items: readonly {
+    readonly listingId: string;
+    readonly productId: string;
+    readonly productName: string;
+    readonly variantLabel: string | null;
+    readonly connectionDisplayName: string;
+    readonly provider: string;
+    readonly unitsSold: string | null;
+    readonly periodType: string | null;
+    readonly periodStart: string | null;
+    readonly periodEnd: string | null;
+    readonly freshness: DataFreshness;
+    readonly isEstimated: boolean;
+  }[];
+}
+
+export interface ToolRecommendationItemSnapshot {
+  readonly listingId: string;
+  readonly productId: string | null;
+  readonly productName: string;
+  readonly connectionDisplayName: string | null;
+  readonly outcome: "READY" | "REJECTED";
+  readonly recommendationId?: string;
+  readonly mode?: PricingMode;
+  readonly expectedPrice?: string;
+  readonly targetPrice?: string;
+  readonly targetAlreadyMet?: boolean;
+  readonly currentMargin?: string;
+  readonly targetMargin?: string;
+  readonly currentContribution?: string;
+  readonly targetContribution?: string;
+  readonly monthlyUnits?: string | null;
+  readonly monthlyDelta?: string | null;
+  readonly costCompleteness?: CostCompleteness;
+  readonly errorCode?: string;
+  readonly message?: string;
+}
+
+export interface ToolDatasetSnapshot {
+  readonly executedTools: readonly MvpToolName[];
+  readonly products: readonly ToolProductSummarySnapshot[];
+  readonly productListings: readonly ToolProductListingSnapshot[];
+  readonly productsHasMore: boolean;
+  readonly productsSkippedIncomplete: number;
+  readonly productsSkippedInvalid: number;
+  readonly marginFilterApplied: string | null;
+  readonly completenessFilterApplied: CostCompleteness | null;
+  readonly marginEvaluations: readonly ToolMarginEvaluationSnapshot[];
+  readonly marginSkipped: readonly {
+    readonly listingId: string;
+    readonly productName: string;
+    readonly reason: string;
+  }[];
+  readonly costConfigs: readonly ToolCostConfigSnapshot[];
+  readonly salesSummaries: readonly ToolSalesSummarySnapshot[];
+  readonly recommendations: readonly ToolRecommendationItemSnapshot[];
+  readonly recommendationMode: PricingMode | null;
+  readonly aggregatedMonthlyDelta: string | null;
+  readonly aggregatedMonthlyImpactStatus: "AVAILABLE" | "UNAVAILABLE" | null;
+  readonly excludedWithoutValidVolumeCount: number;
+  readonly proposalStatuses: readonly ProposalStatusToolView[];
+  readonly activities: readonly SanitizedActivityItemDto[];
+  readonly activitiesHasMore: boolean;
+  readonly createdProposal: CreatedProposalRefSummary | null;
 }
 
 export interface AgentToolExecutionResult {
@@ -373,6 +505,41 @@ export class AgentToolExecutor {
   private createdProposalRef: CreatedProposalRefSummary | null = null;
   private proposalRefEmittedCount = 0;
 
+  // Authoritative structured datasets collected from executed tools for dynamic response
+  // composition, rich fallback, and bounded multi-turn conversational context persistence.
+  private readonly executedToolOrder: MvpToolName[] = [];
+  private readonly productsById = new Map<string, ToolProductSummarySnapshot>();
+  private readonly productListingsById = new Map<string, ToolProductListingSnapshot>();
+  private productsHasMore = false;
+  private readonly skippedIncompleteListingIds = new Set<string>();
+  private readonly skippedInvalidListingIds = new Set<string>();
+  private marginFilterApplied: string | null = null;
+  private completenessFilterApplied: CostCompleteness | null = null;
+  private readonly marginEvaluationsByListingId = new Map<string, ToolMarginEvaluationSnapshot>();
+  private readonly marginSkippedRecords: Array<{
+    readonly listingId: string;
+    readonly productName: string;
+    readonly reason: string;
+  }> = [];
+  private readonly costConfigsByProductId = new Map<string, ToolCostConfigSnapshot>();
+  private readonly salesSummaries: ToolSalesSummarySnapshot[] = [];
+  private readonly recommendationsByListingId = new Map<string, ToolRecommendationItemSnapshot>();
+  private recommendationMode: PricingMode | null = null;
+  private aggregatedMonthlyDelta: string | null = null;
+  private aggregatedMonthlyImpactStatus: "AVAILABLE" | "UNAVAILABLE" | null = null;
+  private excludedWithoutValidVolumeCount = 0;
+  private readonly proposalStatusesById = new Map<string, ProposalStatusToolView>();
+  private readonly activityItems: SanitizedActivityItemDto[] = [];
+  private activitiesHasMore = false;
+  private readonly listingMetaCache = new Map<
+    string,
+    {
+      readonly productId: string;
+      readonly productName: string;
+      readonly connectionDisplayName: string;
+    }
+  >();
+
   // Flags driving automatic mandatory domain disclaimers (never left to LLM memory).
   public sawMarginCalculation = false;
   public sawRecommendationProjection = false;
@@ -460,6 +627,224 @@ export class AgentToolExecutor {
 
   public hasEmittedProposalRef(): boolean {
     return this.proposalRefEmittedCount > 0;
+  }
+
+  public getDatasetSnapshot(): ToolDatasetSnapshot {
+    return {
+      executedTools: [...this.executedToolOrder],
+      products: [...this.productsById.values()],
+      productListings: [...this.productListingsById.values()],
+      productsHasMore: this.productsHasMore,
+      productsSkippedIncomplete: this.skippedIncompleteListingIds.size,
+      productsSkippedInvalid: this.skippedInvalidListingIds.size,
+      marginFilterApplied: this.marginFilterApplied,
+      completenessFilterApplied: this.completenessFilterApplied,
+      marginEvaluations: [...this.marginEvaluationsByListingId.values()],
+      marginSkipped: [...this.marginSkippedRecords],
+      costConfigs: [...this.costConfigsByProductId.values()],
+      salesSummaries: [...this.salesSummaries],
+      recommendations: [...this.recommendationsByListingId.values()],
+      recommendationMode: this.recommendationMode,
+      aggregatedMonthlyDelta: this.aggregatedMonthlyDelta,
+      aggregatedMonthlyImpactStatus: this.aggregatedMonthlyImpactStatus,
+      excludedWithoutValidVolumeCount: this.excludedWithoutValidVolumeCount,
+      proposalStatuses: [...this.proposalStatusesById.values()],
+      activities: [...this.activityItems],
+      activitiesHasMore: this.activitiesHasMore,
+      createdProposal: this.createdProposalRef,
+    };
+  }
+
+  /**
+   * Builds a bounded, workspace-scoped `AgentConversationState` snapshot persisted into
+   * `agent_runs.sanitized_context` so subsequent turns can resolve references like
+   * "itu", "yang tadi", "yang paling rendah", "semua produk tadi", or "kalau 10%?".
+   */
+  public buildConversationState(lastSummaryExcerpt: string | null): AgentConversationState {
+    const entities: AgentConversationEntityRef[] = [];
+    const seen = new Set<string>();
+    const pushEntity = (ref: AgentConversationEntityRef): void => {
+      const key = `${ref.kind}:${ref.id}`;
+      if (seen.has(key) || entities.length >= 20) {
+        return;
+      }
+      seen.add(key);
+      entities.push(ref);
+    };
+
+    const marginCandidates: Array<{
+      readonly listingId: string;
+      readonly productId: string;
+      readonly productName: string;
+      readonly connectionId: string;
+      readonly connectionDisplayName: string;
+      readonly provider: string;
+      readonly marginScaled: bigint;
+    }> = [];
+
+    for (const ev of this.marginEvaluationsByListingId.values()) {
+      try {
+        marginCandidates.push({
+          listingId: ev.listingId,
+          productId: ev.productId,
+          productName: ev.productName,
+          connectionId: ev.connectionId,
+          connectionDisplayName: ev.connectionDisplayName,
+          provider: ev.provider,
+          marginScaled: parseDecimalRate(ev.margin, "margin").scaled,
+        });
+      } catch {
+        // Ignore unparseable margin
+      }
+    }
+    if (marginCandidates.length === 0) {
+      for (const pl of this.productListingsById.values()) {
+        if (!pl.currentMargin) continue;
+        try {
+          marginCandidates.push({
+            listingId: pl.listingId,
+            productId: pl.productId,
+            productName: pl.productName,
+            connectionId: pl.connectionId,
+            connectionDisplayName: pl.connectionDisplayName,
+            provider: pl.provider,
+            marginScaled: parseDecimalRate(pl.currentMargin, "margin").scaled,
+          });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    marginCandidates.sort((a, b) =>
+      a.marginScaled < b.marginScaled ? -1 : a.marginScaled > b.marginScaled ? 1 : 0,
+    );
+    const lowest = marginCandidates[0];
+    const highest = marginCandidates[marginCandidates.length - 1];
+
+    if (lowest) {
+      pushEntity({
+        id: lowest.listingId,
+        label: `${lowest.productName} (${lowest.connectionDisplayName})`,
+        kind: "listing",
+        productId: lowest.productId,
+        listingId: lowest.listingId,
+        connectionId: lowest.connectionId,
+        provider: lowest.provider,
+        rankHint: "lowest_margin",
+      });
+    }
+    if (highest && highest.listingId !== lowest?.listingId) {
+      pushEntity({
+        id: highest.listingId,
+        label: `${highest.productName} (${highest.connectionDisplayName})`,
+        kind: "listing",
+        productId: highest.productId,
+        listingId: highest.listingId,
+        connectionId: highest.connectionId,
+        provider: highest.provider,
+        rankHint: "highest_margin",
+      });
+    }
+
+    for (const cc of this.costConfigsByProductId.values()) {
+      pushEntity({
+        id: cc.productId,
+        label: cc.productName,
+        kind: "product",
+        productId: cc.productId,
+        rankHint: cc.costCompleteness === "INCOMPLETE" ? "incomplete_cost" : "focus",
+      });
+    }
+
+    for (const rec of this.recommendationsByListingId.values()) {
+      if (rec.outcome === "READY") {
+        pushEntity({
+          id: rec.listingId,
+          label: rec.connectionDisplayName
+            ? `${rec.productName} (${rec.connectionDisplayName})`
+            : rec.productName,
+          kind: "listing",
+          ...(rec.productId ? { productId: rec.productId } : {}),
+          listingId: rec.listingId,
+          rankHint: "focus",
+        });
+      }
+    }
+
+    for (const pl of this.productListingsById.values()) {
+      pushEntity({
+        id: pl.listingId,
+        label: `${pl.productName} (${pl.connectionDisplayName})`,
+        kind: "listing",
+        productId: pl.productId,
+        listingId: pl.listingId,
+        connectionId: pl.connectionId,
+        provider: pl.provider,
+        ...(pl.costCompleteness === "INCOMPLETE" ? { rankHint: "incomplete_cost" as const } : {}),
+      });
+      pushEntity({
+        id: pl.connectionId,
+        label: pl.connectionDisplayName,
+        kind: "connection",
+        connectionId: pl.connectionId,
+        provider: pl.provider,
+      });
+    }
+
+    for (const p of this.productsById.values()) {
+      pushEntity({
+        id: p.productId,
+        label: p.name,
+        kind: "product",
+        productId: p.productId,
+        ...(p.costCompleteness === "INCOMPLETE" ? { rankHint: "incomplete_cost" as const } : {}),
+      });
+    }
+
+    const lastProposalId =
+      this.createdProposalRef?.proposalId ??
+      [...this.proposalStatusesById.keys()][this.proposalStatusesById.size - 1] ??
+      null;
+    if (lastProposalId) {
+      pushEntity({
+        id: lastProposalId,
+        label: `Proposal ${lastProposalId.slice(0, 8)}`,
+        kind: "proposal",
+      });
+    }
+
+    const lastRecommendationIds = [...this.recommendationsByListingId.values()]
+      .filter(
+        (r): r is ToolRecommendationItemSnapshot & { readonly recommendationId: string } =>
+          r.outcome === "READY" && typeof r.recommendationId === "string",
+      )
+      .map((r) => r.recommendationId)
+      .slice(0, 10);
+
+    let lastMetricFocus: AgentConversationState["lastMetricFocus"] = null;
+    if (this.createdProposalRef || this.proposalStatusesById.size > 0) {
+      lastMetricFocus = "proposal";
+    } else if (this.recommendationsByListingId.size > 0) {
+      lastMetricFocus = "price";
+    } else if (this.costConfigsByProductId.size > 0) {
+      lastMetricFocus = "cost";
+    } else if (this.salesSummaries.length > 0) {
+      lastMetricFocus = "sales";
+    } else if (this.marginEvaluationsByListingId.size > 0 || this.sawMarginCalculation) {
+      lastMetricFocus = "margin";
+    } else if (this.productsById.size > 0) {
+      lastMetricFocus = "catalog";
+    }
+
+    return {
+      referencedEntities: entities,
+      lastRecommendationIds,
+      lastProposalId,
+      lastMetricFocus,
+      lastPricingMode: this.recommendationMode,
+      lastSummaryExcerpt: lastSummaryExcerpt ? boundDisplayLabel(lastSummaryExcerpt, 480) : null,
+    };
   }
 
   private trackLabel(raw: string | null | undefined): string {
@@ -573,6 +958,7 @@ export class AgentToolExecutor {
     }
 
     this.executedToolCalls += 1;
+    this.executedToolOrder.push(rawToolName);
 
     try {
       switch (rawToolName) {
@@ -716,10 +1102,15 @@ export class AgentToolExecutor {
     const summaryLines: string[] = [];
     let skippedIncomplete = 0;
     let skippedInvalid = 0;
+    let totalRenderedListings = 0;
+    const storeListingCounts = new Map<string, number>();
+
+    this.marginFilterApplied = input.maxMarginPct ?? null;
+    this.completenessFilterApplied = input.completeness ?? null;
 
     for (const product of filteredProducts) {
       const cleanName = this.trackLabel(product.name);
-      const cleanSku = product.sku ? sanitizeDisplayText(product.sku) : null;
+      const cleanSku = product.sku ? this.trackLabel(product.sku) : null;
       this.trackOption({
         id: product.id,
         label: cleanSku ? `${cleanName} (${cleanSku})` : cleanName,
@@ -741,20 +1132,34 @@ export class AgentToolExecutor {
         const cleanVariant = listing.variantLabel
           ? sanitizeDisplayText(listing.variantLabel)
           : null;
-        const cleanConnName = ctx ? this.trackLabel(ctx.connection.displayName) : null;
+        if (cleanVariant) {
+          this.trackLabel(`${cleanName} (${cleanVariant})`);
+        }
+        const cleanConnName = ctx
+          ? this.trackLabel(ctx.connection.displayName)
+          : this.trackLabel(listing.provider);
         if (ctx) {
           this.trackOption({
             id: ctx.connection.id,
-            label: `${cleanConnName ?? ctx.connection.provider} (${ctx.connection.provider})`,
+            label: `${cleanConnName} (${ctx.connection.provider})`,
             kind: "connection",
           });
+          if (ctx.connection.feeRate) {
+            this.registry.addDecimalRatePercent(ctx.connection.feeRate);
+          }
         }
+
+        this.listingMetaCache.set(listing.id, {
+          productId: product.id,
+          productName: cleanName,
+          connectionDisplayName: cleanConnName,
+        });
 
         this.trackOption({
           id: listing.id,
           label: cleanVariant
-            ? `${cleanName} (${cleanVariant})${cleanConnName ? ` · ${cleanConnName}` : ""}`
-            : `${cleanName}${cleanConnName ? ` · ${cleanConnName}` : ""}`,
+            ? `${cleanName} (${cleanVariant}) · ${cleanConnName}`
+            : `${cleanName} · ${cleanConnName}`,
           kind: "listing",
         });
 
@@ -762,6 +1167,11 @@ export class AgentToolExecutor {
 
         let computedMarginPct: string | null = null;
         let computedContribution: string | null = null;
+        let computedUnitCost: string | null = null;
+        let computedBreakEven: string | null = null;
+        let resolvedFeeRateStr: string | null = ctx?.connection.feeRate
+          ? formatDecimalRate(ctx.connection.feeRate)
+          : null;
         let belowThreshold = true;
 
         if (ctx && ctx.listing.price !== null && ctx.listing.price > 0n) {
@@ -792,11 +1202,17 @@ export class AgentToolExecutor {
                 });
                 this.sawMarginCalculation = true;
                 this.registry.addIdr(evaluation.current.sellingPrice);
+                this.registry.addIdr(evaluation.fixedUnitCost);
+                this.registry.addIdr(evaluation.current.feeAmount);
                 this.registry.addIdr(evaluation.current.contribution);
                 this.registry.addIdr(evaluation.breakEven.breakEvenPrice);
+                this.registry.addDecimalRatePercent(evaluation.effectiveFeeRate);
                 this.registry.addDecimalRatePercent(evaluation.current.margin);
                 computedMarginPct = formatDecimalRate(evaluation.current.margin);
                 computedContribution = formatIdrToString(evaluation.current.contribution);
+                computedUnitCost = formatIdrToString(evaluation.fixedUnitCost);
+                computedBreakEven = formatIdrToString(evaluation.breakEven.breakEvenPrice);
+                resolvedFeeRateStr = formatDecimalRate(evaluation.effectiveFeeRate);
                 if (
                   maxMarginRate &&
                   !isMarginAtOrBelowThreshold(
@@ -810,9 +1226,11 @@ export class AgentToolExecutor {
               } catch (error) {
                 if (isAppError(error) && error.code === "COST_INCOMPLETE") {
                   skippedIncomplete += 1;
+                  this.skippedIncompleteListingIds.add(listing.id);
                   this.sawIncompleteCost = true;
                 } else {
                   skippedInvalid += 1;
+                  this.skippedInvalidListingIds.add(listing.id);
                   this.sawStaleOrUnavailableData = true;
                 }
                 belowThreshold = maxMarginRate === null;
@@ -820,8 +1238,10 @@ export class AgentToolExecutor {
             } else {
               if (feeWasMissing) {
                 skippedIncomplete += 1;
+                this.skippedIncompleteListingIds.add(listing.id);
               } else {
                 skippedInvalid += 1;
+                this.skippedInvalidListingIds.add(listing.id);
               }
               this.sawStaleOrUnavailableData = true;
               if (maxMarginRate) {
@@ -830,6 +1250,7 @@ export class AgentToolExecutor {
             }
           } else {
             skippedIncomplete += 1;
+            this.skippedIncompleteListingIds.add(listing.id);
             this.sawIncompleteCost = true;
             if (maxMarginRate) {
               belowThreshold = false;
@@ -837,6 +1258,7 @@ export class AgentToolExecutor {
           }
         } else {
           skippedInvalid += 1;
+          this.skippedInvalidListingIds.add(listing.id);
           this.sawStaleOrUnavailableData = true;
           if (maxMarginRate) {
             belowThreshold = false;
@@ -848,23 +1270,63 @@ export class AgentToolExecutor {
         }
 
         if (belowThreshold) {
+          totalRenderedListings += 1;
+          storeListingCounts.set(cleanConnName, (storeListingCounts.get(cleanConnName) ?? 0) + 1);
           if (listing.observedAt) {
             this.registry.addDateString(listing.observedAt);
           }
+
+          this.productListingsById.set(listing.id, {
+            productId: product.id,
+            productName: cleanName,
+            sku: cleanSku,
+            unit: product.unit,
+            costCompleteness: productCompleteness,
+            hasMoreListings: product.hasMoreListings,
+            listingId: listing.id,
+            variantLabel: cleanVariant,
+            connectionId: listing.connectionId,
+            connectionDisplayName: cleanConnName,
+            provider: listing.provider,
+            price: listing.price,
+            feeRate: resolvedFeeRateStr,
+            unitCost: computedUnitCost,
+            breakEvenPrice: computedBreakEven,
+            currentMargin: computedMarginPct,
+            currentContribution: computedContribution,
+            freshness: listing.freshness,
+            observedAt: listing.observedAt,
+            requiresReconciliation: ctx?.listing.requiresReconciliation ?? false,
+          });
+
           renderedListings.push({
             listingId: listing.id,
             connectionId: listing.connectionId,
             connectionDisplayName: cleanConnName,
             provider: listing.provider,
-            variantLabel: cleanVariant,
+            ...(cleanVariant ? { variantLabel: cleanVariant } : {}),
             price: listing.price,
-            currencyCode: listing.currencyCode,
-            freshness: listing.freshness,
-            observedAt: listing.observedAt,
-            requiresReconciliation: ctx?.listing.requiresReconciliation ?? false,
-            currentMargin: computedMarginPct,
-            currentContribution: computedContribution,
+            ...(resolvedFeeRateStr !== null ? { feeRate: resolvedFeeRateStr } : {}),
+            ...(computedUnitCost !== null ? { unitCost: computedUnitCost } : {}),
+            ...(computedBreakEven !== null ? { breakEvenPrice: computedBreakEven } : {}),
+            ...(listing.freshness !== "FRESH" ? { freshness: listing.freshness } : {}),
+            ...(ctx?.listing.requiresReconciliation ? { requiresReconciliation: true } : {}),
+            ...(computedMarginPct !== null ? { currentMargin: computedMarginPct } : {}),
+            ...(computedContribution !== null ? { currentContribution: computedContribution } : {}),
           });
+
+          const pricePart = listing.price
+            ? `harga ${formatIdrDisplay(parseIdrString(listing.price, "price"))}`
+            : "harga belum tersedia";
+          const marginPart =
+            computedMarginPct !== null
+              ? `margin ${formatPercentDisplay(parseDecimalRate(computedMarginPct, "margin"))}`
+              : productCompleteness === "INCOMPLETE"
+                ? "modal belum lengkap"
+                : "margin belum dapat dihitung";
+          summaryLines.push(
+            `${cleanName}${cleanVariant ? ` (${cleanVariant})` : ""} — ${cleanConnName}: ${pricePart}, ${marginPart}.`,
+          );
         }
       }
 
@@ -872,21 +1334,46 @@ export class AgentToolExecutor {
         continue;
       }
 
-      sanitizedProducts.push({
+      this.productsById.set(product.id, {
         productId: product.id,
         name: cleanName,
         sku: cleanSku,
-        unit: product.unit,
+        costCompleteness: productCompleteness,
+        hasMoreListings: product.hasMoreListings,
+        listingCount: renderedListings.length,
+      });
+
+      if (renderedListings.length === 0) {
+        summaryLines.push(
+          `${cleanName}: belum memiliki listing aktif (${productCompleteness === "INCOMPLETE" ? "modal belum lengkap" : `status modal ${productCompleteness}`}).`,
+        );
+      }
+
+      sanitizedProducts.push({
+        productId: product.id,
+        name: cleanName,
+        ...(cleanSku ? { sku: cleanSku } : {}),
         costCompleteness: productCompleteness,
         hasMoreListings: product.hasMoreListings,
         listings: renderedListings,
       });
     }
 
+    this.productsHasMore = this.productsHasMore || page.hasMore;
+
     this.registry.addInteger(sanitizedProducts.length);
+    this.registry.addInteger(totalRenderedListings);
     this.registry.addInteger(skippedIncomplete);
     this.registry.addInteger(skippedInvalid);
-    summaryLines.push(`Ditemukan ${sanitizedProducts.length} produk aktif yang sesuai cakupan.`);
+    this.registry.addInteger(this.skippedIncompleteListingIds.size);
+    this.registry.addInteger(this.skippedInvalidListingIds.size);
+    for (const count of storeListingCounts.values()) {
+      this.registry.addInteger(count);
+    }
+
+    summaryLines.unshift(
+      `Ditemukan ${sanitizedProducts.length} produk aktif (${totalRenderedListings} listing) yang sesuai cakupan.`,
+    );
     if (skippedIncomplete > 0) {
       summaryLines.push(
         `${skippedIncomplete} listing memiliki biaya atau fee koneksi belum lengkap sehingga dilewati dari evaluasi margin.`,
@@ -965,6 +1452,10 @@ export class AgentToolExecutor {
 
     const sanitizedItems = result.items.map((item) => {
       const cleanProduct = this.trackLabel(item.productName);
+      const cleanVariant = item.variantLabel ? sanitizeDisplayText(item.variantLabel) : null;
+      if (cleanVariant) {
+        this.trackLabel(`${cleanProduct} (${cleanVariant})`);
+      }
       const cleanConn = this.trackLabel(item.connectionDisplayName);
       registerNumericStringIntoRegistry(this.registry, item.unitsSold);
       this.registry.addDateString(item.periodStart);
@@ -989,6 +1480,26 @@ export class AgentToolExecutor {
         observedAt: item.observedAt,
         freshness: item.freshness,
       };
+    });
+
+    this.salesSummaries.push({
+      period: result.period,
+      coverageStatus: result.coverageStatus,
+      truncated: result.truncated ?? false,
+      items: sanitizedItems.map((it) => ({
+        listingId: it.listingId,
+        productId: it.productId,
+        productName: it.productName,
+        variantLabel: it.variantLabel,
+        connectionDisplayName: it.connectionDisplayName,
+        provider: it.provider,
+        unitsSold: it.unitsSold,
+        periodType: it.periodType,
+        periodStart: it.periodStart,
+        periodEnd: it.periodEnd,
+        freshness: it.freshness,
+        isEstimated: it.isEstimated,
+      })),
     });
 
     const summaryLines = [
@@ -1114,6 +1625,23 @@ export class AgentToolExecutor {
       };
     });
 
+    this.costConfigsByProductId.set(view.productId, {
+      productId: view.productId,
+      productName: cleanName,
+      sku: view.sku ? sanitizeDisplayText(view.sku) : null,
+      costCompleteness: view.costCompleteness,
+      costVersion: view.costVersion,
+      missingRequiredFields,
+      hasMoreListings: view.hasMoreListings ?? false,
+      cogs: view.cost?.cogs ?? null,
+      packaging: view.cost?.packaging ?? null,
+      sellerDiscount: view.cost?.sellerDiscount ?? null,
+      adsPerUnit: view.cost?.adsPerUnit ?? null,
+      returnsPerUnit: view.cost?.returnsPerUnit ?? null,
+      otherFixedPerUnit: view.cost?.otherFixedPerUnit ?? null,
+      listingConnections: sanitizedConnections,
+    });
+
     this.executedFacts.push({
       toolName: "get_cost_config",
       ok: true,
@@ -1183,6 +1711,9 @@ export class AgentToolExecutor {
       const ctx = contexts.get(listingId)!;
       const cleanName = this.trackLabel(ctx.product.name);
       const cleanConn = this.trackLabel(ctx.connection.displayName);
+      if (ctx.listing.variantLabel) {
+        this.trackLabel(`${cleanName} (${sanitizeDisplayText(ctx.listing.variantLabel)})`);
+      }
 
       if (ctx.product.status !== "ACTIVE" || ctx.listing.status !== "ACTIVE") {
         skipped.push({ listingId, productName: cleanName, reason: "INACTIVE_ENTITY" });
@@ -1275,6 +1806,35 @@ export class AgentToolExecutor {
         ? ctx.latestMonthlySalesStat.source
         : null;
 
+      this.listingMetaCache.set(listingId, {
+        productId: ctx.product.id,
+        productName: cleanName,
+        connectionDisplayName: cleanConn,
+      });
+
+      this.marginEvaluationsByListingId.set(listingId, {
+        listingId,
+        productId: ctx.product.id,
+        productName: cleanName,
+        variantLabel: ctx.listing.variantLabel
+          ? sanitizeDisplayText(ctx.listing.variantLabel)
+          : null,
+        connectionId: ctx.connection.id,
+        provider: ctx.connection.provider,
+        connectionDisplayName: cleanConn,
+        sellingPrice: formatIdrToString(evalResult.current.sellingPrice),
+        unitCost: formatIdrToString(evalResult.fixedUnitCost),
+        feeRate: formatDecimalRate(evalResult.effectiveFeeRate),
+        feeAmount: formatIdrToString(evalResult.current.feeAmount),
+        contributionPerUnit: formatIdrToString(evalResult.current.contribution),
+        margin: formatDecimalRate(evalResult.current.margin),
+        breakEvenPrice: formatIdrToString(evalResult.breakEven.breakEvenPrice),
+        costCompleteness: evalResult.costCompleteness,
+        isEstimated: evalResult.isEstimated,
+        freshness: ctx.listing.freshness,
+        monthlySalesUnits,
+      });
+
       results.push({
         listingId,
         productId: ctx.product.id,
@@ -1309,6 +1869,14 @@ export class AgentToolExecutor {
       summaryLines.push(
         `${cleanName} (${cleanConn}): harga ${formatIdrDisplay(evalResult.current.sellingPrice)}, margin kontribusi ${formatPercentDisplay(evalResult.current.margin)}, kontribusi ${formatIdrDisplay(evalResult.current.contribution)}/unit, break-even ${formatIdrDisplay(evalResult.breakEven.breakEvenPrice)}.`,
       );
+    }
+
+    for (const skipEntry of skipped) {
+      this.marginSkippedRecords.push({
+        listingId: String(skipEntry.listingId),
+        productName: String(skipEntry.productName),
+        reason: String(skipEntry.reason),
+      });
     }
 
     this.registry.addInteger(results.length);
@@ -1417,7 +1985,36 @@ export class AgentToolExecutor {
     const itemsPayload: Array<Record<string, unknown>> = [];
     const summaryLines: string[] = [];
 
+    // Resolve friendly product & store display labels for recommendations (avoid raw UUIDs in UI/prose).
+    const uncachedRecListingIds = batch.items
+      .map((i) => i.listingId)
+      .filter((id) => !this.listingMetaCache.has(id));
+    if (uncachedRecListingIds.length > 0) {
+      const recContexts = await this.catalogPort
+        .loadListingContexts(this.actor.workspaceId, uncachedRecListingIds)
+        .catch(() => new Map());
+      for (const [lid, lctx] of recContexts.entries()) {
+        this.listingMetaCache.set(lid, {
+          productId: lctx.product.id,
+          productName: this.trackLabel(lctx.product.name),
+          connectionDisplayName: this.trackLabel(lctx.connection.displayName),
+        });
+      }
+    }
+
+    this.recommendationMode = batch.mode;
+    this.excludedWithoutValidVolumeCount = agg.excludedWithoutValidVolumeCount;
+    this.aggregatedMonthlyImpactStatus =
+      agg.includedCount > 0 && agg.totalMonthlyDelta !== null ? "AVAILABLE" : "UNAVAILABLE";
+    this.aggregatedMonthlyDelta =
+      agg.includedCount > 0 && agg.totalMonthlyDelta !== null
+        ? formatIdrToString(agg.totalMonthlyDelta)
+        : null;
+
     for (const item of batch.items) {
+      const cachedMeta = this.listingMetaCache.get(item.listingId);
+      const displayProductName = cachedMeta?.productName ?? `Listing ${item.listingId.slice(0, 8)}`;
+      const displayConnName = cachedMeta?.connectionDisplayName ?? null;
       if (item.outcome === "READY") {
         const rec = item.recommendation;
         if (rec.costCompleteness === "ESTIMATED") {
@@ -1493,8 +2090,30 @@ export class AgentToolExecutor {
             ? rec.assumptions.riskDisclaimer
             : RISK_SENSITIVITY_DISCLAIMER;
 
+        this.recommendationsByListingId.set(item.listingId, {
+          listingId: item.listingId,
+          productId: rec.productId,
+          productName: displayProductName,
+          connectionDisplayName: displayConnName,
+          outcome: "READY",
+          recommendationId: rec.id,
+          mode: rec.mode,
+          expectedPrice: formatIdrToString(rec.expectedPrice),
+          targetPrice: formatIdrToString(rec.targetPrice),
+          targetAlreadyMet: item.targetAlreadyMet,
+          currentMargin: formatDecimalRate(rec.currentMargin),
+          targetMargin: formatDecimalRate(rec.targetMargin),
+          currentContribution: formatIdrToString(rec.currentContribution),
+          targetContribution: formatIdrToString(rec.targetContribution),
+          monthlyUnits,
+          monthlyDelta: formatNullableIdrToString(rec.monthlyDelta),
+          costCompleteness: rec.costCompleteness,
+        });
+
         itemsPayload.push({
           listingId: item.listingId,
+          productName: displayProductName,
+          connectionDisplayName: displayConnName,
           outcome: "READY",
           recommendationId: rec.id,
           mode: rec.mode,
@@ -1525,19 +2144,38 @@ export class AgentToolExecutor {
         });
 
         summaryLines.push(
-          `Rekomendasi siap: harga ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
+          `${displayProductName}${displayConnName ? ` (${displayConnName})` : ""}: harga ${formatIdrDisplay(rec.expectedPrice)} -> ${formatIdrDisplay(rec.targetPrice)} (margin ${formatPercentDisplay(rec.currentMargin)} -> ${formatPercentDisplay(rec.targetMargin)}).`,
         );
       } else {
         if (item.errorCode === "COST_INCOMPLETE") {
           this.sawIncompleteCost = true;
         }
-        itemsPayload.push({
+        // Register domain guardrail bound percentages (e.g. ±30%) cited in backend rejection messages
+        // so C08 grounding preserves genuine guardrail explanations without weakening validation.
+        if (item.errorCode === "PRICE_BOUND" && /\b30\s*%/.test(item.message)) {
+          this.registry.addInteger(30);
+          this.registry.addInteger(-30);
+        }
+        this.recommendationsByListingId.set(item.listingId, {
           listingId: item.listingId,
+          productId: cachedMeta?.productId ?? null,
+          productName: displayProductName,
+          connectionDisplayName: displayConnName,
           outcome: "REJECTED",
           errorCode: item.errorCode,
           message: item.message,
         });
-        summaryLines.push(`Listing ditolak guardrail (${item.errorCode}): ${item.message}`);
+        itemsPayload.push({
+          listingId: item.listingId,
+          productName: displayProductName,
+          connectionDisplayName: displayConnName,
+          outcome: "REJECTED",
+          errorCode: item.errorCode,
+          message: item.message,
+        });
+        summaryLines.push(
+          `${displayProductName} ditolak guardrail (${item.errorCode}): ${item.message}`,
+        );
       }
     }
 
@@ -1898,6 +2536,8 @@ export class AgentToolExecutor {
       this.sawUncertainExecution = true;
     }
 
+    this.proposalStatusesById.set(view.proposalId, view);
+
     const summaryLines = [
       `Proposal versi ${view.version} (${view.itemCount} item) berstatus ${view.status}${view.derivedExecutionOutcome ? ` dengan ringkasan eksekusi ${view.derivedExecutionOutcome}` : ""}.`,
     ];
@@ -1985,6 +2625,9 @@ export class AgentToolExecutor {
         }
       }
     }
+    this.activityItems.push(...page.items);
+    this.activitiesHasMore = this.activitiesHasMore || page.hasMore;
+
     this.executedFacts.push({
       toolName: "get_activity",
       ok: true,

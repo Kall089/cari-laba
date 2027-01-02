@@ -28,6 +28,12 @@ import {
   type RecommendationListingContext,
 } from "../recommendations/recommendation-contracts";
 import type { AggregatedMonthlyImpact } from "../recommendations/risk-analysis";
+import {
+  agentResponseBlockSchema,
+  MAX_RESPONSE_BLOCKS,
+  type AgentCompactedMemory,
+  type AgentConversationTurnRecord,
+} from "./response-blocks";
 
 /**
  * CORE-07 Canonical Agent Contracts (`ADR-008`, `DG-CORE-07-A`..`DG-CORE-07-E`).
@@ -160,9 +166,10 @@ export const agentResponseSummaryEventPayloadSchema = z
     schemaVersion: z.literal(AGENT_EVENT_SCHEMA_VERSION),
     templateId: z.enum(AGENT_SUMMARY_TEMPLATE_IDS),
     title: z.string().trim().min(1).max(200),
-    body: z.string().trim().min(1).max(4000),
+    body: z.string().trim().min(1).max(8000),
     facts: z.record(z.string().min(1).max(80), z.unknown()),
     disclaimers: z.array(z.string().trim().min(1).max(500)).max(10),
+    blocks: z.array(agentResponseBlockSchema).max(MAX_RESPONSE_BLOCKS).optional(),
   })
   .strict();
 
@@ -391,12 +398,30 @@ export const createAgentRunRequestSchema = z
       .max(4000, "Pesan maksimal 4000 karakter."),
     mode: agentModeSchema,
     workflow: agentWorkflowInputSchema.optional(),
+    conversationId: z.string().uuid("conversationId harus berupa UUID valid.").optional(),
+    previousRunId: z.string().uuid("previousRunId harus berupa UUID valid.").optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if (
+      val.previousRunId !== undefined &&
+      val.workflow?.replyToRunId !== undefined &&
+      val.previousRunId !== val.workflow.replyToRunId
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["previousRunId"],
+        message: "previousRunId tidak boleh bertentangan dengan workflow.replyToRunId.",
+      });
+    }
+  });
 
 export type CreateAgentRunRequest = z.infer<typeof createAgentRunRequestSchema>;
 
 export const agentRunIdParamSchema = z.string().uuid("runId harus berupa UUID valid.");
+export const agentConversationIdParamSchema = z
+  .string()
+  .uuid("conversationId harus berupa UUID valid.");
 
 const NON_NEGATIVE_INT_QUERY_PATTERN = /^(?:0|[1-9]\d{0,9})$/;
 const POSITIVE_INT_QUERY_PATTERN = /^[1-9]\d{0,9}$/;
@@ -450,6 +475,7 @@ export type ListAgentRunEventsQuery = z.infer<typeof listAgentRunEventsQuerySche
 export const createAgentRunResponseDtoSchema = z
   .object({
     runId: z.string().uuid(),
+    conversationId: z.string().uuid().optional(),
     status: agentRunStatusSchema,
   })
   .strict();
@@ -473,6 +499,9 @@ export type AgentEventDto = z.infer<typeof agentEventDtoSchema>;
 export const listAgentRunEventsResponseDtoSchema = z
   .object({
     runId: z.string().uuid(),
+    conversationId: z.string().uuid().nullable().optional(),
+    userMessage: z.string().max(4000).nullable().optional(),
+    mode: agentModeSchema.optional(),
     status: agentRunStatusSchema,
     events: z.array(agentEventDtoSchema),
     nextSeq: z.number().int().min(0),
@@ -481,6 +510,97 @@ export const listAgentRunEventsResponseDtoSchema = z
   .strict();
 
 export type ListAgentRunEventsResponseDto = z.infer<typeof listAgentRunEventsResponseDtoSchema>;
+
+export const DEFAULT_AGENT_CONVERSATIONS_LIMIT = 20;
+export const MAX_AGENT_CONVERSATIONS_LIMIT = 50;
+
+export const listAgentConversationsQuerySchema = z
+  .object({
+    limit: z
+      .string()
+      .regex(POSITIVE_INT_QUERY_PATTERN, "Parameter limit harus berupa bilangan bulat 1..50.")
+      .optional(),
+    cursor: z.string().uuid("Parameter cursor harus berupa UUID valid.").optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.limit !== undefined) {
+      const parsedLimit = Number.parseInt(val.limit, 10);
+      if (
+        !Number.isSafeInteger(parsedLimit) ||
+        parsedLimit < 1 ||
+        parsedLimit > MAX_AGENT_CONVERSATIONS_LIMIT
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["limit"],
+          message: `Parameter limit harus berada di antara 1 dan ${MAX_AGENT_CONVERSATIONS_LIMIT}.`,
+        });
+      }
+    }
+  })
+  .transform((val) => ({
+    limit:
+      val.limit !== undefined ? Number.parseInt(val.limit, 10) : DEFAULT_AGENT_CONVERSATIONS_LIMIT,
+    cursor: val.cursor,
+  }));
+
+export type ListAgentConversationsQuery = z.infer<typeof listAgentConversationsQuerySchema>;
+
+export const agentConversationSummaryDtoSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+    lastPreview: z.string().max(240).nullable(),
+    lastMode: agentModeSchema,
+    turnCount: z.number().int().min(0),
+    lastActivityAt: z.string().datetime({ offset: true }),
+    createdAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+
+export type AgentConversationSummaryDto = z.infer<typeof agentConversationSummaryDtoSchema>;
+
+export const listAgentConversationsResponseDtoSchema = z
+  .object({
+    items: z.array(agentConversationSummaryDtoSchema),
+    nextCursor: z.string().uuid().nullable(),
+    hasMore: z.boolean(),
+  })
+  .strict();
+
+export type ListAgentConversationsResponseDto = z.infer<
+  typeof listAgentConversationsResponseDtoSchema
+>;
+
+export const agentConversationTurnDtoSchema = z
+  .object({
+    runId: z.string().uuid(),
+    mode: agentModeSchema,
+    status: agentRunStatusSchema,
+    userMessage: z.string().max(4000).nullable(),
+    startedAt: z.string().datetime({ offset: true }),
+    endedAt: z.string().datetime({ offset: true }).nullable(),
+    events: z.array(agentEventDtoSchema),
+  })
+  .strict();
+
+export type AgentConversationTurnDto = z.infer<typeof agentConversationTurnDtoSchema>;
+
+export const agentConversationDetailDtoSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+    lastPreview: z.string().max(240).nullable(),
+    lastMode: agentModeSchema,
+    turnCount: z.number().int().min(0),
+    lastActivityAt: z.string().datetime({ offset: true }),
+    createdAt: z.string().datetime({ offset: true }),
+    turns: z.array(agentConversationTurnDtoSchema),
+  })
+  .strict();
+
+export type AgentConversationDetailDto = z.infer<typeof agentConversationDetailDtoSchema>;
 
 export function isTerminalAgentRunStatus(status: AgentRunStatus): boolean {
   return status === "COMPLETED" || status === "FAILED" || status === "CANCELLED";
@@ -499,6 +619,8 @@ export interface AgentRunDetailsRecord {
   readonly id: string;
   readonly workspaceId: string;
   readonly userId: string | null;
+  readonly conversationId?: string | null;
+  readonly userMessage?: string | null;
   readonly mode: AgentMode;
   readonly status: AgentRunStatus;
   readonly modelId: string | null;
@@ -508,6 +630,41 @@ export interface AgentRunDetailsRecord {
   readonly errorCode: string | null;
   readonly startedAt: Date;
   readonly endedAt: Date | null;
+}
+
+export interface AgentConversationSummaryRecord {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly resetEpoch: bigint;
+  readonly title: string;
+  readonly lastPreview: string | null;
+  readonly lastMode: AgentMode;
+  readonly turnCount: number;
+  readonly compactedSummary: AgentCompactedMemory | null;
+  readonly lastActivityAt: Date;
+  readonly createdAt: Date;
+}
+
+export interface AgentConversationDetailRecord extends AgentConversationSummaryRecord {
+  readonly turns: readonly {
+    readonly runId: string;
+    readonly mode: AgentMode;
+    readonly status: AgentRunStatus;
+    readonly userMessage: string | null;
+    readonly startedAt: Date;
+    readonly endedAt: Date | null;
+    readonly events: readonly AgentEventDetailsRecord[];
+  }[];
+}
+
+export interface UpdateAgentConversationAfterRunInput {
+  readonly workspaceId: string;
+  readonly conversationId: string;
+  readonly lastPreview?: string | null;
+  readonly lastMode?: AgentMode;
+  readonly compactedSummary?: AgentCompactedMemory | null;
+  readonly lastActivityAt: Date;
 }
 
 export interface AgentEventDetailsRecord {
@@ -536,7 +693,10 @@ export interface CreateAgentRunPersistenceInput {
   readonly promptVersion: string;
   readonly sanitizedContext: Readonly<Record<string, unknown>>;
   readonly initialProgressEvent: AgentProgressEventPayload;
+  readonly conversationId?: string;
+  readonly conversationTitle?: string;
   readonly replyToRunId?: string;
+  readonly previousRunId?: string;
   readonly expectedResetEpoch: bigint;
   /**
    * When provided, enforces global per-user concurrency cap (`QUEUED | RUNNING`, excluding
@@ -551,9 +711,12 @@ export interface CreateAgentRunPersistenceInput {
 export interface CreateAgentRunPersistenceResult {
   readonly run: AgentRunDetailsRecord;
   readonly initialEvent: AgentEventDetailsRecord;
+  readonly conversationId?: string | null;
+  readonly compactedMemory?: AgentCompactedMemory | null;
   readonly supersededRunId: string | null;
   readonly reapedRunIds: readonly string[];
   readonly parentClarificationContext?: Readonly<Record<string, unknown>> | null;
+  readonly priorConversationTurns?: readonly AgentConversationTurnRecord[];
 }
 
 export interface TransitionAgentRunStatusInput {
@@ -610,6 +773,48 @@ export interface AgentRunPersistencePort {
     runId: string,
     tx?: TransactionScope,
   ): Promise<AgentRunDetailsRecord | null>;
+
+  /**
+   * Loads bounded, workspace- and user-isolated prior turns along the `previousRunId` chain
+   * strictly within `expectedResetEpoch` for multi-turn conversational continuity.
+   */
+  loadConversationHistory?(
+    workspaceId: string,
+    userId: string,
+    previousRunId: string,
+    expectedResetEpoch: bigint,
+    maxTurns?: number,
+    tx?: TransactionScope,
+  ): Promise<readonly AgentConversationTurnRecord[]>;
+
+  /** Lists persisted conversations strictly fenced by `(workspaceId, userId, expectedResetEpoch)`. */
+  listConversations?(
+    workspaceId: string,
+    userId: string,
+    expectedResetEpoch: bigint,
+    limit: number,
+    cursor?: string,
+    tx?: TransactionScope,
+  ): Promise<{
+    readonly items: readonly AgentConversationSummaryRecord[];
+    readonly nextCursor: string | null;
+    readonly hasMore: boolean;
+  }>;
+
+  /** Loads one conversation and all its chronological turns/events strictly fenced by `(workspaceId, userId, expectedResetEpoch)`. */
+  getConversationWithTurns?(
+    workspaceId: string,
+    userId: string,
+    conversationId: string,
+    expectedResetEpoch: bigint,
+    tx?: TransactionScope,
+  ): Promise<AgentConversationDetailRecord | null>;
+
+  /** Updates conversation preview, compacted working memory, and last activity timestamp after a run settles. */
+  updateConversationAfterRun?(
+    input: UpdateAgentConversationAfterRunInput,
+    tx?: TransactionScope,
+  ): Promise<void>;
 
   /**
    * Reads authoritative workspace `reset_state` and `reset_epoch` directly from PostgreSQL

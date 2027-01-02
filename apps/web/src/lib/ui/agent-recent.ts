@@ -1,6 +1,8 @@
 import type {
+  AgentConversationSummaryDto,
   AgentEventDto,
   ListActivityResponseDto,
+  ListAgentConversationsResponseDto,
   ListAgentRunEventsResponseDto,
 } from "@carilaba/domain";
 
@@ -15,6 +17,20 @@ export interface RecentRun {
   readonly runId: string;
   readonly title: string;
   readonly at: string;
+}
+
+export type SavedConversation = AgentConversationSummaryDto;
+
+/** Membaca daftar percakapan penuh tersimpan di server, disusun kronologis terbaru di atas. */
+export async function fetchConversations(
+  signal?: AbortSignal,
+  limit = 20,
+): Promise<readonly SavedConversation[]> {
+  const res = await apiGet<ListAgentConversationsResponseDto>(
+    `/api/agent/conversations?limit=${limit}`,
+    signal,
+  );
+  return res.items;
 }
 
 /** Judul percakapan lama diambil dari hasilnya, karena pertanyaan aslinya tidak ikut dikirim API. */

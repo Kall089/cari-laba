@@ -1,6 +1,8 @@
+import type { AgentResponseBlock } from "@carilaba/domain";
 import { useState, type ReactNode } from "react";
 
 import { AgentTurn, type AgentEvidence } from "@/components/agent/agent-turn";
+import { AgentResponseRenderer } from "@/components/agent/blocks/agent-response-renderer";
 import { MarginRow, PriceChangeList } from "@/components/products/price-row";
 import { Button } from "@/components/ui/primitives";
 import { TargetLegend } from "@/components/ui/product-visuals";
@@ -10,12 +12,19 @@ import { formatProviderLabel } from "@/lib/ui/format";
 
 const SHOWN_AT_FIRST = 5;
 
-/** Jawaban Agent. Hasil hitungan tampil sebagai daftar barang; jawaban Gemini tetap berupa teks. */
+/**
+ * Jawaban Agent.
+ * - Alur tetap (FIXED) menampilkan daftar barang/harga (`PriceResult`).
+ * - Mode AGENT mendukung komposisi blok dinamis (`blocks`: KPI, grafik, tabel, ranking,
+ *   temuan, rekomendasi, peringatan) berdampingan dengan penjelasan natural.
+ * - Percakapan lama tanpa `blocks` tetap tampil utuh sebagai teks (backward compatible).
+ */
 export function AgentAnswer({
   title,
   body,
   at,
   result,
+  blocks,
   listings,
   evidence,
   actions,
@@ -24,6 +33,7 @@ export function AgentAnswer({
   readonly body: string;
   readonly at: string;
   readonly result: PriceResult | null;
+  readonly blocks?: readonly AgentResponseBlock[];
   readonly listings: ReadonlyMap<string, ListingInfo>;
   readonly evidence: AgentEvidence | null;
   readonly actions?: ReactNode;
@@ -81,6 +91,7 @@ export function AgentAnswer({
           )}
         </div>
       )}
+      {result === null && blocks && blocks.length > 0 && <AgentResponseRenderer blocks={blocks} />}
     </AgentTurn>
   );
 }

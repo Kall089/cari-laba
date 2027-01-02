@@ -7,7 +7,7 @@ import { useId, type ReactNode } from "react";
 
 import { cx, Segmented, Switch } from "@/components/ui/primitives";
 import { StoreMark } from "@/components/ui/product-visuals";
-import type { RecentRun } from "@/lib/ui/agent-recent";
+import type { SavedConversation } from "@/lib/ui/agent-recent";
 import {
   displayName,
   formatDayTimeId,
@@ -40,9 +40,9 @@ export function AgentPanel({
   consentBusy,
   onToggleConsent,
   sources,
-  recent,
-  currentRunId,
-  onOpenRun,
+  conversations,
+  currentConversationId,
+  onOpenConversation,
 }: {
   readonly targetMargin: string;
   readonly onTargetChange: (value: string) => void;
@@ -52,9 +52,9 @@ export function AgentPanel({
   /** `null` selama masih dibaca atau bila gagal dibaca. */
   readonly sources: AgentSources | null;
   /** `null` selama belum terbaca. */
-  readonly recent: readonly RecentRun[] | null;
-  readonly currentRunId: string | null;
-  readonly onOpenRun: (runId: string) => void;
+  readonly conversations: readonly SavedConversation[] | null;
+  readonly currentConversationId: string | null;
+  readonly onOpenConversation: (conversationId: string) => void;
 }) {
   return (
     <div className="divide-y divide-hairline *:py-6 *:first:pt-0 *:last:pb-0">
@@ -86,42 +86,51 @@ export function AgentPanel({
         />
       </section>
 
-      {recent && (
+      {conversations && (
         <PanelSection
-          title="Percakapan lama"
-          {...(recent.length === 0 ? { detail: "Percakapan Anda akan tersimpan di sini." } : {})}
+          title="Riwayat percakapan"
+          {...(conversations.length === 0
+            ? { detail: "Seluruh percakapan Anda tersimpan otomatis di sini." }
+            : {})}
           action={
-            recent.length > 0 && (
+            conversations.length > 0 && (
               <Link
                 href="/riwayat?category=AGENT"
                 className="-my-3 inline-flex min-h-11 items-center rounded-control text-[13px] font-semibold text-text-secondary underline underline-offset-4 hover:text-text-primary"
               >
-                Lihat semua
+                Aktivitas
               </Link>
             )
           }
         >
-          {recent.length > 0 && (
-            <ul className="-mx-2.5 mt-2 space-y-0.5">
-              {recent.map((run) => (
-                <li key={run.runId}>
+          {conversations.length > 0 && (
+            <ul className="-mx-2.5 mt-2 max-h-[340px] space-y-0.5 overflow-y-auto pr-0.5">
+              {conversations.map((conv) => (
+                <li key={conv.conversationId}>
                   <Link
-                    href={`/agent?runId=${run.runId}`}
-                    aria-current={run.runId === currentRunId ? "true" : undefined}
+                    href={`/agent?conversationId=${conv.conversationId}`}
+                    aria-current={
+                      conv.conversationId === currentConversationId ? "true" : undefined
+                    }
                     onClick={(event) => {
                       if (event.metaKey || event.ctrlKey || event.shiftKey) return;
                       event.preventDefault();
-                      onOpenRun(run.runId);
+                      onOpenConversation(conv.conversationId);
                     }}
-                    className="group flex items-center gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-surface-subtle active:bg-hairline aria-[current=true]:bg-action-soft"
+                    className="group flex items-start gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-surface-subtle active:bg-hairline aria-[current=true]:bg-action-soft"
                   >
                     <PanelIcon icon={MessageSquareText} />
-                    <span className="min-w-0">
-                      <span className="line-clamp-2 text-sm leading-5 font-semibold">
-                        {run.title}
+                    <span className="min-w-0 flex-1">
+                      <span className="line-clamp-1 text-sm leading-5 font-semibold text-text-primary">
+                        {conv.title}
                       </span>
-                      <span className="block text-[13px] leading-[18px] text-text-secondary">
-                        {formatDayTimeId(run.at)}
+                      {conv.lastPreview && (
+                        <span className="mt-0.5 line-clamp-1 block text-xs leading-4 text-text-secondary">
+                          {conv.lastPreview}
+                        </span>
+                      )}
+                      <span className="mt-0.5 block text-[11px] leading-4 text-text-secondary/90">
+                        {conv.turnCount} giliran · {formatDayTimeId(conv.lastActivityAt)}
                       </span>
                     </span>
                   </Link>

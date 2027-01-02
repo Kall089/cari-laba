@@ -269,6 +269,7 @@ model User {
   createdCosts       ProductCost[]
   createdProposals   Proposal[]
   approvals          Approval[]
+  agentConversations AgentConversation[]
   agentRuns          AgentRun[]
   demoResets         DemoReset[]
   auditLogs          AuditLog[]
@@ -294,6 +295,7 @@ model Workspace {
   marketplaceConnections MarketplaceConnection[]
   products               Product[]
   proposals              Proposal[]
+  agentConversations     AgentConversation[]
   agentRuns              AgentRun[]
   demoResets             DemoReset[]
   auditLogs              AuditLog[]
@@ -511,10 +513,35 @@ model ListingSalesStat {
   @@map("listing_sales_stats")
 }
 
+/// Persistent multi-turn conversation thread grouping related `agent_runs` per workspace, user, and resetEpoch.
+model AgentConversation {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId      String    @map("workspace_id") @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  resetEpoch       BigInt    @default(0) @map("reset_epoch")
+  title            String    @db.VarChar(160)
+  lastPreview      String?   @map("last_preview") @db.VarChar(240)
+  lastMode         AgentMode @default(AGENT) @map("last_mode")
+  turnCount        Int       @default(0) @map("turn_count")
+  compactedSummary Json      @default("{}") @map("compacted_summary") @db.JsonB
+  lastActivityAt   DateTime  @default(now()) @map("last_activity_at") @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  runs      AgentRun[]
+
+  @@unique([workspaceId, id], map: "uq_agent_conversations_workspace_id_id")
+  @@index([workspaceId, userId, resetEpoch, lastActivityAt(sort: Desc)], map: "idx_agent_conversations_ws_user_epoch_activity")
+  @@map("agent_conversations")
+}
+
 model AgentRun {
   id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId      String         @map("workspace_id") @db.Uuid
   userId           String?        @map("user_id") @db.Uuid
+  conversationId   String?        @map("conversation_id") @db.Uuid
   mode             AgentMode
   userMessage      String?        @map("user_message") @db.Text
   modelId          String?        @map("model_id") @db.VarChar(120)
@@ -533,6 +560,7 @@ model AgentRun {
 
   workspace           Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   user                User?                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  conversation        AgentConversation?    @relation(fields: [workspaceId, conversationId], references: [workspaceId, id], onDelete: Restrict)
   events              AgentEvent[]
   recommendations     PriceRecommendation[]
   proposals           Proposal[]
@@ -542,6 +570,7 @@ model AgentRun {
   @@index([workspaceId, createdAt(sort: Desc)], map: "idx_agent_runs_workspace_created_desc")
   @@index([workspaceId, status, startedAt(sort: Desc)], map: "idx_agent_runs_workspace_status_started")
   @@index([workspaceId, userId, createdAt(sort: Desc)], map: "idx_agent_runs_workspace_user_created")
+  @@index([workspaceId, conversationId, createdAt(sort: Asc)], map: "idx_agent_runs_workspace_conversation_created")
   @@map("agent_runs")
 }
 

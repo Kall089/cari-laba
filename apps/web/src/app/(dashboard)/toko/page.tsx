@@ -10,7 +10,7 @@ import type {
   UpdateConnectionFaultModeResponseDto,
 } from "@carilaba/domain";
 import { SIMULATOR_FAIL_MODES } from "@carilaba/domain";
-import { Check, ChevronDown, Loader2, Minus, RefreshCw, Store } from "lucide-react";
+import { Check, ChevronDown, Loader2, RefreshCw, Store } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { Banner } from "@/components/ui/blocks";
@@ -50,16 +50,17 @@ import {
 const COUNT_PAGES = 10;
 const target = formatRatePercent(TARGET_MARGIN_RATE);
 
-const CAPABILITY_ROWS: {
+/**
+ * Hanya kemampuan yang benar-benar didukung end-to-end oleh MVP CariLaba (`PART G §10`).
+ * Operasi yang belum tersedia (pesanan/stok) tidak ditampilkan agar UI jujur dan ringkas.
+ */
+const SUPPORTED_CAPABILITY_ROWS: {
   readonly key: keyof ConnectionDto["capabilities"];
   readonly label: string;
 }[] = [
   { key: "readProducts", label: "Membaca daftar produk" },
   { key: "readPrice", label: "Membaca harga" },
   { key: "writePrice", label: "Mengubah harga setelah Anda setujui" },
-  { key: "readOrders", label: "Membaca pesanan" },
-  { key: "readStock", label: "Membaca stok" },
-  { key: "writeStock", label: "Mengubah stok" },
 ];
 
 export default function TokoPage() {
@@ -340,59 +341,48 @@ function StoreFact({
   );
 }
 
-/** Yang sudah bisa di atas, yang belum di bawah. Penanda toko hanya muncul bila tokonya berbeda. */
+/** Hanya tampilkan kemampuan yang benar-benar aktif di toko tersambung (`PART G §10`). */
 function Capabilities({ connections }: { readonly connections: readonly ConnectionDto[] }) {
-  const rows = CAPABILITY_ROWS.map((row) => ({
+  const rows = SUPPORTED_CAPABILITY_ROWS.map((row) => ({
     ...row,
     stores: connections.filter((conn) => conn.capabilities[row.key]),
-  })).sort((a, b) => Number(b.stores.length > 0) - Number(a.stores.length > 0));
+  })).filter((row) => row.stores.length > 0);
+
+  if (rows.length === 0) {
+    return null;
+  }
+
   return (
     <Card aria-labelledby="capability-heading" className="flex min-w-0 flex-col">
       <CardTitle id="capability-heading">Yang bisa dilakukan CariLaba</CardTitle>
       <table className="mt-3 w-full text-left text-[15px] leading-5">
         <tbody className="divide-y divide-hairline">
-          {rows.map(({ key, label, stores }) => {
-            const able = stores.length > 0;
-            const Icon = able ? Check : Minus;
-            return (
-              <tr key={key}>
-                <th scope="row" className="py-3 pr-3 font-medium">
-                  <span className="flex items-start gap-3">
-                    <Icon
-                      className={cx(
-                        "h-5 w-5 shrink-0",
-                        able ? "text-status-ok" : "text-text-secondary",
-                      )}
-                      aria-hidden="true"
-                    />
-                    <span className={cx(!able && "text-text-secondary")}>{label}</span>
-                  </span>
-                </th>
-                <td className="py-3 text-right text-[13px] leading-5 whitespace-nowrap text-text-secondary">
-                  {!able ? (
-                    "Belum bisa"
-                  ) : stores.length === connections.length ? (
-                    <span className="sr-only">Bisa di semua toko</span>
-                  ) : (
-                    <span className="flex justify-end gap-1.5">
-                      {stores.map((store) => (
-                        <StoreMark key={store.id} provider={store.provider} />
-                      ))}
-                      <span className="sr-only">
-                        Bisa di{" "}
-                        {stores.map((store) => displayName(store.displayName)).join(" dan ")}
-                      </span>
+          {rows.map(({ key, label, stores }) => (
+            <tr key={key}>
+              <th scope="row" className="py-3 pr-3 font-medium">
+                <span className="flex items-start gap-3">
+                  <Check className="h-5 w-5 shrink-0 text-status-ok" aria-hidden="true" />
+                  <span>{label}</span>
+                </span>
+              </th>
+              <td className="py-3 text-right text-[13px] leading-5 whitespace-nowrap text-text-secondary">
+                {stores.length === connections.length ? (
+                  <span className="sr-only">Bisa di semua toko</span>
+                ) : (
+                  <span className="flex justify-end gap-1.5">
+                    {stores.map((store) => (
+                      <StoreMark key={store.id} provider={store.provider} />
+                    ))}
+                    <span className="sr-only">
+                      Bisa di {stores.map((store) => displayName(store.displayName)).join(" dan ")}
                     </span>
-                  )}
-                </td>
-              </tr>
-            );
-          })}
+                  </span>
+                )}
+              </td>
+            </tr>
+          ))}
         </tbody>
       </table>
-      <p className="mt-auto border-t border-hairline pt-4 text-[13px] leading-[18px] text-text-secondary">
-        Toko asli seperti Shopee dan Tokopedia belum bisa disambungkan di versi ini.
-      </p>
     </Card>
   );
 }

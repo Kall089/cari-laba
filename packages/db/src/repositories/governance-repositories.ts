@@ -2,6 +2,8 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   AGENT_EVENT_SCHEMA_VERSION,
   AGENT_EVENT_TYPES,
+  agentCompactedMemorySchema,
+  agentConversationStateSchema,
   AppError,
   createPersistedRecommendationTimeoutSummaryEvent,
   DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
@@ -9,6 +11,10 @@ import {
   isTerminalAgentRunStatus,
   MAX_AGENT_EVENTS_PAGE_LIMIT,
   validateAgentEventPayload,
+  type AgentCompactedMemory,
+  type AgentConversationDetailRecord,
+  type AgentConversationSummaryRecord,
+  type AgentConversationTurnRecord,
   type AgentEventDetailsRecord,
   type AgentEventPayload,
   type AgentEventRecord,
@@ -39,6 +45,7 @@ import {
   type RateLimitRepository,
   type TransactionScope,
   type TransitionAgentRunStatusInput,
+  type UpdateAgentConversationAfterRunInput,
   type WorkspaceResetState,
 } from "@carilaba/domain";
 
@@ -77,10 +84,48 @@ function isCanonicalAgentEventType(value: string): value is AgentEventType {
   return (AGENT_EVENT_TYPES as readonly string[]).includes(value);
 }
 
+function deriveConversationTitle(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "")
+    .replace(/[\u0000-\u001F\u007F]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) {
+    return "Percakapan CariLaba";
+  }
+  if (cleaned.length <= 120) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, 117).trimEnd()}...`;
+}
+
+function clampConversationPreview(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  if (cleaned.length <= 230) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, 227).trimEnd()}...`;
+}
+
+function parseCompactedSummary(raw: Prisma.JsonValue): AgentCompactedMemory | null {
+  const parsed = agentCompactedMemorySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function mapAgentRunDetailsRow(row: {
   id: string;
   workspaceId: string;
   userId: string | null;
+  conversationId?: string | null;
+  userMessage?: string | null;
   mode: AgentRunDetailsRecord["mode"];
   status: AgentRunDetailsRecord["status"];
   modelId: string | null;
@@ -95,6 +140,8 @@ function mapAgentRunDetailsRow(row: {
     id: row.id,
     workspaceId: row.workspaceId,
     userId: row.userId,
+    conversationId: row.conversationId ?? null,
+    userMessage: row.userMessage ?? null,
     mode: row.mode,
     status: row.status,
     modelId: row.modelId,
@@ -240,9 +287,17 @@ export class PrismaAuditLogRepository implements AuditLogRepository {
 interface LockedParentRunRow {
   readonly id: string;
   readonly user_id: string | null;
+  readonly conversation_id?: string | null;
   readonly status: string;
   readonly sanitized_context: Prisma.JsonValue;
   readonly started_at: Date;
+}
+
+interface LockedConversationRow {
+  readonly id: string;
+  readonly user_id: string;
+  readonly reset_epoch: bigint | string | number;
+  readonly compacted_summary: Prisma.JsonValue;
 }
 
 interface LockedRunStatusRow {
@@ -342,6 +397,443 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
       }
       return mapAgentRunDetailsRow(row);
     } catch (error) {
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  private async loadConversationHistoryWithClient(
+    client: PrismaClientOrTransaction,
+    workspaceId: string,
+    userId: string,
+    startingRunId: string,
+    expectedResetEpoch: bigint,
+    maxTurns = 5,
+  ): Promise<readonly AgentConversationTurnRecord[]> {
+    if (
+      typeof client.agentRun?.findUnique !== "function" ||
+      typeof client.agentEvent?.findFirst !== "function"
+    ) {
+      return [];
+    }
+    const safeMax = Math.max(1, Math.min(6, Math.trunc(maxTurns)));
+    const expectedEpochStr = expectedResetEpoch.toString(10);
+    const visited = new Set<string>();
+    const turnsReversed: AgentConversationTurnRecord[] = [];
+    let cursorRunId: string | null = startingRunId;
+
+    while (cursorRunId && turnsReversed.length < safeMax && !visited.has(cursorRunId)) {
+      visited.add(cursorRunId);
+      const runRow = await client.agentRun.findUnique({
+        where: {
+          workspaceId_id: { workspaceId, id: cursorRunId },
+        },
+        select: {
+          id: true,
+          workspaceId: true,
+          userId: true,
+          mode: true,
+          userMessage: true,
+          sanitizedContext: true,
+          toolCalls: true,
+          createdAt: true,
+        },
+      });
+
+      if (!runRow || runRow.userId !== userId) {
+        break;
+      }
+
+      const ctxObj = toRecordObject(runRow.sanitizedContext);
+      const rowEpoch = ctxObj.resetEpoch;
+      if (typeof rowEpoch !== "string" || rowEpoch !== expectedEpochStr) {
+        // Strict reset-epoch fence: stop walking at pre-reset runs.
+        break;
+      }
+
+      const outcomeEvent = await client.agentEvent.findFirst({
+        where: {
+          workspaceId,
+          runId: runRow.id,
+          type: { in: ["response_summary", "clarification"] },
+        },
+        orderBy: { seq: "desc" },
+        select: {
+          type: true,
+          payload: true,
+        },
+      });
+
+      let assistantTitle: string | null = null;
+      let assistantSummary: string | null = null;
+      if (outcomeEvent) {
+        const payloadObj = toRecordObject(outcomeEvent.payload);
+        if (outcomeEvent.type === "response_summary") {
+          assistantTitle =
+            typeof payloadObj.title === "string" ? payloadObj.title.slice(0, 160) : null;
+          assistantSummary =
+            typeof payloadObj.body === "string" ? payloadObj.body.slice(0, 500) : null;
+        } else if (outcomeEvent.type === "clarification") {
+          assistantTitle = "Klarifikasi";
+          assistantSummary =
+            typeof payloadObj.question === "string" ? payloadObj.question.slice(0, 500) : null;
+        }
+      }
+
+      const parsedState = agentConversationStateSchema.safeParse(ctxObj.conversationState);
+      const executedTools = Array.isArray(runRow.toolCalls)
+        ? runRow.toolCalls
+            .map((entry) =>
+              entry &&
+              typeof entry === "object" &&
+              "toolName" in entry &&
+              typeof entry.toolName === "string"
+                ? entry.toolName
+                : null,
+            )
+            .filter((name): name is string => name !== null)
+            .slice(0, 12)
+        : [];
+
+      turnsReversed.push({
+        runId: runRow.id,
+        mode: runRow.mode,
+        userMessage: runRow.userMessage ? runRow.userMessage.slice(0, 500) : null,
+        assistantTitle,
+        assistantSummary,
+        executedTools,
+        conversationState: parsedState.success ? parsedState.data : null,
+        createdAt: runRow.createdAt,
+      });
+
+      const nextPrev =
+        typeof ctxObj.previousRunId === "string"
+          ? ctxObj.previousRunId
+          : typeof ctxObj.replyToRunId === "string"
+            ? ctxObj.replyToRunId
+            : null;
+      cursorRunId = nextPrev;
+    }
+
+    return turnsReversed.reverse();
+  }
+
+  private async loadConversationTurnsByConversationIdWithClient(
+    client: PrismaClientOrTransaction,
+    workspaceId: string,
+    userId: string,
+    conversationId: string,
+    expectedResetEpoch: bigint,
+    maxTurns = 8,
+  ): Promise<readonly AgentConversationTurnRecord[]> {
+    if (
+      typeof client.agentRun?.findMany !== "function" ||
+      typeof client.agentEvent?.findFirst !== "function"
+    ) {
+      return [];
+    }
+    const safeMax = Math.max(1, Math.min(12, Math.trunc(maxTurns)));
+    const expectedEpochStr = expectedResetEpoch.toString(10);
+    const runRows = await client.agentRun.findMany({
+      where: {
+        workspaceId,
+        userId,
+        conversationId,
+        status: { in: ["COMPLETED", "WAITING_CLARIFICATION"] },
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: safeMax,
+      select: {
+        id: true,
+        workspaceId: true,
+        userId: true,
+        mode: true,
+        userMessage: true,
+        sanitizedContext: true,
+        toolCalls: true,
+        createdAt: true,
+      },
+    });
+
+    const turnsReversed: AgentConversationTurnRecord[] = [];
+    for (const runRow of runRows) {
+      const ctxObj = toRecordObject(runRow.sanitizedContext);
+      const rowEpoch = ctxObj.resetEpoch;
+      if (typeof rowEpoch !== "string" || rowEpoch !== expectedEpochStr) {
+        continue;
+      }
+
+      const outcomeEvent = await client.agentEvent.findFirst({
+        where: {
+          workspaceId,
+          runId: runRow.id,
+          type: { in: ["response_summary", "clarification"] },
+        },
+        orderBy: { seq: "desc" },
+        select: {
+          type: true,
+          payload: true,
+        },
+      });
+
+      let assistantTitle: string | null = null;
+      let assistantSummary: string | null = null;
+      if (outcomeEvent) {
+        const payloadObj = toRecordObject(outcomeEvent.payload);
+        if (outcomeEvent.type === "response_summary") {
+          assistantTitle =
+            typeof payloadObj.title === "string" ? payloadObj.title.slice(0, 160) : null;
+          assistantSummary =
+            typeof payloadObj.body === "string" ? payloadObj.body.slice(0, 800) : null;
+        } else if (outcomeEvent.type === "clarification") {
+          assistantTitle = "Klarifikasi";
+          assistantSummary =
+            typeof payloadObj.question === "string" ? payloadObj.question.slice(0, 500) : null;
+        }
+      }
+
+      const parsedState = agentConversationStateSchema.safeParse(ctxObj.conversationState);
+      const executedTools = Array.isArray(runRow.toolCalls)
+        ? runRow.toolCalls
+            .map((entry) =>
+              entry &&
+              typeof entry === "object" &&
+              "toolName" in entry &&
+              typeof entry.toolName === "string"
+                ? entry.toolName
+                : null,
+            )
+            .filter((name): name is string => name !== null)
+            .slice(0, 12)
+        : [];
+
+      turnsReversed.push({
+        runId: runRow.id,
+        mode: runRow.mode,
+        userMessage: runRow.userMessage ? runRow.userMessage.slice(0, 500) : null,
+        assistantTitle,
+        assistantSummary,
+        executedTools,
+        conversationState: parsedState.success ? parsedState.data : null,
+        createdAt: runRow.createdAt,
+      });
+    }
+
+    return turnsReversed.reverse();
+  }
+
+  public async loadConversationHistory(
+    workspaceId: string,
+    userId: string,
+    previousRunId: string,
+    expectedResetEpoch: bigint,
+    maxTurns = 5,
+    tx?: TransactionScope,
+  ): Promise<readonly AgentConversationTurnRecord[]> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      return await this.loadConversationHistoryWithClient(
+        client,
+        workspaceId,
+        userId,
+        previousRunId,
+        expectedResetEpoch,
+        maxTurns,
+      );
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async listConversations(
+    workspaceId: string,
+    userId: string,
+    expectedResetEpoch: bigint,
+    limit: number,
+    cursor?: string,
+    tx?: TransactionScope,
+  ): Promise<{
+    readonly items: readonly AgentConversationSummaryRecord[];
+    readonly nextCursor: string | null;
+    readonly hasMore: boolean;
+  }> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    try {
+      if (typeof client.agentConversation?.findMany !== "function") {
+        return { items: [], nextCursor: null, hasMore: false };
+      }
+
+      if (cursor) {
+        const cursorRow = await client.agentConversation.findUnique({
+          where: { workspaceId_id: { workspaceId, id: cursor } },
+          select: { id: true, userId: true, resetEpoch: true },
+        });
+        if (
+          !cursorRow ||
+          cursorRow.userId !== userId ||
+          cursorRow.resetEpoch !== expectedResetEpoch
+        ) {
+          throw new AppError({
+            code: "VALIDATION_ERROR",
+            message: "Cursor daftar percakapan tidak valid.",
+            details: [{ field: "cursor", issue: "invalid_cursor" }],
+          });
+        }
+      }
+
+      const rows = await client.agentConversation.findMany({
+        where: {
+          workspaceId,
+          userId,
+          resetEpoch: expectedResetEpoch,
+        },
+        orderBy: [{ lastActivityAt: "desc" }, { id: "desc" }],
+        take: safeLimit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+
+      const hasMore = rows.length > safeLimit;
+      const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
+      const nextCursor = hasMore ? (sliced[sliced.length - 1]?.id ?? null) : null;
+
+      return {
+        items: sliced.map((row) => ({
+          id: row.id,
+          workspaceId: row.workspaceId,
+          userId: row.userId,
+          resetEpoch: row.resetEpoch,
+          title: row.title,
+          lastPreview: row.lastPreview,
+          lastMode: row.lastMode,
+          turnCount: row.turnCount,
+          compactedSummary: parseCompactedSummary(row.compactedSummary),
+          lastActivityAt: row.lastActivityAt,
+          createdAt: row.createdAt,
+        })),
+        nextCursor,
+        hasMore,
+      };
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async getConversationWithTurns(
+    workspaceId: string,
+    userId: string,
+    conversationId: string,
+    expectedResetEpoch: bigint,
+    tx?: TransactionScope,
+  ): Promise<AgentConversationDetailRecord | null> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      if (typeof client.agentConversation?.findUnique !== "function") {
+        return null;
+      }
+      const conversation = await client.agentConversation.findUnique({
+        where: {
+          workspaceId_id: { workspaceId, id: conversationId },
+        },
+      });
+      if (!conversation || conversation.userId !== userId) {
+        return null;
+      }
+      if (conversation.resetEpoch !== expectedResetEpoch) {
+        throw new AppError({
+          code: "RESET_EPOCH_MISMATCH",
+          message:
+            "Percakapan ini berasal dari sebelum reset workspace dan tidak dapat dilanjutkan.",
+        });
+      }
+
+      // Fetch the newest 100 turns (DESC) then reverse to chronological ASC so long threads never
+      // truncate the latest active turns (Finding #7).
+      const runsDesc = await client.agentRun.findMany({
+        where: {
+          workspaceId,
+          userId,
+          conversationId: conversation.id,
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 100,
+        include: {
+          events: {
+            orderBy: { seq: "asc" },
+          },
+        },
+      });
+      const runs = runsDesc.reverse();
+
+      return {
+        id: conversation.id,
+        workspaceId: conversation.workspaceId,
+        userId: conversation.userId,
+        resetEpoch: conversation.resetEpoch,
+        title: conversation.title,
+        lastPreview: conversation.lastPreview,
+        lastMode: conversation.lastMode,
+        turnCount: conversation.turnCount,
+        compactedSummary: parseCompactedSummary(conversation.compactedSummary),
+        lastActivityAt: conversation.lastActivityAt,
+        createdAt: conversation.createdAt,
+        turns: runs.map((run) => ({
+          runId: run.id,
+          mode: run.mode,
+          status: run.status,
+          userMessage: run.userMessage,
+          startedAt: run.startedAt,
+          endedAt: run.endedAt,
+          events: run.events.map(mapAgentEventDetailsRow),
+        })),
+      };
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
+      throw mapPrismaErrorToAppError(error);
+    }
+  }
+
+  public async updateConversationAfterRun(
+    input: UpdateAgentConversationAfterRunInput,
+    tx?: TransactionScope,
+  ): Promise<void> {
+    const client = resolvePrismaClient(this.prisma, tx);
+    try {
+      if (typeof client.agentConversation?.updateMany !== "function") {
+        return;
+      }
+      const data: Prisma.AgentConversationUpdateManyMutationInput = {
+        lastActivityAt: input.lastActivityAt,
+        updatedAt: input.lastActivityAt,
+      };
+      if (input.lastPreview !== undefined) {
+        data.lastPreview = clampConversationPreview(input.lastPreview);
+      }
+      if (input.lastMode !== undefined) {
+        data.lastMode = input.lastMode;
+      }
+      if (input.compactedSummary !== undefined && input.compactedSummary !== null) {
+        data.compactedSummary = input.compactedSummary as unknown as Prisma.InputJsonValue;
+      }
+
+      await client.agentConversation.updateMany({
+        where: {
+          workspaceId: input.workspaceId,
+          id: input.conversationId,
+        },
+        data,
+      });
+    } catch (error) {
+      if (isAppError(error)) {
+        throw error;
+      }
       throw mapPrismaErrorToAppError(error);
     }
   }
@@ -477,7 +969,12 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
         let supersededRunId: string | null = null;
         let parentOldContext: Readonly<Record<string, unknown>> | null = null;
         let parentStartedAt: Date | null = null;
+        let parentToSupersedeId: string | null = null;
+        let priorConversationTurns: readonly AgentConversationTurnRecord[] = [];
         let reapedRunIds: readonly string[] = [];
+        let resolvedConversationId: string | null = null;
+        let inheritedConversationIdFromParent: string | null = null;
+        let compactedMemory: AgentCompactedMemory | null = null;
 
         // Enforce canonical lock hierarchy (workspaces FOR SHARE before users) and verify
         // ACTIVE + expectedResetEpoch unconditionally for all run creations (MEDIUM-4 Cycle A / LOW-6).
@@ -557,7 +1054,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
 
         if (input.replyToRunId) {
           const lockedRows = await client.$queryRaw<LockedParentRunRow[]>`
-            SELECT id, user_id, status::text AS status, sanitized_context, started_at
+            SELECT id, user_id, conversation_id, status::text AS status, sanitized_context, started_at
             FROM agent_runs
             WHERE workspace_id = ${input.workspaceId}::uuid
               AND id = ${input.replyToRunId}::uuid
@@ -579,6 +1076,8 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
 
           parentOldContext = toRecordObject(parent.sanitized_context);
           parentStartedAt = parent.started_at;
+          parentToSupersedeId = input.replyToRunId;
+          inheritedConversationIdFromParent = parent.conversation_id ?? null;
           const recordedResetEpoch = parentOldContext.resetEpoch;
           // CP06-F07: Fail closed when recordedResetEpoch is missing, malformed, or mismatched.
           if (
@@ -592,17 +1091,154 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
                 "Workspace telah di-reset atau konteks epoch klarifikasi tidak valid. Mulai permintaan baru.",
             });
           }
+          priorConversationTurns = await this.loadConversationHistoryWithClient(
+            client,
+            input.workspaceId,
+            input.userId,
+            input.replyToRunId,
+            input.expectedResetEpoch,
+            6,
+          );
+        } else if (input.previousRunId) {
+          const lockedRows = await client.$queryRaw<LockedParentRunRow[]>`
+            SELECT id, user_id, conversation_id, status::text AS status, sanitized_context, started_at
+            FROM agent_runs
+            WHERE workspace_id = ${input.workspaceId}::uuid
+              AND id = ${input.previousRunId}::uuid
+            FOR UPDATE
+          `;
+          const prev = lockedRows[0];
+          if (!prev || prev.user_id !== input.userId) {
+            throw new AppError({
+              code: "NOT_FOUND",
+              message: "Riwayat percakapan sebelumnya tidak ditemukan pada workspace ini.",
+            });
+          }
+          const prevCtx = toRecordObject(prev.sanitized_context);
+          const recordedResetEpoch = prevCtx.resetEpoch;
+          // Enforce strict epoch fencing for ALL previousRunId links (COMPLETED & WAITING_CLARIFICATION).
+          if (
+            typeof recordedResetEpoch !== "string" ||
+            !/^\d+$/.test(recordedResetEpoch) ||
+            BigInt(recordedResetEpoch) !== input.expectedResetEpoch
+          ) {
+            throw new AppError({
+              code: "RESET_EPOCH_MISMATCH",
+              message:
+                "Workspace telah di-reset atau konteks epoch percakapan tidak valid. Mulai percakapan baru.",
+            });
+          }
+          inheritedConversationIdFromParent = prev.conversation_id ?? null;
+          if (prev.status === "WAITING_CLARIFICATION") {
+            parentOldContext = prevCtx;
+            parentStartedAt = prev.started_at;
+            parentToSupersedeId = input.previousRunId;
+          }
+          priorConversationTurns = await this.loadConversationHistoryWithClient(
+            client,
+            input.workspaceId,
+            input.userId,
+            input.previousRunId,
+            input.expectedResetEpoch,
+            6,
+          );
+        }
+
+        // Resolve or create persistent AgentConversation atomically when Prisma client supports it.
+        if (typeof client.agentConversation?.create === "function") {
+          const requestedConversationId =
+            input.conversationId ?? inheritedConversationIdFromParent ?? null;
+
+          if (requestedConversationId) {
+            const lockedConvs = await client.$queryRaw<LockedConversationRow[]>`
+              SELECT id, user_id, reset_epoch, compacted_summary
+              FROM agent_conversations
+              WHERE workspace_id = ${input.workspaceId}::uuid
+                AND id = ${requestedConversationId}::uuid
+              FOR UPDATE
+            `;
+            const existingConv = lockedConvs[0];
+            if (!existingConv || existingConv.user_id !== input.userId) {
+              throw new AppError({
+                code: "NOT_FOUND",
+                message: "Percakapan tidak ditemukan pada workspace ini.",
+              });
+            }
+            if (BigInt(existingConv.reset_epoch) !== input.expectedResetEpoch) {
+              throw new AppError({
+                code: "RESET_EPOCH_MISMATCH",
+                message:
+                  "Workspace telah di-reset. Percakapan lama tidak dapat dilanjutkan; mulai percakapan baru.",
+              });
+            }
+            if (
+              inheritedConversationIdFromParent &&
+              input.conversationId &&
+              inheritedConversationIdFromParent !== input.conversationId
+            ) {
+              throw new AppError({
+                code: "VALIDATION_ERROR",
+                message: "previousRunId tidak berasal dari percakapan yang sama.",
+              });
+            }
+
+            resolvedConversationId = existingConv.id;
+            compactedMemory = parseCompactedSummary(existingConv.compacted_summary);
+
+            await client.agentConversation.update({
+              where: { id: existingConv.id },
+              data: {
+                turnCount: { increment: 1 },
+                lastMode: input.mode,
+                lastActivityAt: input.now,
+                updatedAt: input.now,
+              },
+            });
+
+            // Always load recent healthy turns directly from the conversation so mixed FIXED /
+            // post-failure runs never drop earlier thread history (Finding #5).
+            priorConversationTurns = await this.loadConversationTurnsByConversationIdWithClient(
+              client,
+              input.workspaceId,
+              input.userId,
+              existingConv.id,
+              input.expectedResetEpoch,
+              8,
+            );
+          } else {
+            const createdConv = await client.agentConversation.create({
+              data: {
+                workspaceId: input.workspaceId,
+                userId: input.userId,
+                resetEpoch: input.expectedResetEpoch,
+                title: deriveConversationTitle(input.conversationTitle ?? input.userMessage),
+                lastPreview: clampConversationPreview(input.userMessage),
+                lastMode: input.mode,
+                turnCount: 1,
+                compactedSummary: {} as Prisma.InputJsonValue,
+                lastActivityAt: input.now,
+                createdAt: input.now,
+                updatedAt: input.now,
+              },
+              select: { id: true },
+            });
+            resolvedConversationId = createdConv.id;
+          }
         }
 
         const createdRun = await client.agentRun.create({
           data: {
             workspaceId: input.workspaceId,
             userId: input.userId,
+            ...(resolvedConversationId ? { conversationId: resolvedConversationId } : {}),
             mode: input.mode,
             userMessage: input.userMessage ?? null,
             modelId: input.modelId ?? null,
             promptVersion: input.promptVersion,
-            sanitizedContext: input.sanitizedContext as Prisma.InputJsonValue,
+            sanitizedContext: {
+              ...input.sanitizedContext,
+              ...(resolvedConversationId ? { conversationId: resolvedConversationId } : {}),
+            } as Prisma.InputJsonValue,
             toolCalls: [],
             status: "QUEUED",
             startedAt: input.now,
@@ -610,7 +1246,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
           },
         });
 
-        if (input.replyToRunId && parentOldContext !== null) {
+        if (parentToSupersedeId && parentOldContext !== null) {
           const safeEndedAt =
             parentStartedAt && input.now.getTime() < parentStartedAt.getTime()
               ? parentStartedAt
@@ -623,7 +1259,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
           const updatedParent = await client.agentRun.updateMany({
             where: {
               workspaceId: input.workspaceId,
-              id: input.replyToRunId,
+              id: parentToSupersedeId,
               status: "WAITING_CLARIFICATION",
             },
             data: {
@@ -638,7 +1274,7 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
               message: "Run klarifikasi sebelumnya sudah diselesaikan oleh permintaan lain.",
             });
           }
-          supersededRunId = input.replyToRunId;
+          supersededRunId = parentToSupersedeId;
         }
 
         const createdEvent = await client.agentEvent.create({
@@ -655,9 +1291,12 @@ export class PrismaAgentRunRepository implements AgentRunRepository, AgentRunPer
         return {
           run: mapAgentRunDetailsRow(createdRun),
           initialEvent: mapAgentEventDetailsRow(createdEvent),
+          conversationId: resolvedConversationId,
+          compactedMemory,
           supersededRunId,
           reapedRunIds,
           parentClarificationContext: parentOldContext,
+          priorConversationTurns,
         };
       });
     } catch (error) {

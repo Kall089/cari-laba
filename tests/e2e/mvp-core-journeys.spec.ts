@@ -128,7 +128,14 @@ test.describe("CariLaba MVP Inti — End-to-End & Accessibility Journeys (§13.3
     await page.waitForURL("**/toko");
     await expect(page.getByRole("heading", { level: 1, name: "Toko" })).toBeVisible();
     await expect(page.getByText("Simulator", { exact: true }).first()).toBeVisible();
-    await expect(page.getByRole("row", { name: /Mengubah stok/ })).toContainText("Belum bisa");
+    await expect(page.getByRole("row", { name: /Membaca daftar produk/ })).toBeVisible();
+    await expect(
+      page.getByRole("row", { name: /Mengubah harga setelah Anda setujui/ }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("row", { name: /Mengubah stok|Membaca stok|Membaca pesanan/ }),
+    ).toHaveCount(0);
+    await expect(page.getByText("Belum bisa")).toHaveCount(0);
     await page.getByRole("button", { name: "Ambil data terbaru" }).click();
     await expect(page.getByRole("status").first()).toContainText(/Data terbaru sudah diambil/);
     await setFaultMode(page, "FAIL_BEFORE_WRITE");

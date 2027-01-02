@@ -6,11 +6,14 @@ import {
   AGENT_RUN_RATE_LIMIT_MAX_REQUESTS,
   AGENT_RUN_RATE_LIMIT_WINDOW_MS,
   AGENT_RUN_STALE_ACTIVE_THRESHOLD_MS,
+  agentConversationIdParamSchema,
+  agentConversationStateSchema,
   agentRunIdParamSchema,
   AppError,
   assertOwnerRole,
   assertWorkspaceActiveForMutation,
   createAgentRunRequestSchema,
+  DEFAULT_AGENT_CONVERSATIONS_LIMIT,
   DEFAULT_AGENT_EVENTS_PAGE_LIMIT,
   DEFAULT_GEMINI_BILLING_PROJECT,
   FIXED_WORKFLOW_PROMPT_VERSION,
@@ -19,6 +22,7 @@ import {
   GEMINI_MONTHLY_EARLY_WARNING_MICROUSD,
   GEMINI_MONTHLY_HARD_STOP_MICROUSD,
   isGeminiConsentActive,
+  MAX_AGENT_CONVERSATIONS_LIMIT,
   MAX_AGENT_EVENTS_PAGE_LIMIT,
   PINNED_GEMINI_MODEL_ID,
   toAppError,
@@ -26,6 +30,9 @@ import {
   type AgentActivityReadPort,
   type AgentBudgetLedgerPort,
   type AgentCatalogReadPort,
+  type AgentCompactedMemory,
+  type AgentConversationDetailDto,
+  type AgentConversationTurnRecord,
   type AgentCostConfigReadPort,
   type AgentGeminiGatewayPort,
   type AgentProposalReadPort,
@@ -38,6 +45,8 @@ import {
   type CreateAgentRunRequest,
   type CreateAgentRunResponseDto,
   type GeminiConsentPersistencePort,
+  type ListAgentConversationsQuery,
+  type ListAgentConversationsResponseDto,
   type ListAgentRunEventsQuery,
   type ListAgentRunEventsResponseDto,
   type MvpToolName,
@@ -45,6 +54,7 @@ import {
   type UnitOfWork,
 } from "@carilaba/domain";
 
+import { updateCompactedConversationMemory } from "./gemini/context-budget";
 import { requiresOutboundGeminiCall } from "./gemini/context-builder";
 import { sanitizeUserMessageForStorage } from "./validator/templates-and-grounding";
 import {
@@ -317,8 +327,12 @@ export class AgentRunManager {
             : "agent_local_fastpath"
           : (request.workflow?.type ?? "local_router"),
       correlationId: options.correlationId,
+      ...(request.conversationId ? { conversationId: request.conversationId } : {}),
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
+      ...(request.previousRunId ? { previousRunId: request.previousRunId } : {}),
     };
+
+    const sanitizedUserMessage = sanitizeUserMessageForStorage(request.message);
 
     // CP06-F01 & PHD-09: Stale reaping, global per-user active cap (max 2), live workspace check,
     // replyToRunId supersede, QUEUED run + seq=1 event, AND daily paid-run slot consumption execute
@@ -333,7 +347,9 @@ export class AgentRunManager {
             request.mode === "AGENT" && agentRequiresLlm && this.geminiGateway
               ? this.geminiGateway.modelId
               : null,
-          userMessage: sanitizeUserMessageForStorage(request.message),
+          userMessage: sanitizedUserMessage,
+          conversationId: request.conversationId,
+          conversationTitle: sanitizedUserMessage,
           promptVersion:
             request.mode === "AGENT" ? AGENT_MODE_PROMPT_VERSION : FIXED_WORKFLOW_PROMPT_VERSION,
           sanitizedContext,
@@ -348,6 +364,7 @@ export class AgentRunManager {
                 : "Permintaan diterima dan masuk antrean alur terpandu.",
           },
           replyToRunId: request.workflow?.replyToRunId,
+          previousRunId: request.previousRunId,
           expectedResetEpoch: actor.resetEpoch,
           maxActiveRunsPerUser: AGENT_RUN_MAX_CONCURRENT_ACTIVE,
           staleActiveThresholdMs: this.staleActiveThresholdMs,
@@ -404,6 +421,12 @@ export class AgentRunManager {
       return run;
     });
 
+    const resolvedConversationId = created.conversationId ?? created.run.conversationId ?? null;
+    const effectiveSanitizedContext: Record<string, unknown> = {
+      ...sanitizedContext,
+      ...(resolvedConversationId ? { conversationId: resolvedConversationId } : {}),
+    };
+
     // Post-commit best-effort async dispatch (`DG-CORE-07-E`).
     let responseStatus = created.run.status;
     try {
@@ -413,8 +436,11 @@ export class AgentRunManager {
           created.run.id,
           request,
           options.correlationId,
-          sanitizedContext,
+          effectiveSanitizedContext,
           created.parentClarificationContext ?? null,
+          created.priorConversationTurns ?? [],
+          resolvedConversationId,
+          created.compactedMemory ?? null,
         );
       });
     } catch {
@@ -474,6 +500,7 @@ export class AgentRunManager {
 
     return {
       runId: created.run.id,
+      ...(resolvedConversationId ? { conversationId: resolvedConversationId } : {}),
       status: responseStatus,
     };
   }
@@ -487,9 +514,14 @@ export class AgentRunManager {
       resetEpoch: actor.resetEpoch.toString(10),
       workflowType: request.workflow?.type ?? "local_router",
       correlationId,
+      ...(request.conversationId ? { conversationId: request.conversationId } : {}),
       ...(request.workflow?.replyToRunId ? { replyToRunId: request.workflow.replyToRunId } : {}),
+      ...(request.previousRunId ? { previousRunId: request.previousRunId } : {}),
     },
     priorClarificationContext: Readonly<Record<string, unknown>> | null = null,
+    priorConversationTurns: readonly AgentConversationTurnRecord[] = [],
+    conversationId: string | null = null,
+    persistedCompactedMemory: AgentCompactedMemory | null = null,
   ): Promise<void> {
     const startedAt = this.now();
     const claimed = await this.runRepo.claimQueuedRun(actor.workspaceId, runId, startedAt);
@@ -503,6 +535,18 @@ export class AgentRunManager {
       readonly at: string;
     }> = [];
     let latestAgentTelemetry: AgentWorkflowUsageTelemetry | null = null;
+    let latestAssistantPreview: string | null = null;
+    const capturePreviewFromEvent = (
+      payload: Parameters<AgentRunPersistencePort["appendEvent"]>[2],
+    ) => {
+      if (payload.type === "response_summary") {
+        latestAssistantPreview = payload.body || payload.title;
+      } else if (payload.type === "clarification") {
+        latestAssistantPreview = payload.question;
+      } else if (payload.type === "proposal_ref") {
+        latestAssistantPreview = `Draf proposal untuk ${payload.itemCount} listing siap ditinjau`;
+      }
+    };
     const buildPersistedRunUsage = (
       endedAt: Date,
       finalStatus: string,
@@ -590,6 +634,8 @@ export class AgentRunManager {
                 runId,
                 request,
                 priorClarificationContext,
+                priorConversationTurns,
+                persistedCompactedMemory,
                 correlationId,
                 gateway: this.geminiGateway,
                 budgetLedger: this.budgetLedgerPort,
@@ -606,6 +652,7 @@ export class AgentRunManager {
                 earlyWarningMicroUsd: this.monthlyEarlyWarningMicroUsd,
                 emitEvent: async (payload) => {
                   checkDeadline();
+                  capturePreviewFromEvent(payload);
                   await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
                 },
                 recordToolCall: (toolName, status) => {
@@ -634,6 +681,7 @@ export class AgentRunManager {
               proposalCreationPort: this.proposalCreationPort,
               emitEvent: async (payload) => {
                 checkDeadline();
+                capturePreviewFromEvent(payload);
                 await this.runRepo.appendEvent(actor.workspaceId, runId, payload);
               },
               recordToolCall: (toolName, status) => {
@@ -655,11 +703,16 @@ export class AgentRunManager {
       const persistedUsage = buildPersistedRunUsage(safeEndedAt, outcome.finalStatus);
 
       let transitioned: boolean;
+      const conversationStatePatch =
+        "conversationState" in outcome && outcome.conversationState
+          ? { conversationState: outcome.conversationState }
+          : {};
       if (outcome.finalStatus === "WAITING_CLARIFICATION") {
         // CP06-F07: Preserve prior sanitizedContext and pin trusted resetEpoch separately.
         const mergedContext: Record<string, unknown> = {
           ...initialSanitizedContext,
           ...(outcome.clarificationContext ?? {}),
+          ...conversationStatePatch,
           resetEpoch: actor.resetEpoch.toString(10),
         };
         transitioned = await this.runRepo.transitionRunStatus({
@@ -675,6 +728,14 @@ export class AgentRunManager {
           usage: persistedUsage.usage,
         });
       } else {
+        const mergedContext: Record<string, unknown> | undefined =
+          "conversationState" in outcome && outcome.conversationState
+            ? {
+                ...initialSanitizedContext,
+                ...conversationStatePatch,
+                resetEpoch: actor.resetEpoch.toString(10),
+              }
+            : undefined;
         transitioned = await this.runRepo.transitionRunStatus({
           workspaceId: actor.workspaceId,
           runId,
@@ -682,6 +743,7 @@ export class AgentRunManager {
           toStatus: "COMPLETED",
           endedAt: safeEndedAt,
           toolCallRecords,
+          ...(mergedContext ? { sanitizedContext: mergedContext } : {}),
           inputTokens: persistedUsage.inputTokens,
           outputTokens: persistedUsage.outputTokens,
           usage: persistedUsage.usage,
@@ -692,6 +754,39 @@ export class AgentRunManager {
 
       // CP06-F03: Emit completion audit log ONLY when CAS actually won the lifecycle transition.
       if (transitioned) {
+        if (conversationId && this.runRepo.updateConversationAfterRun) {
+          const parsedOutcomeState =
+            "conversationState" in outcome
+              ? agentConversationStateSchema.safeParse(outcome.conversationState)
+              : null;
+          const outcomeState = parsedOutcomeState?.success ? parsedOutcomeState.data : null;
+          const previewText =
+            outcomeState?.lastSummaryExcerpt ??
+            latestAssistantPreview ??
+            (outcome.finalStatus === "WAITING_CLARIFICATION"
+              ? "Menunggu klarifikasi Anda"
+              : "Analisis selesai");
+          const updatedMemory = updateCompactedConversationMemory({
+            existing: persistedCompactedMemory,
+            userMessage: sanitizeUserMessageForStorage(request.message),
+            assistantTitle: null,
+            assistantSummary: previewText,
+            conversationState: outcomeState,
+            executedTools: toolCallRecords.map((t) => t.toolName),
+            now: safeEndedAt,
+          });
+          await this.runRepo
+            .updateConversationAfterRun({
+              workspaceId: actor.workspaceId,
+              conversationId,
+              lastPreview: previewText,
+              lastMode: request.mode,
+              compactedSummary: updatedMemory,
+              lastActivityAt: safeEndedAt,
+            })
+            .catch(() => undefined);
+        }
+
         await this.auditLogRepo
           .append({
             workspaceId: actor.workspaceId,
@@ -798,6 +893,18 @@ export class AgentRunManager {
       finalized = true;
 
       if (failResult.transitioned) {
+        if (conversationId && this.runRepo.updateConversationAfterRun) {
+          await this.runRepo
+            .updateConversationAfterRun({
+              workspaceId: actor.workspaceId,
+              conversationId,
+              lastPreview: clampErrorEventMessage(appError.message),
+              lastMode: request.mode,
+              lastActivityAt: safeEndedAt,
+            })
+            .catch(() => undefined);
+        }
+
         await this.auditLogRepo
           .append({
             workspaceId: actor.workspaceId,
@@ -865,7 +972,7 @@ export class AgentRunManager {
     }
 
     const run = await this.runRepo.findRunById(actor.workspaceId, parsedRunId.data);
-    if (!run) {
+    if (!run || (run.userId !== null && run.userId !== actor.userId)) {
       throw new AppError({
         code: "NOT_FOUND",
         message: "Agent run tidak ditemukan.",
@@ -887,6 +994,9 @@ export class AgentRunManager {
 
     return {
       runId: run.id,
+      ...(run.conversationId !== undefined ? { conversationId: run.conversationId } : {}),
+      ...(run.userMessage !== undefined ? { userMessage: run.userMessage } : {}),
+      mode: run.mode,
       status: run.status,
       events: slice.events.map((evt) => ({
         eventId: evt.eventId,
@@ -899,6 +1009,108 @@ export class AgentRunManager {
       })),
       nextSeq: slice.nextSeq,
       hasMore: slice.hasMore,
+    };
+  }
+
+  public async listConversations(
+    actor: ActorContext,
+    query: ListAgentConversationsQuery,
+  ): Promise<ListAgentConversationsResponseDto> {
+    assertOwnerRole(actor);
+
+    if (!this.runRepo.listConversations) {
+      return { items: [], nextCursor: null, hasMore: false };
+    }
+
+    const safeLimit =
+      Number.isSafeInteger(query.limit) && query.limit >= 1
+        ? Math.min(query.limit, MAX_AGENT_CONVERSATIONS_LIMIT)
+        : DEFAULT_AGENT_CONVERSATIONS_LIMIT;
+
+    const page = await this.runRepo.listConversations(
+      actor.workspaceId,
+      actor.userId,
+      actor.resetEpoch,
+      safeLimit,
+      query.cursor,
+    );
+
+    return {
+      items: page.items.map((item) => ({
+        conversationId: item.id,
+        title: item.title,
+        lastPreview: item.lastPreview,
+        lastMode: item.lastMode,
+        turnCount: item.turnCount,
+        lastActivityAt: item.lastActivityAt.toISOString(),
+        createdAt: item.createdAt.toISOString(),
+      })),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  }
+
+  public async getConversationDetail(
+    actor: ActorContext,
+    rawConversationId: string,
+  ): Promise<AgentConversationDetailDto> {
+    assertOwnerRole(actor);
+
+    const parsedId = agentConversationIdParamSchema.safeParse(rawConversationId);
+    if (!parsedId.success) {
+      throw new AppError({
+        code: "VALIDATION_ERROR",
+        message: "ID percakapan tidak valid.",
+        details: [{ field: "id", issue: "invalid_uuid" }],
+      });
+    }
+
+    if (!this.runRepo.getConversationWithTurns) {
+      throw new AppError({
+        code: "NOT_FOUND",
+        message: "Percakapan tidak ditemukan.",
+      });
+    }
+
+    const detail = await this.runRepo.getConversationWithTurns(
+      actor.workspaceId,
+      actor.userId,
+      parsedId.data,
+      actor.resetEpoch,
+    );
+
+    if (!detail) {
+      throw new AppError({
+        code: "NOT_FOUND",
+        message: "Percakapan tidak ditemukan.",
+      });
+    }
+
+    return {
+      conversationId: detail.id,
+      title: detail.title,
+      lastPreview: detail.lastPreview,
+      lastMode: detail.lastMode,
+      turnCount: detail.turnCount,
+      lastActivityAt: detail.lastActivityAt.toISOString(),
+      createdAt: detail.createdAt.toISOString(),
+      turns: detail.turns.map((turn) => ({
+        runId: turn.runId,
+        mode: turn.mode,
+        status: turn.status,
+        userMessage: turn.userMessage,
+        startedAt: turn.startedAt.toISOString(),
+        endedAt: turn.endedAt ? turn.endedAt.toISOString() : null,
+        events: turn.events.map((evt) => ({
+          eventId: evt.eventId,
+          runId: evt.runId,
+          seq: evt.seq,
+          type: evt.type,
+          schemaVersion: evt.schemaVersion,
+          payload: evt.payload,
+          createdAt: evt.createdAt.toISOString(),
+        })),
+      })),
     };
   }
 }

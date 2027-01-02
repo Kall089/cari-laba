@@ -66,6 +66,8 @@ describe("CORE-15 End-to-End Security Hardening Audit (EV-02 / EV-12)", () => {
 
     const expectedRoutes = [
       "activity/route.ts",
+      "agent/conversations/[id]/route.ts",
+      "agent/conversations/route.ts",
       "agent/runs/[id]/events/route.ts",
       "agent/runs/route.ts",
       "auth/login/route.ts",

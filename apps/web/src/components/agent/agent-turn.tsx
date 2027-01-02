@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 
+import { AgentMarkdown } from "@/components/agent/agent-markdown";
 import { AgentStepList } from "@/components/agent/agent-step-list";
 import { OwnerAvatar } from "@/components/ui/owner-avatar";
 import { BrandMark, cx } from "@/components/ui/primitives";
@@ -117,11 +118,12 @@ export function AgentTurn({
               </h2>
               {aside}
             </div>
-            {detail && (
-              <p className="mt-1 text-[15px] leading-[22px] whitespace-pre-line text-text-secondary">
-                {detail}
-              </p>
-            )}
+            {detail &&
+              (typeof detail === "string" ? (
+                <AgentMarkdown content={detail} className="mt-1.5" />
+              ) : (
+                <div className="mt-1 text-[15px] leading-[22px] text-text-secondary">{detail}</div>
+              ))}
             {children}
           </div>
           {footer && (

@@ -41,7 +41,7 @@ import { rankListings } from "@/lib/ui/catalog";
 import { formatRatePercent, LOW_MARGIN_RATE, TARGET_MARGIN_RATE } from "@/lib/ui/format";
 import { useAgentData, type AgentData } from "@/lib/ui/use-agent-data";
 import { isRunActive, useAgentRuns, type AgentTurnData } from "@/lib/ui/use-agent-runs";
-import { useRecentRuns } from "@/lib/ui/use-recent-runs";
+import { useAgentConversations } from "@/lib/ui/use-recent-runs";
 
 interface AgentError {
   readonly title: string;
@@ -63,9 +63,9 @@ const AI_ERRORS: Partial<Record<string, AgentError>> = {
     fallback: true,
   },
   BUDGET_LIMIT: {
-    title: "Jatah AI sudah habis",
-    text: "Untung tetap bisa dicek dengan hitungan CariLaba.",
-    fallback: true,
+    title: "Batas pemrosesan AI tercapai",
+    text: "Riwayat percakapan Anda tetap tersimpan utuh. Anda bisa coba lagi dengan pertanyaan yang lebih spesifik atau lanjutkan nanti.",
+    fallback: false,
   },
 };
 
@@ -111,6 +111,7 @@ function readSources({ summary, connections, products }: AgentData): AgentSource
 
 function AgentPageContent() {
   const searchParams = useSearchParams();
+  const urlConversationId = searchParams.get("conversationId");
   const urlRunId = searchParams.get("runId");
   const startsProposal = searchParams.get("workflow") === "margin_review";
   const requestedProductId = searchParams.get("productId");
@@ -119,11 +120,22 @@ function AgentPageContent() {
   const { session, refreshSession } = useSession();
   const consentGranted = session?.membership.geminiConsent.granted ?? false;
 
-  const { turns, lostReason, add, open, reconnect } = useAgentRuns(urlRunId);
+  const {
+    conversationId,
+    loadingConversation,
+    turns,
+    lostReason,
+    add,
+    open,
+    openConversation: loadConversationById,
+    reconnect,
+  } = useAgentRuns(urlConversationId, urlRunId);
   const lastTurn = turns.at(-1);
-  const working = lastTurn !== undefined && lostReason === null && isRunActive(lastTurn.status);
+  const working =
+    (lastTurn !== undefined && lostReason === null && isRunActive(lastTurn.status)) ||
+    loadingConversation;
   const { data, listings, loading } = useAgentData(session?.workspace.resetEpoch);
-  const recent = useRecentRuns(session?.workspace.resetEpoch);
+  const conversations = useAgentConversations(session?.workspace.resetEpoch);
 
   const [message, setMessage] = useState("");
   const [targetMargin, setTargetMargin] = useState<string>(TARGET_MARGIN_RATE);
@@ -137,33 +149,82 @@ function AgentPageContent() {
   const lastTurnRef = useRef<HTMLDivElement>(null);
   const autoStartedRef = useRef(false);
   const openedRunRef = useRef(urlRunId);
+  const seenResetEpochRef = useRef<number | undefined>(session?.workspace.resetEpoch);
+  /** Generation counter incremented on explicit conversation switch or workspace reset to prevent stale in-flight submitRun race (Finding #9). */
+  const conversationNavGenRef = useRef(0);
+
+  // Bersihkan percakapan lama bila workspace mengalami resetEpoch baru agar conversationId/previousRunId
+  // lintas epoch tidak pernah terkirim ulang (Finding #3).
+  useEffect(() => {
+    const epoch = session?.workspace.resetEpoch;
+    if (epoch === undefined) return;
+    if (seenResetEpochRef.current !== undefined && seenResetEpochRef.current !== epoch) {
+      conversationNavGenRef.current += 1;
+      loadConversationById(null);
+      setHeldQuestion(null);
+      setError(null);
+      window.history.replaceState(null, "", "/agent");
+    }
+    seenResetEpochRef.current = epoch;
+  }, [session?.workspace.resetEpoch, loadConversationById]);
 
   // Tombol kembali dan tautan dari halaman lain bisa meminta percakapan yang berbeda.
-  const [seenRunId, setSeenRunId] = useState(urlRunId);
-  if (urlRunId !== seenRunId) {
-    setSeenRunId(urlRunId);
-    if (urlRunId !== (lastTurn?.runId ?? null)) open(urlRunId);
+  const [seenUrlKey, setSeenUrlKey] = useState(`${urlConversationId ?? ""}|${urlRunId ?? ""}`);
+  const currentUrlKey = `${urlConversationId ?? ""}|${urlRunId ?? ""}`;
+  if (currentUrlKey !== seenUrlKey) {
+    setSeenUrlKey(currentUrlKey);
+    if (urlConversationId && urlConversationId !== conversationId) {
+      loadConversationById(urlConversationId);
+    } else if (!urlConversationId && urlRunId && urlRunId !== (lastTurn?.runId ?? null)) {
+      open(urlRunId);
+    } else if (!urlConversationId && !urlRunId) {
+      loadConversationById(null);
+    }
   }
 
   async function submitRun(request: CreateAgentRunRequest) {
+    const requestNavGen = conversationNavGenRef.current;
     setSubmitting(true);
     setHeldQuestion(null);
     setError(null);
+    const enrichedRequest: CreateAgentRunRequest =
+      conversationId && !request.conversationId ? { ...request, conversationId } : request;
     try {
-      const accepted = await apiPost<CreateAgentRunResponseDto>("/api/agent/runs", request, {
-        idempotencyKey: generateClientUuid(),
-      });
-      add({
-        runId: accepted.runId,
-        request,
-        sentAt: new Date().toISOString(),
-        status: accepted.status,
-        events: [],
-      });
-      if (request.mode === "AGENT") setMessage("");
-      // Memuat ulang halaman tetap membuka percakapan yang sama.
-      window.history.replaceState(null, "", `/agent?runId=${accepted.runId}`);
+      const accepted = await apiPost<CreateAgentRunResponseDto>(
+        "/api/agent/runs",
+        enrichedRequest,
+        {
+          idempotencyKey: generateClientUuid(),
+        },
+      );
+      window.dispatchEvent(new Event("carilaba:conversations-changed"));
+      // If user switched conversations while POST was in-flight, do not overwrite active view (Finding #9).
+      if (conversationNavGenRef.current !== requestNavGen) {
+        return;
+      }
+      const nextConvId = accepted.conversationId ?? conversationId ?? null;
+      if (nextConvId) {
+        window.history.replaceState(null, "", `/agent?conversationId=${nextConvId}`);
+      } else {
+        window.history.replaceState(null, "", `/agent?runId=${accepted.runId}`);
+      }
+      add(
+        {
+          runId: accepted.runId,
+          request: enrichedRequest,
+          userMessage: enrichedRequest.message,
+          mode: enrichedRequest.mode,
+          sentAt: new Date().toISOString(),
+          status: accepted.status,
+          events: [],
+        },
+        nextConvId,
+      );
+      if (enrichedRequest.mode === "AGENT") setMessage("");
     } catch (err) {
+      if (conversationNavGenRef.current !== requestNavGen) {
+        return;
+      }
       if (err instanceof ApiClientError && err.code === "CONSENT_REQUIRED") {
         setHeldQuestion(request.message);
         return;
@@ -173,7 +234,7 @@ function AgentPageContent() {
           ? (AI_ERRORS[err.code] ?? {
               title: "Agent belum bisa mulai",
               text: err.message,
-              fallback: err.code === "RATE_LIMITED" && request.mode === "AGENT",
+              fallback: false,
             })
           : {
               title: "Agent belum bisa mulai",
@@ -226,8 +287,27 @@ function AgentPageContent() {
     onPropose: () => takeNextStep("PROPOSE", LOW_MARGIN_SCOPE),
   };
 
+  /** Hanya kirim previousRunId bila giliran terakhir sehat dan sudah selesai/menunggu klarifikasi. */
+  const eligiblePreviousRunId =
+    lastTurn &&
+    lostReason === null &&
+    (lastTurn.status === "COMPLETED" || lastTurn.status === "WAITING_CLARIFICATION")
+      ? lastTurn.runId
+      : undefined;
+
   function answerClarification(turn: AgentTurnData, option: AgentClarificationOption) {
     const previous = turn.request?.workflow;
+    // Hanya teruskan sebagai AGENT bila run klarifikasi aslinya memang AGENT (Finding #4).
+    // Klarifikasi FIXED yang dibuka ulang setelah reload tetap harus bertahan di mode FIXED.
+    const resolvedRunMode = turn.request?.mode ?? turn.mode;
+    if (resolvedRunMode === "AGENT") {
+      void submitRun({
+        message: `Saya pilih: ${option.label}`,
+        mode: "AGENT",
+        previousRunId: turn.runId,
+      });
+      return;
+    }
     const action = previous?.action ?? "ANALYSIS_ONLY";
     void submitRun({
       message: `Saya pilih: ${option.label}`,
@@ -249,7 +329,11 @@ function AgentPageContent() {
     const question = message.trim();
     setError(null);
     if (consentGranted) {
-      void submitRun({ message: question, mode: "AGENT" });
+      void submitRun({
+        message: question,
+        mode: "AGENT",
+        ...(eligiblePreviousRunId ? { previousRunId: eligiblePreviousRunId } : {}),
+      });
     } else {
       setHeldQuestion(question);
       setMessage("");
@@ -268,7 +352,13 @@ function AgentPageContent() {
       await apiPost<UpdateGeminiConsentResponseDto>("/api/consent", { gemini: granted });
       await refreshSession();
       setDialog(null);
-      if (granted && heldQuestion) await submitRun({ message: heldQuestion, mode: "AGENT" });
+      if (granted && heldQuestion) {
+        await submitRun({
+          message: heldQuestion,
+          mode: "AGENT",
+          ...(eligiblePreviousRunId ? { previousRunId: eligiblePreviousRunId } : {}),
+        });
+      }
     } catch (err) {
       setDialog(null);
       setError({
@@ -281,12 +371,17 @@ function AgentPageContent() {
     }
   }
 
-  function openConversation(runId: string | null) {
+  function openConversation(nextConversationId: string | null) {
+    conversationNavGenRef.current += 1;
     setDialog(null);
     setError(null);
     setHeldQuestion(null);
-    open(runId);
-    window.history.pushState(null, "", runId ? `/agent?runId=${runId}` : "/agent");
+    loadConversationById(nextConversationId);
+    window.history.pushState(
+      null,
+      "",
+      nextConversationId ? `/agent?conversationId=${nextConversationId}` : "/agent",
+    );
   }
 
   // Dari Beranda atau rincian produk tugasnya langsung berjalan, tanpa memilih dua kali.
@@ -333,7 +428,7 @@ function AgentPageContent() {
     }
   }, [lastRunId]);
 
-  const inConversation = lastTurn !== undefined || heldQuestion !== null;
+  const inConversation = turns.length > 0 || heldQuestion !== null || loadingConversation;
   const waitingAnswer = heldQuestion !== null || lastTurn?.status === "WAITING_CLARIFICATION";
   const state: AgentState = working ? "working" : waitingAnswer ? "asking" : "ready";
   const consentBusy = savingConsent || submitting;
@@ -344,9 +439,9 @@ function AgentPageContent() {
     consentBusy,
     onToggleConsent: () => setDialog(consentGranted ? "revoke" : "allow"),
     sources: data && readSources(data),
-    recent,
-    currentRunId: lastRunId ?? null,
-    onOpenRun: openConversation,
+    conversations,
+    currentConversationId: conversationId,
+    onOpenConversation: openConversation,
   } satisfies ComponentProps<typeof AgentPanel>;
 
   return (
@@ -387,6 +482,9 @@ function AgentPageContent() {
           className="flex flex-1 flex-col focus-visible:-outline-offset-3 md:overflow-y-auto md:overscroll-contain"
         >
           <div className="mx-auto flex w-full max-w-[808px] flex-1 flex-col space-y-5 py-5 md:px-6">
+            {loadingConversation && turns.length === 0 && (
+              <SkeletonRows rows={3} label="Memuat riwayat percakapan..." className="h-24" />
+            )}
             {turns.map((turn, index) => {
               const isLast = index === turns.length - 1 && heldQuestion === null;
               return (
@@ -458,8 +556,8 @@ function AgentPageContent() {
                   : working
                     ? "Tunggu Agent selesai dulu"
                     : inConversation
-                      ? "Tanya hal lain"
-                      : "Tanya soal harga atau untung"
+                      ? "Tanya lanjutan atau topik bisnis lain..."
+                      : "Tanya apa saja soal produk, margin, toko, atau simulasi harga..."
               }
               locked={heldQuestion !== null || working}
               sending={submitting}

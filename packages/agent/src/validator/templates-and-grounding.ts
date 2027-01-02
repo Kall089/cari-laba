@@ -1,7 +1,9 @@
 import {
   AGENT_EVENT_SCHEMA_VERSION,
+  agentResponseBlockSchema,
   AppError,
   DECIMAL_RATE_SCALE_FACTOR,
+  type AgentResponseBlock,
   type AgentResponseSummaryEventPayload,
   type AgentSummaryTemplateId,
   type DecimalRate,
@@ -51,7 +53,10 @@ export function untrustedLabel(text: string): GroundedTextSegment {
 }
 
 export const MAX_CLARIFICATION_LABEL_LENGTH = 240;
+/** Strict 4000-char bound preserved for FIXED workflow templates (`CP08-F05`). */
 export const MAX_SUMMARY_BODY_LENGTH = 4000;
+/** Expanded bound for AGENT deep financial consultations (450–800 words + Markdown). */
+export const MAX_AGENT_DEEP_SUMMARY_BODY_LENGTH = 6500;
 
 /**
  * Removes control characters and collapses embedded newlines in untrusted display text
@@ -244,6 +249,21 @@ export class TrustedNumberRegistry {
     this.allowedTokens.add(normalizedZero);
     const trimmed = normalizedZero.replace(/\.0+$/, "");
     this.allowedTokens.add(trimmed === "-0" ? "0" : trimmed);
+
+    // Also register exact 2-decimal percentage representation from DecimalRate (scale 10^6)
+    // so e.g. "0.1364" matches both "13,6%" and "13,64%" without ever loosening sign or precision.
+    const negative = rate.scaled < 0n;
+    const absScaled = negative ? -rate.scaled : rate.scaled;
+    const divisor2 = DECIMAL_RATE_SCALE_FACTOR / 10_000n; // 100n
+    const hundredths = (absScaled + divisor2 / 2n) / divisor2;
+    const whole2 = hundredths / 100n;
+    const frac2 = hundredths % 100n;
+    const sign2 = negative && hundredths !== 0n ? "-" : "";
+    const exact2 =
+      frac2 === 0n
+        ? `${sign2}${whole2.toString(10)}`
+        : `${sign2}${whole2.toString(10)}.${frac2.toString(10).padStart(2, "0").replace(/0+$/, "")}`;
+    this.allowedTokens.add(exact2 === "-0" ? "0" : exact2);
   }
 
   public hasNormalizedToken(normalized: string): boolean {
@@ -261,6 +281,7 @@ const ISO_TIMESTAMP_REGEX = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[
 const DATE_ONLY_REGEX = /\b(\d{4}-\d{2}-\d{2})\b/g;
 const WORKFLOW_CODE_REGEX = /\bCORE-\d+\b/gi;
 const MARKDOWN_BULLET_PREFIX_REGEX = /(^|\n)[ \t]*-[ \t]+/g;
+const MARKDOWN_ORDERED_LIST_PREFIX_REGEX = /(^|\n)[ \t]*\d{1,2}[.)][ \t]+/g;
 const NUMERIC_TOKEN_REGEX =
   /(?:\(\s*Rp\s*\d{1,3}(?:\.\d{3})+\s*\)|\(\s*Rp\s*\d+\s*\)|[+-]\s*Rp\s*\d{1,3}(?:\.\d{3})+|[+-]\s*Rp\s*\d+|Rp\s*\d{1,3}(?:\.\d{3})+|Rp\s*\d+|[+-]?\d+(?:[.,]\d+)?\s*(?:rb|ribu|jt|juta)\b|[+-]?\d{1,3}(?:\.\d{3})+(?!\d)|[+-]?\d+(?:[.,]\d+)?%?)/gi;
 
@@ -329,6 +350,7 @@ export function validateNumberGrounding(
   for (const text of texts) {
     const cleaned = text
       .replace(MARKDOWN_BULLET_PREFIX_REGEX, "$1 ")
+      .replace(MARKDOWN_ORDERED_LIST_PREFIX_REGEX, "$1 ")
       .replace(UUID_REGEX, " ")
       .replace(ISO_TIMESTAMP_REGEX, " ")
       .replace(DATE_ONLY_REGEX, (full, dateOnly: string) =>
@@ -480,6 +502,7 @@ export interface GroundedSummaryInput {
   readonly body: string;
   readonly facts: Readonly<Record<string, unknown>>;
   readonly disclaimers: readonly string[];
+  readonly blocks?: readonly AgentResponseBlock[];
   readonly registry: TrustedNumberRegistry;
 }
 
@@ -489,7 +512,274 @@ export interface SegmentedGroundedSummaryInput {
   readonly bodySegments: readonly GroundedTextSegment[];
   readonly facts: Readonly<Record<string, unknown>>;
   readonly disclaimers: readonly string[];
+  readonly blocks?: readonly AgentResponseBlock[];
   readonly registry: TrustedNumberRegistry;
+}
+
+const UNSAFE_MARKUP_PATTERN = /<\s*(?:script|svg|iframe|object|embed|style)\b|javascript:/i;
+
+function isSafeBlockText(value: string): boolean {
+  return !UNSAFE_MARKUP_PATTERN.test(value);
+}
+
+/**
+ * Digit-boundary-safe positional entity-label segmenter (`CP07-F01`):
+ * NEVER splits inside digit/currency tokens and NEVER exempts currency/percentage-shaped labels.
+ */
+export function segmentTextWithKnownEntityLabels(
+  text: string,
+  knownEntityLabels: readonly string[],
+): readonly GroundedTextSegment[] {
+  const candidates = knownEntityLabels
+    .filter(
+      (label) =>
+        label.length >= 4 &&
+        /[A-Za-z]/.test(label) &&
+        !/^\s*[+-]?(?:Rp|\d)/i.test(label) &&
+        !/\d\s*%/.test(label),
+    )
+    .sort((a, b) => b.length - a.length);
+
+  if (candidates.length === 0) {
+    return [trustedText(text)];
+  }
+
+  let segments: GroundedTextSegment[] = [trustedText(text)];
+  for (const label of candidates) {
+    const nextSegments: GroundedTextSegment[] = [];
+    for (const seg of segments) {
+      if (seg.kind !== "trusted_text") {
+        nextSegments.push(seg);
+        continue;
+      }
+      let cursor = 0;
+      while (cursor < seg.text.length) {
+        const idx = seg.text.indexOf(label, cursor);
+        if (idx === -1) {
+          nextSegments.push(trustedText(seg.text.slice(cursor)));
+          break;
+        }
+        const prevChar = idx > 0 ? (seg.text[idx - 1] ?? "") : "";
+        const nextChar =
+          idx + label.length < seg.text.length ? (seg.text[idx + label.length] ?? "") : "";
+        if (/\d/.test(prevChar) || /\d/.test(nextChar)) {
+          nextSegments.push(trustedText(seg.text.slice(cursor, idx + 1)));
+          cursor = idx + 1;
+          continue;
+        }
+        if (idx > cursor) {
+          nextSegments.push(trustedText(seg.text.slice(cursor, idx)));
+        }
+        nextSegments.push(untrustedLabel(label));
+        cursor = idx + label.length;
+      }
+    }
+    segments = nextSegments;
+  }
+
+  return segments;
+}
+
+export interface BlockValidationResult {
+  readonly valid: boolean;
+  readonly validBlocks: readonly AgentResponseBlock[];
+  readonly rejectedReasons: readonly string[];
+}
+
+/**
+ * Validates every structured `AgentResponseBlock` against:
+ * 1. Strict Zod discriminated schema (`agentResponseBlockSchema`).
+ * 2. Zero raw HTML/SVG/JS injection (`UNSAFE_MARKUP_PATTERN`).
+ * 3. Positional C08 numeric grounding across ALL user-visible text and numeric fields in
+ *    KPIs, charts, tables, ranked lists, insights, recommendations, and warnings.
+ */
+export function validateResponseBlocksGrounding(
+  rawBlocks: readonly unknown[],
+  registry: TrustedNumberRegistry,
+  knownEntityLabels: readonly string[] = [],
+): BlockValidationResult {
+  const validBlocks: AgentResponseBlock[] = [];
+  const rejectedReasons: string[] = [];
+
+  const pushSegmented = (
+    segmentsOut: GroundedTextSegment[],
+    raw: string | undefined | null,
+  ): void => {
+    if (!raw) return;
+    segmentsOut.push(...segmentTextWithKnownEntityLabels(raw, knownEntityLabels));
+  };
+
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    const parsed = agentResponseBlockSchema.safeParse(rawBlocks[i]);
+    if (!parsed.success) {
+      rejectedReasons.push(`block[${i}]:schema_invalid`);
+      continue;
+    }
+
+    const block = parsed.data;
+    const serialized = JSON.stringify(block);
+    if (!isSafeBlockText(serialized)) {
+      rejectedReasons.push(`block[${i}]:unsafe_markup`);
+      continue;
+    }
+
+    const segmentsToCheck: GroundedTextSegment[] = [];
+    let numericDatumInvalid = false;
+
+    switch (block.type) {
+      case "TEXT":
+        pushSegmented(segmentsToCheck, block.content);
+        break;
+      case "HEADING":
+        pushSegmented(segmentsToCheck, block.text);
+        break;
+      case "METRIC_GRID":
+        pushSegmented(segmentsToCheck, block.title);
+        for (const item of block.items) {
+          pushSegmented(segmentsToCheck, item.label);
+          pushSegmented(segmentsToCheck, item.formattedValue);
+          pushSegmented(segmentsToCheck, item.delta);
+          pushSegmented(segmentsToCheck, item.sourceRef);
+          if (item.value !== null && item.unit !== "TEXT") {
+            const norm = normalizeExtractedNumericToken(
+              item.unit === "PERCENT" ? `${item.value}%` : item.value,
+            );
+            if (!registry.hasNormalizedToken(norm)) {
+              numericDatumInvalid = true;
+            }
+          }
+        }
+        break;
+      case "CHART":
+        pushSegmented(segmentsToCheck, block.title);
+        pushSegmented(segmentsToCheck, block.description);
+        pushSegmented(segmentsToCheck, block.accessibleSummary);
+        pushSegmented(segmentsToCheck, block.provenance.note);
+        for (const datum of block.data) {
+          for (const series of block.series) {
+            const rawVal = datum[series.key];
+            if (rawVal === null || rawVal === undefined) {
+              continue;
+            }
+            const strVal = typeof rawVal === "number" ? String(rawVal) : rawVal;
+            const norm = normalizeExtractedNumericToken(
+              series.format === "PERCENT" ? `${strVal}%` : strVal,
+            );
+            if (!registry.hasNormalizedToken(norm)) {
+              numericDatumInvalid = true;
+            }
+          }
+        }
+        break;
+      case "DATA_TABLE":
+        pushSegmented(segmentsToCheck, block.title);
+        pushSegmented(segmentsToCheck, block.description);
+        pushSegmented(segmentsToCheck, block.provenance.note);
+        for (const row of block.rows) {
+          for (const col of block.columns) {
+            const rawCell = row[col.key];
+            if (rawCell === null || rawCell === undefined || typeof rawCell === "boolean") {
+              continue;
+            }
+            if (col.type === "TEXT" || col.type === "STATUS") {
+              if (typeof rawCell === "string") {
+                pushSegmented(segmentsToCheck, rawCell);
+              }
+              continue;
+            }
+            const strVal = typeof rawCell === "number" ? String(rawCell) : rawCell;
+            const norm = normalizeExtractedNumericToken(
+              col.type === "PERCENT" ? `${strVal}%` : strVal,
+            );
+            if (!registry.hasNormalizedToken(norm)) {
+              numericDatumInvalid = true;
+            }
+          }
+        }
+        if (block.totalRow) {
+          for (const col of block.columns) {
+            const rawCell = block.totalRow[col.key];
+            if (rawCell === null || rawCell === undefined) {
+              continue;
+            }
+            if (col.type === "TEXT" || col.type === "STATUS") {
+              if (typeof rawCell === "string") {
+                pushSegmented(segmentsToCheck, rawCell);
+              }
+              continue;
+            }
+            const strVal = typeof rawCell === "number" ? String(rawCell) : rawCell;
+            const norm = normalizeExtractedNumericToken(
+              col.type === "PERCENT" ? `${strVal}%` : strVal,
+            );
+            if (!registry.hasNormalizedToken(norm)) {
+              numericDatumInvalid = true;
+            }
+          }
+        }
+        break;
+      case "RANKED_LIST":
+        pushSegmented(segmentsToCheck, block.title);
+        for (const item of block.items) {
+          pushSegmented(segmentsToCheck, item.label);
+          pushSegmented(segmentsToCheck, item.sublabel);
+          pushSegmented(segmentsToCheck, item.formattedValue);
+          if (item.numericValue !== null) {
+            const norm = normalizeExtractedNumericToken(
+              item.valueFormat === "PERCENT" ? `${item.numericValue}%` : item.numericValue,
+            );
+            if (!registry.hasNormalizedToken(norm)) {
+              numericDatumInvalid = true;
+            }
+          }
+        }
+        break;
+      case "INSIGHT_LIST":
+        pushSegmented(segmentsToCheck, block.title);
+        for (const item of block.items) {
+          pushSegmented(segmentsToCheck, item.label);
+          pushSegmented(segmentsToCheck, item.detail);
+        }
+        break;
+      case "RECOMMENDATION":
+        pushSegmented(segmentsToCheck, block.title);
+        pushSegmented(segmentsToCheck, block.summary);
+        pushSegmented(segmentsToCheck, block.disclaimer);
+        for (const item of block.items) {
+          pushSegmented(segmentsToCheck, item.label);
+          pushSegmented(segmentsToCheck, item.sublabel);
+          pushSegmented(segmentsToCheck, item.currentPrice);
+          pushSegmented(segmentsToCheck, item.targetPrice);
+          pushSegmented(segmentsToCheck, item.currentMargin);
+          pushSegmented(segmentsToCheck, item.targetMargin);
+          pushSegmented(segmentsToCheck, item.monthlyDelta);
+          pushSegmented(segmentsToCheck, item.reason);
+        }
+        break;
+      case "WARNING":
+        pushSegmented(segmentsToCheck, block.title);
+        for (const msg of block.items) {
+          pushSegmented(segmentsToCheck, msg);
+        }
+        break;
+    }
+
+    const grounding = validateSegmentedNumberGrounding(segmentsToCheck, registry);
+    if (numericDatumInvalid || !grounding.valid) {
+      rejectedReasons.push(
+        `block[${i}]:ungrounded_numbers(${grounding.ungroundedTokens.join(",") || "datum"})`,
+      );
+      continue;
+    }
+
+    validBlocks.push(block);
+  }
+
+  return {
+    valid: rejectedReasons.length === 0,
+    validBlocks,
+    rejectedReasons,
+  };
 }
 
 /**
@@ -514,6 +804,7 @@ export function buildGroundedResponseSummary(
     body: input.body,
     facts: input.facts,
     disclaimers: [...input.disclaimers],
+    ...(input.blocks && input.blocks.length > 0 ? { blocks: [...input.blocks] } : {}),
   };
 }
 
@@ -541,6 +832,7 @@ export function buildSegmentedGroundedResponseSummary(
     body: renderGroundedSegments(input.bodySegments),
     facts: input.facts,
     disclaimers: [...input.disclaimers],
+    ...(input.blocks && input.blocks.length > 0 ? { blocks: [...input.blocks] } : {}),
   };
 }
 
@@ -570,13 +862,47 @@ export function buildOfftopicSummary(
   const registry = new TrustedNumberRegistry();
   return buildGroundedResponseSummary({
     templateId: "offtopic",
-    title: "Di Luar Cakupan CariLaba",
-    body: "Maaf, CariLaba hanya melayani operasional bisnis UMKM seperti analisis margin kontribusi, kelengkapan biaya produk, dan rekomendasi harga marketplace. Silakan jalankan Cek Margin untuk memulai.",
+    title: "Di Luar Topik Bisnis CariLaba",
+    body: "Topik tersebut berada di luar cakupan operasional toko CariLaba. Anda bisa menanyakan kondisi katalog produk, perhitungan margin kontribusi, kelengkapan modal, perbandingan toko, simulasi harga, atau status usulan harga.",
     facts:
       mode === "AGENT"
         ? { mode: "AGENT", localFastPath: true, outOfScope: true }
         : { mode: "FIXED", outOfScope: true },
     disclaimers: [],
+    registry,
+  });
+}
+
+export function buildUnsupportedOperationSummary(
+  mode: "FIXED" | "AGENT" = "AGENT",
+  reasonDetail?: string,
+): AgentResponseSummaryEventPayload {
+  const registry = new TrustedNumberRegistry();
+  const detail =
+    reasonDetail ??
+    "Operasi tersebut belum tersedia di versi CariLaba saat ini (seperti ubah stok, balas pesan pelanggan, ekspor PDF/Excel/invoice, otomatisasi terjadwal, atau tambah/hapus produk).";
+  return buildGroundedResponseSummary({
+    templateId: "safe_refusal",
+    title: "Operasi Belum Didukung",
+    body: `${detail} Saat ini saya dapat membantu membaca produk & modal, menganalisis margin kontribusi, membandingkan toko, menyimulasikan rekomendasi harga, menyiapkan draf usulan harga, serta memantau status usulan dan riwayat aktivitas.`,
+    facts: { mode, localFastPath: true, unsupportedOperation: true },
+    disclaimers: [],
+    blocks: [
+      {
+        type: "TEXT",
+        content: detail,
+        emphasis: "lead",
+      },
+      {
+        type: "WARNING",
+        tone: "info",
+        title: "Batasan Operasi Saat Ini",
+        items: [
+          "CariLaba fokus pada analisis profitabilitas, kelengkapan biaya, simulasi harga, dan draf usulan perubahan harga yang disetujui pemilik.",
+          "Perubahan harga ke toko hanya berjalan setelah Anda menyetujuinya di halaman Persetujuan.",
+        ],
+      },
+    ],
     registry,
   });
 }
