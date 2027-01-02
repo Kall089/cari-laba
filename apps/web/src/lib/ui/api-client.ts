@@ -2,6 +2,15 @@
 
 import type { ErrorCategory, ErrorCode, PublicErrorBody, RetryDisposition } from "@carilaba/domain";
 
+/** Dikirim saat permintaan mana pun ditolak karena sesi habis; ditangani `SessionProvider`. */
+export const SESSION_EXPIRED_EVENT = "carilaba:session-expired";
+
+const SERVER_TROUBLE_TEXT = "Layanan sedang bermasalah. Coba lagi sebentar.";
+
+/** Pesan `INTERNAL_ERROR` ditulis untuk pengembang; pemilik cukup tahu harus berbuat apa. */
+const ownerMessage = (code: string | undefined, message: string): string =>
+  code === "INTERNAL_ERROR" ? SERVER_TROUBLE_TEXT : message;
+
 let inMemoryCsrfToken: string | null = null;
 
 export function setInMemoryCsrfToken(token: string | null): void {
@@ -88,7 +97,7 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
       return new ApiClientError({
         status: response.status,
         code: nested.code ?? "UNKNOWN_ERROR",
-        message: nested.message,
+        message: ownerMessage(nested.code, nested.message),
         category: nested.category ?? "INTERNAL",
         retryDisposition: nested.retryDisposition ?? "NEVER",
         requestId: nested.requestId ?? headerRequestId,
@@ -99,7 +108,7 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
       return new ApiClientError({
         status: response.status,
         code: raw.code ?? "UNKNOWN_ERROR",
-        message: raw.message,
+        message: ownerMessage(raw.code, raw.message),
         category: "INTERNAL",
         retryDisposition: "NEVER",
         requestId: headerRequestId,
@@ -116,7 +125,7 @@ async function parseErrorResponse(response: Response): Promise<ApiClientError> {
     message:
       response.status === 401
         ? "Sesi Anda telah berakhir. Silakan masuk kembali."
-        : "Terjadi gangguan saat memproses permintaan. Silakan coba lagi.",
+        : SERVER_TROUBLE_TEXT,
     requestId: headerRequestId,
   });
 }
@@ -163,6 +172,10 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   if (!response.ok) {
+    // Token CSRF hanya ada setelah sesi terbaca, jadi 401 di sini berarti sesinya baru berakhir.
+    if (response.status === 401 && inMemoryCsrfToken) {
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    }
     throw await parseErrorResponse(response);
   }
 

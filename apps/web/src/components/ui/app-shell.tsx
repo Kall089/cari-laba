@@ -1,216 +1,441 @@
 "use client";
 
 import {
-  AlertTriangle,
-  Bot,
-  CheckSquare,
-  History,
-  Home,
+  ChevronsUpDown,
+  CircleCheck,
+  Clock,
+  House,
   LogOut,
+  Menu,
+  MessageSquareText,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   RotateCcw,
   Store,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+
+import type { SummaryResponseDto } from "@carilaba/domain";
 
 import { DemoResetModal } from "@/components/ui/demo-reset-modal";
+import {
+  BrandMark,
+  Button,
+  buttonClass,
+  cx,
+  Dialog,
+  DialogBody,
+  Notice,
+} from "@/components/ui/primitives";
+import { OwnerAvatar } from "@/components/ui/owner-avatar";
+import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { useSession } from "@/components/ui/session-provider";
+import { apiGet } from "@/lib/ui/api-client";
+import { displayName } from "@/lib/ui/format";
+import { useSidebarRail } from "@/lib/ui/use-sidebar-rail";
 
 /**
  * Hard Surface Lock (`MVP_CORE_MAXIMIZATION.md §4.1`, `INFORMATION_ARCHITECTURE.md §2`):
  * Primary navigation MUST expose EXACTLY these 6 MVP Inti pages.
  */
 const PRIMARY_NAV_ITEMS = [
-  { href: "/beranda", label: "Beranda", icon: Home },
-  { href: "/agent", label: "Agent", icon: Bot },
-  { href: "/persetujuan", label: "Persetujuan", icon: CheckSquare },
+  { href: "/beranda", label: "Beranda", icon: House },
+  { href: "/agent", label: "Agent", icon: MessageSquareText },
+  { href: "/persetujuan", label: "Persetujuan", icon: CircleCheck },
   { href: "/produk", label: "Produk", icon: Package },
   { href: "/toko", label: "Toko", icon: Store },
-  { href: "/riwayat", label: "Riwayat", icon: History },
+  { href: "/riwayat", label: "Riwayat", icon: Clock },
 ] as const;
+
+/** Di ponsel, dua halaman ini dibuka lewat tab "Lainnya" supaya targetnya tetap lega. */
+const MOBILE_MORE_HREFS: readonly string[] = ["/toko", "/riwayat"];
+
+/** Baris di bawah sidebar. Saat sidebar mengecil, tulisannya tetap dibaca pembaca layar. */
+const UTILITY_CLASS =
+  "flex h-11 w-full items-center justify-center gap-3 rounded-xl text-sm font-medium text-text-secondary transition-colors hover:bg-surface-subtle hover:text-text-primary active:bg-hairline full:justify-start full:gap-[18px] full:px-3.5";
+const RAIL_TEXT_CLASS = "sr-only full:not-sr-only";
+
+function isCurrent(pathname: string, href: string): boolean {
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
 
 export function AppShell({ children }: { readonly children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { session, loading, error, refreshSession, logout } = useSession();
   const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
+  const { rail, toggle: toggleRail } = useSidebarRail();
+  const workspaceId = session?.workspace.id;
+  const resetEpoch = session?.workspace.resetEpoch;
+
+  // Angka di menu hanya penanda; bila gagal dimuat, halaman tetap bisa dipakai.
+  useEffect(() => {
+    if (!workspaceId) return;
+    const controller = new AbortController();
+    const load = () =>
+      apiGet<SummaryResponseDto>("/api/summary", controller.signal)
+        .then((res) => setPendingCount(res.pendingProposalCount))
+        .catch(() => undefined);
+    void load();
+    window.addEventListener("carilaba:proposals-changed", load);
+    return () => {
+      controller.abort();
+      window.removeEventListener("carilaba:proposals-changed", load);
+    };
+  }, [workspaceId, resetEpoch, pathname]);
 
   const handleResetCompleted = useCallback(async () => {
     await refreshSession();
     router.refresh();
   }, [refreshSession, router]);
 
-  if (loading) {
+  // Kerangka dan halaman langsung tampil sambil sesi dibaca; tanpa sesi, arahkan masuk.
+  if (!loading && !session) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-surface-canvas p-6">
-        <div role="status" aria-live="polite" className="text-center">
-          <p className="text-base font-semibold text-text-primary">Memuat workspace CariLaba...</p>
-          <p className="mt-1 text-sm text-text-secondary">
-            Memverifikasi sesi pemilik usaha dan status toko.
-          </p>
+      <div className="flex min-h-dvh items-center justify-center p-6">
+        <div className="flex max-w-md flex-col items-center rounded-card border border-hairline bg-surface-card p-6 text-center">
+          <BrandMark size={56} />
+          {error ? (
+            <>
+              <p className="mt-3 text-base font-semibold">CariLaba belum bisa dibuka</p>
+              <p className="mt-1 text-sm leading-5 text-text-secondary">{error}</p>
+              <Button variant="primary" className="mt-4" onClick={() => void refreshSession()}>
+                Coba lagi
+              </Button>
+            </>
+          ) : (
+            <>
+              <p className="mt-3 text-base font-semibold">Mengarahkan ke halaman masuk...</p>
+              <Link href="/login" className={buttonClass("primary", "mt-4")}>
+                Masuk ke CariLaba
+              </Link>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
-  if (!session) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-surface-canvas p-6">
-        <div className="max-w-md rounded-[18px] border border-border-control/30 bg-surface-card p-6 text-center">
-          <p className="text-base font-semibold text-text-primary">
-            {error ?? "Mengarahkan ke halaman masuk..."}
-          </p>
-          <Link
-            href="/login"
-            className="mt-4 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-action-bg px-5 py-2.5 text-sm font-bold text-on-action"
-          >
-            Masuk ke CariLaba
-          </Link>
-        </div>
-      </div>
-    );
-  }
+  const workspace = session?.workspace;
+  const workspaceName = workspace ? displayName(workspace.name) : "";
+  const moreActive = MOBILE_MORE_HREFS.some((href) => isCurrent(pathname, href));
+  const storeKind = workspace?.isDemo ? "Toko contoh" : "Toko Anda";
+
+  const openReset = () => {
+    setMoreOpen(false);
+    setResetModalOpen(true);
+  };
+
+  const isAgent = isCurrent(pathname, "/agent");
 
   return (
-    <div className="flex min-h-screen flex-col bg-surface-canvas text-text-primary">
+    <div data-sidebar={rail ? "rail" : "full"} className="min-h-dvh w-full md:flex">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-xl focus:bg-action-bg focus:px-4 focus:py-2.5 focus:text-sm focus:font-bold focus:text-on-action"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-control focus:bg-action-bg focus:px-4 focus:py-2.5 focus:text-sm focus:font-semibold focus:text-on-action"
       >
         Langsung ke konten utama
       </a>
 
-      <header className="sticky top-0 z-30 border-b border-border-control/30 bg-surface-card/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <Link
-              href="/beranda"
-              className="flex items-center gap-2 rounded-lg text-lg font-extrabold tracking-tight text-text-primary"
-            >
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-action-bg text-sm font-black text-on-action">
-                CL
-              </span>
-              <span>CariLaba</span>
-            </Link>
-            <span className="hidden h-5 w-px bg-border-control/40 sm:inline-block" />
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-text-primary">
-                {session.workspace.name}
-              </span>
-              {session.workspace.isDemo && (
-                <span className="inline-flex items-center rounded-lg border border-amber-700/35 bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-950">
-                  SIMULATOR DEMO · Epoch #{session.workspace.resetEpoch}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {session.workspace.isDemo && (
-              <button
-                type="button"
-                onClick={() => setResetModalOpen(true)}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-border-control/60 bg-surface-card px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-surface-canvas"
-              >
-                <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                <span>Reset Demo</span>
-              </button>
+      {/*
+          Ponsel: bilah atas dan tab bawah. Tablet: rel ikon. Laptop: sidebar penuh yang bisa dikecilkan.
+          Halaman dengan `data-decision-bar` memakai bilah keputusannya sendiri sebagai ganti tab bawah.
+        */}
+      <header className="flex items-center justify-between px-4 pt-3 md:sticky md:top-0 md:h-dvh md:w-21 md:shrink-0 md:flex-col md:items-stretch md:justify-start md:overflow-y-auto md:border-r md:border-hairline md:bg-surface-card md:px-3.5 md:pt-5 md:pb-4 full:w-66 full:px-4">
+        <div className="flex shrink-0 items-center gap-2 md:flex-col full:flex-row full:pl-2">
+          <Link
+            href="/beranda"
+            aria-label="CariLaba, ke Beranda"
+            className="flex min-h-11 flex-1 items-center gap-2.5 rounded-control"
+          >
+            <BrandMark size={40} className="-ml-1.5 md:ml-0 full:-ml-1.5" />
+            <span className="text-lg font-extrabold tracking-[-0.03em] md:hidden full:inline full:text-[21px]">
+              CariLaba
+            </span>
+          </Link>
+          <button
+            type="button"
+            aria-expanded={!rail}
+            aria-label={rail ? "Lebarkan menu" : "Kecilkan menu"}
+            title={rail ? "Lebarkan menu" : "Kecilkan menu"}
+            onClick={toggleRail}
+            className="hidden h-11 w-11 items-center justify-center rounded-control text-text-secondary transition-colors hover:bg-surface-subtle hover:text-text-primary active:bg-hairline lg:inline-flex"
+          >
+            {rail ? (
+              <PanelLeftOpen className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <PanelLeftClose className="h-5 w-5" aria-hidden="true" />
             )}
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-border-control/60 bg-surface-card px-3.5 py-2 text-xs font-semibold text-text-secondary hover:bg-surface-canvas hover:text-text-primary"
-            >
-              <LogOut className="h-4 w-4" aria-hidden="true" />
-              <span>Keluar</span>
-            </button>
-          </div>
+          </button>
         </div>
+        {workspace?.isDemo && (
+          <span className="text-[13px] font-medium text-text-secondary md:hidden">Data contoh</span>
+        )}
 
         <nav
           aria-label="Navigasi utama"
-          className="mx-auto max-w-7xl overflow-x-auto border-t border-border-control/20 px-4 sm:px-6"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-hairline bg-surface-card pb-[env(safe-area-inset-bottom)] md:static md:mt-6 md:border-0 md:pb-0 max-md:[body:has([data-decision-bar])_&]:hidden"
         >
-          <ul className="flex items-center gap-1 py-1.5">
+          <ul className="grid grid-cols-5 md:grid-cols-1 md:gap-1">
             {PRIMARY_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+              const isActive = isCurrent(pathname, item.href);
+              const badge = item.href === "/persetujuan" ? pendingCount : 0;
               return (
-                <li key={item.href} className="shrink-0">
+                <li
+                  key={item.href}
+                  className={cx(MOBILE_MORE_HREFS.includes(item.href) && "max-md:hidden")}
+                >
                   <Link
                     href={item.href}
                     aria-current={isActive ? "page" : undefined}
-                    className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors ${
+                    className={cx(
+                      "group relative flex h-15 flex-col items-center justify-center gap-0.5 text-[11px] leading-4 transition-colors md:h-15 md:rounded-xl full:h-12 full:flex-row full:justify-start full:gap-3 full:px-2 full:text-[15px]",
                       isActive
-                        ? "bg-action-bg text-on-action"
-                        : "text-text-secondary hover:bg-surface-canvas hover:text-text-primary"
-                    }`}
+                        ? "font-semibold text-text-primary full:bg-action-soft full:font-bold"
+                        : "font-medium text-text-secondary hover:text-text-primary md:hover:bg-surface-subtle md:active:bg-hairline",
+                    )}
                   >
-                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    {/* Kotak coral menandai halaman yang dibuka, juga saat menu mengecil dan di ponsel. */}
+                    <span
+                      className={cx(
+                        "inline-flex h-7 w-11 shrink-0 items-center justify-center rounded-[10px] transition-colors md:h-8 full:w-8",
+                        isActive && "bg-action-bg text-on-action",
+                      )}
+                    >
+                      <Icon className="h-5 w-5" aria-hidden="true" />
+                    </span>
                     <span>{item.label}</span>
+                    {badge > 0 && (
+                      <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-text-primary px-1.5 text-[11px] font-bold text-surface-card max-lg:absolute max-lg:top-0.5 max-lg:left-[calc(50%+0.625rem)] lg:not-in-data-[sidebar=full]:absolute lg:not-in-data-[sidebar=full]:top-0.5 lg:not-in-data-[sidebar=full]:left-[calc(50%+0.625rem)] full:mr-1 full:ml-auto">
+                        {badge}
+                        <span className="sr-only"> usulan menunggu</span>
+                      </span>
+                    )}
                   </Link>
                 </li>
               );
             })}
-          </ul>
-        </nav>
-      </header>
-
-      {session.workspace.resetState !== "ACTIVE" && (
-        <div
-          role="alert"
-          className="border-b border-danger/30 bg-danger/10 px-4 py-3 text-sm text-danger"
-        >
-          <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 sm:px-2">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                {session.workspace.resetState === "RESETTING"
-                  ? "Workspace sedang dalam proses Demo Reset. Mutasi sementara dibekukan."
-                  : "Demo Reset sebelumnya belum selesai (RESET_FAILED). Buka dialog Reset Demo untuk mengulang."}
-              </span>
-            </div>
-            {session.workspace.isDemo && (
+            <li className="md:hidden">
               <button
                 type="button"
-                onClick={() => setResetModalOpen(true)}
-                className="min-h-[36px] shrink-0 rounded-lg border border-danger px-3 py-1 text-xs font-bold text-danger hover:bg-danger/10"
+                aria-haspopup="dialog"
+                onClick={() => setMoreOpen(true)}
+                className={cx(
+                  "flex h-15 w-full flex-col items-center justify-center gap-0.5 text-[11px] leading-4",
+                  moreActive
+                    ? "font-semibold text-text-primary"
+                    : "font-medium text-text-secondary",
+                )}
               >
-                Buka Reset Demo
+                <span
+                  className={cx(
+                    "inline-flex h-7 w-11 items-center justify-center rounded-[10px]",
+                    moreActive && "bg-action-bg text-on-action",
+                  )}
+                >
+                  <Menu className="h-5 w-5" aria-hidden="true" />
+                </span>
+                Lainnya
               </button>
+            </li>
+          </ul>
+        </nav>
+
+        <div className="hidden pt-4 md:mt-auto md:block">
+          <ThemeToggle className={UTILITY_CLASS} labelClassName={RAIL_TEXT_CLASS} />
+          <div className="mt-2 border-t border-hairline pt-2">
+            {workspace ? (
+              <AccountMenu
+                name={workspaceName}
+                kind={storeKind}
+                isDemo={workspace.isDemo}
+                onReset={openReset}
+                onLogout={() => void logout()}
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="mx-auto block h-14 w-10 animate-pulse rounded-control bg-hairline full:w-full"
+              />
             )}
           </div>
         </div>
+      </header>
+
+      <div
+        className={cx(
+          "flex min-w-0 flex-1 flex-col gap-4 px-4 pt-3 pb-24 max-md:[body:has([data-decision-bar])_&]:pb-0",
+          // Agent memakai seluruh layar seperti aplikasi pesan; halaman lain dibatasi supaya nyaman dibaca.
+          isAgent ? "md:gap-0 md:p-0" : "md:px-7 md:pt-7 md:pb-12 xl:px-10 xl:pt-9",
+        )}
+      >
+        {workspace && workspace.resetState !== "ACTIVE" && (
+          <Notice
+            tone={workspace.resetState === "RESETTING" ? "warn" : "danger"}
+            role="alert"
+            title={
+              workspace.resetState === "RESETTING"
+                ? "Toko contoh sedang direset"
+                : "Reset sebelumnya belum selesai"
+            }
+            action={workspace.isDemo ? <Button onClick={openReset}>Lihat reset</Button> : undefined}
+            className={isAgent ? "md:rounded-none md:px-6" : "mx-auto w-full max-w-[1240px]"}
+          >
+            {workspace.resetState === "RESETTING"
+              ? "Persetujuan, perubahan harga, dan pengambilan data ditahan sebentar."
+              : "Perubahan harga masih ditahan supaya aman. Ulangi reset untuk melanjutkan."}
+          </Notice>
+        )}
+
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className={cx("flex-1 outline-none", !isAgent && "mx-auto w-full max-w-[1240px]")}
+        >
+          {children}
+        </main>
+      </div>
+
+      {moreOpen && (
+        <Dialog title="Lainnya" closeLabel="Tutup menu lainnya" onClose={() => setMoreOpen(false)}>
+          <DialogBody>
+            <div className="flex items-center gap-3">
+              <OwnerAvatar name={workspaceName} isDemo={workspace?.isDemo ?? false} size={48} />
+              <div className="min-w-0">
+                <p className="text-base leading-[22px] font-bold">{workspaceName}</p>
+                <p className="text-[13px] text-text-secondary">{storeKind}</p>
+              </div>
+            </div>
+            <ul className="divide-y divide-hairline border-t border-hairline">
+              {PRIMARY_NAV_ITEMS.filter((item) => MOBILE_MORE_HREFS.includes(item.href)).map(
+                ({ href, label, icon: Icon }) => (
+                  <li key={href}>
+                    <Link
+                      href={href}
+                      onClick={() => setMoreOpen(false)}
+                      className="flex min-h-14 items-center gap-3 text-base font-semibold"
+                    >
+                      <Icon className="h-5 w-5" aria-hidden="true" />
+                      {label}
+                    </Link>
+                  </li>
+                ),
+              )}
+              <li>
+                <ThemeToggle className="flex min-h-14 w-full items-center gap-3 text-base font-semibold" />
+              </li>
+              {workspace?.isDemo && (
+                <li>
+                  <button
+                    type="button"
+                    onClick={openReset}
+                    className="flex min-h-14 w-full items-center gap-3 text-base font-semibold"
+                  >
+                    <RotateCcw className="h-5 w-5" aria-hidden="true" />
+                    Reset toko contoh
+                  </button>
+                </li>
+              )}
+              <li>
+                <button
+                  type="button"
+                  onClick={() => void logout()}
+                  className="flex min-h-14 w-full items-center gap-3 text-base font-semibold"
+                >
+                  <LogOut className="h-5 w-5" aria-hidden="true" />
+                  Keluar
+                </button>
+              </li>
+            </ul>
+          </DialogBody>
+        </Dialog>
       )}
 
-      <main
-        id="main-content"
-        tabIndex={-1}
-        className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6"
-      >
-        {children}
-      </main>
-
-      <footer className="border-t border-border-control/20 bg-surface-card/70 px-4 py-3 text-xs text-text-secondary sm:px-6">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
-          <span>
-            CariLaba MVP Inti · Seluruh perhitungan margin, guardrails, dan eksekusi dikendalikan
-            backend &amp; persetujuan pemilik usaha.
-          </span>
-          <span>Data toko berjalan pada Simulator A &amp; B (REAL_WRITE_ENABLED=false)</span>
-        </div>
-      </footer>
-
-      {session.workspace.isDemo && (
+      {workspace?.isDemo && resetModalOpen && (
         <DemoResetModal
-          open={resetModalOpen}
-          currentEpoch={session.workspace.resetEpoch}
           onClose={() => setResetModalOpen(false)}
           onResetCompleted={handleResetCompleted}
         />
       )}
     </div>
+  );
+}
+
+const MENU_ITEM_CLASS =
+  "flex min-h-11 w-full items-center gap-3 rounded-control px-3 text-left text-sm font-medium transition-colors hover:bg-surface-subtle active:bg-hairline";
+
+/** Yang jarang dipakai dikumpulkan di sini supaya menu utamanya hanya berisi halaman. */
+function AccountMenu({
+  name,
+  kind,
+  isDemo,
+  onReset,
+  onLogout,
+}: {
+  readonly name: string;
+  readonly kind: string;
+  readonly isDemo: boolean;
+  readonly onReset: () => void;
+  readonly onLogout: () => void;
+}) {
+  const menuId = useId();
+  const menuRef = useRef<HTMLDivElement>(null);
+  return (
+    <>
+      <button
+        type="button"
+        popoverTarget={menuId}
+        aria-label={`Menu akun ${name}`}
+        title="Menu akun"
+        className="flex min-h-14 w-full items-center justify-center gap-3 rounded-xl transition-colors hover:bg-surface-subtle active:bg-hairline full:justify-start full:px-2"
+      >
+        <OwnerAvatar name={name} isDemo={isDemo} size={40} />
+        <span className="hidden min-w-0 flex-1 text-left full:block">
+          <span className="block text-sm leading-[18px] font-bold [overflow-wrap:anywhere]">
+            {name}
+          </span>
+          <span className="mt-0.5 block text-[13px] leading-[18px] text-text-secondary">
+            {kind}
+          </span>
+        </span>
+        <ChevronsUpDown
+          className="hidden h-4 w-4 shrink-0 text-text-secondary full:block"
+          aria-hidden="true"
+        />
+      </button>
+      <div
+        ref={menuRef}
+        id={menuId}
+        popover="auto"
+        role="group"
+        aria-label="Menu akun"
+        className="inset-auto bottom-21 left-3.5 m-0 w-56 rounded-xl border border-hairline bg-surface-card p-1.5 text-text-primary shadow-xl open:animate-rise full:left-4 full:w-58"
+      >
+        {isDemo && (
+          <button
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => {
+              // Ditutup lebih dulu, supaya fokus kembali ke tombol akun setelah dialognya selesai.
+              menuRef.current?.hidePopover();
+              onReset();
+            }}
+          >
+            <RotateCcw className="h-5 w-5 shrink-0 text-text-secondary" aria-hidden="true" />
+            Reset toko contoh
+          </button>
+        )}
+        <button type="button" className={MENU_ITEM_CLASS} onClick={onLogout}>
+          <LogOut className="h-5 w-5 shrink-0 text-text-secondary" aria-hidden="true" />
+          Keluar
+        </button>
+      </div>
+    </>
   );
 }

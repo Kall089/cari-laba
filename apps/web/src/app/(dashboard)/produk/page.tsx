@@ -2,783 +2,459 @@
 
 import type {
   ConnectionDto,
-  CostCompleteness,
-  CostSource,
   ListConnectionsResponseDto,
-  ListProductsResponseDto,
-  PatchProductCostRequest,
-  PatchProductCostResponseDto,
   ProductCatalogItemDto,
+  SummaryResponseDto,
 } from "@carilaba/domain";
-import { AlertTriangle, CheckCircle2, Edit3, Filter, Loader2, Search, X } from "lucide-react";
+import { CircleCheck, Package, Search, SlidersHorizontal, X } from "lucide-react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 
-import { apiGet, apiPatch, generateClientUuid } from "@/lib/ui/api-client";
+import { CostEditor } from "@/components/products/cost-editor";
 import {
-  formatCostSourceLabel,
-  formatDateTimeId,
-  formatExclusionReason,
-  formatIdr,
-  formatPercentFromDecimalRate,
-  formatProviderLabel,
-  getBadgeClasses,
-  getCostCompletenessPresentation,
-  getFreshnessPresentation,
+  PRODUCT_GRID_CLASS,
+  ProductCard,
+  ProductCardSkeletons,
+} from "@/components/products/product-card";
+import { ProductDetail } from "@/components/products/product-detail";
+import { Banner, FilterTabs } from "@/components/ui/blocks";
+import {
+  Button,
+  buttonClass,
+  Card,
+  cx,
+  Dialog,
+  DialogBody,
+  DialogFooter,
+  EmptyState,
+  FIELD_CLASS,
+  LoadError,
+  PageHeader,
+  Pagination,
+  Select,
+  SkeletonRows,
+  Toast,
+  type ToastMessage,
+} from "@/components/ui/primitives";
+import { apiGet } from "@/lib/ui/api-client";
+import { fetchCatalogPart, hasUsableCost, readProfit, type CatalogPart } from "@/lib/ui/catalog";
+import {
+  displayName,
+  formatCount,
+  formatRatePercent,
+  TARGET_MARGIN_RATE,
+  type ProfitLevel,
 } from "@/lib/ui/format";
+import { useRefreshOnReturn } from "@/lib/ui/use-refresh-on-return";
 
-const COST_FIELDS = [
-  { key: "cogs", label: "Harga Modal / HPP (Wajib)", required: true },
-  { key: "packaging", label: "Biaya Kemasan", required: false },
-  { key: "sellerDiscount", label: "Diskon Ditanggung Penjual", required: false },
-  { key: "adsPerUnit", label: "Biaya Iklan per Unit", required: false },
-  { key: "returnsPerUnit", label: "Cadangan Retur per Unit", required: false },
-  { key: "otherFixedPerUnit", label: "Biaya Tetap Lain per Unit", required: false },
-] as const;
+const PAGE_SIZE = 12;
+/** Jumlah di tiap kelompok dihitung dari sampai 1.000 produk, 100 per permintaan. */
+const CATALOG_PAGES = 10;
+const target = formatRatePercent(TARGET_MARGIN_RATE);
 
-type CostFieldKey = (typeof COST_FIELDS)[number]["key"];
+const hasLevel = (product: ProductCatalogItemDto, level: ProfitLevel) =>
+  product.listings.some((listing) => readProfit(listing)?.level === level);
 
-const COST_SOURCE_OPTIONS: { value: CostSource; label: string }[] = [
-  { value: "OWNER_INPUT", label: "Input Pemilik" },
-  { value: "ESTIMATE", label: "Perkiraan" },
-  { value: "PROVIDER_DATA", label: "Data Toko" },
-  { value: "CONNECTION_CONFIG", label: "Pengaturan Toko" },
-  { value: "TRANSACTION_DATA", label: "Data Penjualan" },
+type Group = "ALL" | "THIN" | "LOSS" | "NO_COST" | "ESTIMATED";
+
+const GROUPS: readonly {
+  readonly value: Group;
+  readonly label: string;
+  /** Hanya tampil bila ada isinya. */
+  readonly rare?: boolean;
+  readonly has: (product: ProductCatalogItemDto) => boolean;
+}[] = [
+  { value: "ALL", label: "Semua", has: () => true },
+  { value: "THIN", label: "Untung tipis", has: (product) => hasLevel(product, "below") },
+  { value: "LOSS", label: "Rugi", rare: true, has: (product) => hasLevel(product, "loss") },
+  { value: "NO_COST", label: "Belum ada modal", has: (product) => !hasUsableCost(product) },
+  {
+    value: "ESTIMATED",
+    label: "Modal perkiraan",
+    rare: true,
+    has: ({ cost }) => cost?.completeness === "ESTIMATED",
+  },
 ];
 
-interface CostEditorState {
-  readonly product: ProductCatalogItemDto;
-  readonly values: Record<CostFieldKey, string>;
-  readonly sources: Record<CostFieldKey, CostSource>;
-  readonly estimateNotes: Record<CostFieldKey, string>;
-  readonly note: string;
-}
+const GROUP_OF_COST: Readonly<Record<string, Group>> = {
+  INCOMPLETE: "NO_COST",
+  ESTIMATED: "ESTIMATED",
+};
+
+/** Hanya untuk urutan; marginnya sudah dihitung backend. */
+const lowestMargin = (product: ProductCatalogItemDto) =>
+  Math.min(...product.listings.map((listing) => Number(readProfit(listing)?.margin ?? Infinity)));
+
+const byName = (a: ProductCatalogItemDto, b: ProductCatalogItemDto) =>
+  displayName(a.name).localeCompare(displayName(b.name), "id", { numeric: true });
 
 function ProdukPageContent() {
   const searchParams = useSearchParams();
-  const initialCompleteness = (searchParams.get("costCompleteness") ?? "") as CostCompleteness | "";
 
-  const [products, setProducts] = useState<ProductCatalogItemDto[]>([]);
-  const [connections, setConnections] = useState<ConnectionDto[]>([]);
-  const [query, setQuery] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("");
-  const [completenessFilter, setCompletenessFilter] = useState<CostCompleteness | "">(
-    initialCompleteness,
+  const [query, setQuery] = useState(searchParams.get("q") ?? "");
+  const [category, setCategory] = useState("");
+  const [connectionId, setConnectionId] = useState("");
+  const [group, setGroup] = useState<Group>(
+    GROUP_OF_COST[searchParams.get("costCompleteness") ?? ""] ?? "ALL",
   );
-  const [connectionFilter, setConnectionFilter] = useState("");
+  const [position, setPosition] = useState({ key: "", page: 1 });
+
+  const [result, setResult] = useState<CatalogPart | null>(null);
+  /** Katalog tanpa saringan, untuk pilihan kategori dan tombol di spanduk. */
+  const [whole, setWhole] = useState<readonly ProductCatalogItemDto[]>([]);
+  const [connections, setConnections] = useState<readonly ConnectionDto[]>([]);
+  const [incompleteCount, setIncompleteCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [openId, setOpenId] = useState(searchParams.get("productId"));
+  const [editing, setEditing] = useState<ProductCatalogItemDto | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const listRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
-  const [editor, setEditor] = useState<CostEditorState | null>(null);
-  const [savingCost, setSavingCost] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [saveNotice, setSaveNotice] = useState<string | null>(null);
-
-  const loadCatalog = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const params = new URLSearchParams();
-      params.set("limit", "50");
-      if (query.trim()) params.set("q", query.trim());
-      if (categoryFilter.trim()) params.set("category", categoryFilter.trim());
-      if (completenessFilter) params.set("costCompleteness", completenessFilter);
-      if (connectionFilter) params.set("connectionId", connectionFilter);
-
-      const [productsRes, connectionsRes] = await Promise.all([
-        apiGet<ListProductsResponseDto>(`/api/products?${params.toString()}`),
-        apiGet<ListConnectionsResponseDto>("/api/connections"),
-      ]);
-      setProducts(productsRes.items);
-      setConnections(connectionsRes.items);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Gagal memuat katalog produk.");
-    } finally {
-      setLoading(false);
-    }
-  }, [query, categoryFilter, completenessFilter, connectionFilter]);
-
-  useEffect(() => {
-    let cancelled = false;
-    async function init() {
+  const term = query.trim();
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      const filters = {
+        ...(term && { q: term }),
+        ...(category && { category }),
+        ...(connectionId && { connectionId }),
+      };
       try {
-        const params = new URLSearchParams();
-        params.set("limit", "50");
-        if (query.trim()) params.set("q", query.trim());
-        if (categoryFilter.trim()) params.set("category", categoryFilter.trim());
-        if (completenessFilter) params.set("costCompleteness", completenessFilter);
-        if (connectionFilter) params.set("connectionId", connectionFilter);
-
-        const [productsRes, connectionsRes] = await Promise.all([
-          apiGet<ListProductsResponseDto>(`/api/products?${params.toString()}`),
-          apiGet<ListConnectionsResponseDto>("/api/connections"),
+        const [catalog, summary] = await Promise.all([
+          fetchCatalogPart(signal, CATALOG_PAGES, filters),
+          apiGet<SummaryResponseDto>("/api/summary", signal),
         ]);
-        if (cancelled) return;
-        setProducts(productsRes.items);
-        setConnections(connectionsRes.items);
+        setResult(catalog);
+        if (Object.keys(filters).length === 0) setWhole(catalog.items);
+        setIncompleteCount(summary.incompleteCostCount);
         setErrorMsg(null);
       } catch (err) {
-        if (cancelled) return;
-        setErrorMsg(err instanceof Error ? err.message : "Gagal memuat katalog produk.");
+        if (signal?.aborted) return;
+        setErrorMsg(err instanceof Error ? err.message : "Periksa internet Anda.");
       } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        if (!signal?.aborted) setLoading(false);
       }
-    }
-    void init();
+    },
+    [term, category, connectionId],
+  );
+
+  // Jeda singkat agar pencarian tidak memanggil API di setiap ketukan.
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => void load(controller.signal), 200);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [query, categoryFilter, completenessFilter, connectionFilter]);
+  }, [load]);
 
-  function openCostEditor(product: ProductCatalogItemDto) {
-    const cost = product.cost;
-    const rawSource = (cost?.source ?? {}) as Record<string, unknown>;
-    const rawAssumptions = (cost?.assumptions ?? {}) as Record<string, unknown>;
+  useRefreshOnReturn(() => void load());
 
-    const resolveSource = (field: CostFieldKey): CostSource => {
-      const candidate = rawSource[field];
-      if (
-        candidate === "OWNER_INPUT" ||
-        candidate === "ESTIMATE" ||
-        candidate === "PROVIDER_DATA" ||
-        candidate === "CONNECTION_CONFIG" ||
-        candidate === "TRANSACTION_DATA"
-      ) {
-        return candidate;
-      }
-      return "OWNER_INPUT";
-    };
+  // Hanya untuk saringan; bila gagal, daftar produk tetap bisa dipakai.
+  useEffect(() => {
+    const controller = new AbortController();
+    apiGet<ListConnectionsResponseDto>("/api/connections", controller.signal)
+      .then((res) => setConnections(res.items))
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
 
-    const resolveEstimateNote = (field: CostFieldKey): string => {
-      const candidate = rawAssumptions[field];
-      return typeof candidate === "string" ? candidate : "";
-    };
+  const loaded = result?.items ?? [];
+  const matching = loaded
+    .filter(GROUPS.find(({ value }) => value === group)?.has ?? (() => true))
+    .sort(
+      group === "THIN" || group === "LOSS"
+        ? (a, b) => lowestMargin(a) - lowestMargin(b) || byName(a, b)
+        : byName,
+    );
+  const tabs = GROUPS.map(({ value, label, rare, has }) => ({
+    value,
+    label,
+    rare,
+    count: loaded.filter(has).length,
+  })).filter(({ value, rare, count }) => !rare || count > 0 || value === group);
 
-    setSaveError(null);
-    setEditor({
-      product,
-      values: {
-        cogs: cost?.cogs ?? "",
-        packaging: cost?.packaging ?? "",
-        sellerDiscount: cost?.sellerDiscount ?? "",
-        adsPerUnit: cost?.adsPerUnit ?? "",
-        returnsPerUnit: cost?.returnsPerUnit ?? "",
-        otherFixedPerUnit: cost?.otherFixedPerUnit ?? "",
-      },
-      sources: {
-        cogs: resolveSource("cogs"),
-        packaging: resolveSource("packaging"),
-        sellerDiscount: resolveSource("sellerDiscount"),
-        adsPerUnit: resolveSource("adsPerUnit"),
-        returnsPerUnit: resolveSource("returnsPerUnit"),
-        otherFixedPerUnit: resolveSource("otherFixedPerUnit"),
-      },
-      estimateNotes: {
-        cogs: resolveEstimateNote("cogs"),
-        packaging: resolveEstimateNote("packaging"),
-        sellerDiscount: resolveEstimateNote("sellerDiscount"),
-        adsPerUnit: resolveEstimateNote("adsPerUnit"),
-        returnsPerUnit: resolveEstimateNote("returnsPerUnit"),
-        otherFixedPerUnit: resolveEstimateNote("otherFixedPerUnit"),
-      },
-      note: typeof rawAssumptions.note === "string" ? rawAssumptions.note : "",
-    });
+  const pageKey = JSON.stringify([term, category, connectionId, group]);
+  const pageCount = Math.max(1, Math.ceil(matching.length / PAGE_SIZE));
+  const page = Math.min(position.key === pageKey ? position.page : 1, pageCount);
+  const items = matching.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  const open = loaded.find((item) => item.id === openId);
+  /** Bila tinggal satu, tombol di spanduk langsung membuka isiannya. */
+  const onlyMissing =
+    incompleteCount === 1 ? whole.find((item) => !hasUsableCost(item)) : undefined;
+  // API belum punya daftar kategori, jadi dikumpulkan dari produk yang ada.
+  const categories = [
+    ...new Set([...whole, ...loaded].flatMap((item) => item.category ?? [])),
+  ].sort((a, b) => a.localeCompare(b, "id"));
+  const connection = connections.find((entry) => entry.id === connectionId);
+  const activeFilters = [
+    connection && {
+      label: displayName(connection.displayName),
+      clear: () => setConnectionId(""),
+    },
+    category && { label: category, clear: () => setCategory("") },
+  ].filter((entry) => Boolean(entry)) as { label: string; clear: () => void }[];
+  const narrowed = Boolean(term) || activeFilters.length > 0;
+  /** Tanpa satu pun produk, tidak ada yang bisa dicari atau disaring. */
+  const searchable = narrowed || (result ? loaded.length > 0 : !errorMsg);
+
+  function showAll() {
+    setQuery("");
+    setCategory("");
+    setConnectionId("");
+    setGroup("ALL");
   }
 
-  async function handleSaveCost(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!editor) return;
-
-    setSavingCost(true);
-    setSaveError(null);
-
-    const normalizeNullableIdr = (raw: string): string | null => {
-      const trimmed = raw.trim();
-      return trimmed === "" ? null : trimmed;
-    };
-
-    const assumptions: Record<string, string> = {};
-    if (editor.note.trim()) {
-      assumptions.note = editor.note.trim();
-    }
-    for (const field of COST_FIELDS) {
-      if (editor.values[field.key].trim() !== "" && editor.sources[field.key] === "ESTIMATE") {
-        const basis = editor.estimateNotes[field.key].trim() || editor.note.trim();
-        if (!basis) {
-          setSavingCost(false);
-          setSaveError(
-            `Komponen "${field.label}" bertipe Perkiraan (ESTIMATE) wajib menyertakan dasar perkiraan/asumsi.`,
-          );
-          return;
-        }
-        assumptions[field.key] = basis;
-      }
-    }
-
-    const payload: PatchProductCostRequest = {
-      expectedVersion: editor.product.cost?.version ?? 0,
-      cost: {
-        cogs: normalizeNullableIdr(editor.values.cogs),
-        packaging: normalizeNullableIdr(editor.values.packaging),
-        sellerDiscount: normalizeNullableIdr(editor.values.sellerDiscount),
-        adsPerUnit: normalizeNullableIdr(editor.values.adsPerUnit),
-        returnsPerUnit: normalizeNullableIdr(editor.values.returnsPerUnit),
-        otherFixedPerUnit: normalizeNullableIdr(editor.values.otherFixedPerUnit),
-        currencyCode: "IDR",
-      },
-      source: {
-        ...(editor.values.cogs.trim() !== "" ? { cogs: editor.sources.cogs } : {}),
-        ...(editor.values.packaging.trim() !== "" ? { packaging: editor.sources.packaging } : {}),
-        ...(editor.values.sellerDiscount.trim() !== ""
-          ? { sellerDiscount: editor.sources.sellerDiscount }
-          : {}),
-        ...(editor.values.adsPerUnit.trim() !== ""
-          ? { adsPerUnit: editor.sources.adsPerUnit }
-          : {}),
-        ...(editor.values.returnsPerUnit.trim() !== ""
-          ? { returnsPerUnit: editor.sources.returnsPerUnit }
-          : {}),
-        ...(editor.values.otherFixedPerUnit.trim() !== ""
-          ? { otherFixedPerUnit: editor.sources.otherFixedPerUnit }
-          : {}),
-      },
-      assumptions,
-    };
-
-    try {
-      const res = await apiPatch<PatchProductCostResponseDto>(
-        `/api/products/${editor.product.id}/cost`,
-        payload,
-        { idempotencyKey: generateClientUuid() },
-      );
-      const invMsg =
-        res.invalidated.proposalCount > 0 || res.invalidated.recommendationCount > 0
-          ? ` (${res.invalidated.recommendationCount} rekomendasi & ${res.invalidated.proposalCount} usulan lama ditandai tidak berlaku lagi).`
-          : "";
-      setSaveNotice(
-        `Biaya "${editor.product.name}" disimpan sebagai versi v${res.cost.version} (${
-          getCostCompletenessPresentation(res.cost.completeness).label
-        })${invMsg}`,
-      );
-      setEditor(null);
-      await loadCatalog();
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Gagal menyimpan perubahan biaya produk.");
-    } finally {
-      setSavingCost(false);
-    }
+  function goTo(next: number) {
+    setPosition({ key: pageKey, page: next });
+    listRef.current?.scrollIntoView({ block: "start" });
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-extrabold tracking-tight text-text-primary">
-          Produk &amp; Biaya
-        </h1>
-        <p className="mt-1 text-sm text-text-secondary">
-          Kelola 6 komponen biaya tetap per unit untuk setiap produk master dan pantau margin
-          masing-masing listing toko. Data biaya kosong (null) tidak pernah dianggap Rp0.
-        </p>
-      </div>
+    <div className="space-y-4 md:space-y-6">
+      <PageHeader title="Produk" description="Modal, harga, dan untung tiap barang." />
 
-      {/* Filters */}
-      <section
-        aria-label="Filter produk"
-        className="rounded-[18px] border border-border-control/30 bg-surface-card p-4"
-      >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label
-              htmlFor="prod-search"
-              className="block text-xs font-semibold text-text-secondary"
-            >
-              Cari produk / SKU
-            </label>
-            <div className="relative mt-1">
+      {errorMsg && <LoadError message={errorMsg} onRetry={() => void load()} />}
+
+      {incompleteCount > 0 && group !== "NO_COST" && (
+        <Banner
+          id="incomplete-heading"
+          title={`${incompleteCount} produk belum ada modal`}
+          detail="Untungnya baru bisa dihitung setelah harga modal diisi."
+        >
+          <Button
+            variant="primary"
+            onClick={() => {
+              if (onlyMissing) return setEditing(onlyMissing);
+              showAll();
+              setGroup("NO_COST");
+            }}
+          >
+            Isi modal
+          </Button>
+        </Banner>
+      )}
+
+      <section ref={listRef} aria-label="Daftar produk" className="@container scroll-mt-4">
+        {searchable && (
+          <div className="mb-4 flex flex-wrap items-center gap-3 @2xl:mb-5">
+            {result && (
+              <div className="min-w-0 @max-4xl:order-last @max-4xl:w-full @4xl:mr-auto">
+                <FilterTabs
+                  label="Kelompok produk"
+                  options={tabs}
+                  value={group}
+                  onChange={setGroup}
+                />
+              </div>
+            )}
+            <div className="relative min-w-0 flex-1 @4xl:max-w-72">
+              <label htmlFor="prod-search" className="sr-only">
+                Cari nama atau SKU
+              </label>
               <Search
-                className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-text-secondary"
+                className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-text-secondary"
                 aria-hidden="true"
               />
               <input
+                ref={searchRef}
                 id="prod-search"
                 type="search"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Nama produk atau SKU..."
-                className="min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card pl-9 pr-3 text-sm text-text-primary"
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Cari nama atau SKU"
+                className={cx(
+                  FIELD_CLASS,
+                  "pl-10 [&::-webkit-search-cancel-button]:hidden",
+                  query && "pr-11",
+                )}
               />
-            </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="prod-completeness"
-              className="block text-xs font-semibold text-text-secondary"
-            >
-              Kelengkapan Biaya
-            </label>
-            <select
-              id="prod-completeness"
-              value={completenessFilter}
-              onChange={(e) => setCompletenessFilter(e.target.value as CostCompleteness | "")}
-              className="mt-1 min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card px-3 text-sm text-text-primary"
-            >
-              <option value="">Semua status biaya</option>
-              <option value="COMPLETE">Biaya lengkap (COMPLETE)</option>
-              <option value="ESTIMATED">Biaya perkiraan (ESTIMATED)</option>
-              <option value="INCOMPLETE">Biaya belum lengkap (INCOMPLETE)</option>
-            </select>
-          </div>
-
-          <div>
-            <label
-              htmlFor="prod-connection"
-              className="block text-xs font-semibold text-text-secondary"
-            >
-              Toko / Koneksi
-            </label>
-            <select
-              id="prod-connection"
-              value={connectionFilter}
-              onChange={(e) => setConnectionFilter(e.target.value)}
-              className="mt-1 min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card px-3 text-sm text-text-primary"
-            >
-              <option value="">Semua toko</option>
-              {connections.map((conn) => (
-                <option key={conn.id} value={conn.id}>
-                  {conn.displayName} ({formatProviderLabel(conn.provider)})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label
-              htmlFor="prod-category"
-              className="block text-xs font-semibold text-text-secondary"
-            >
-              Kategori
-            </label>
-            <div className="relative mt-1">
-              <Filter
-                className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-text-secondary"
-                aria-hidden="true"
-              />
-              <input
-                id="prod-category"
-                type="text"
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                placeholder="Contoh: Kuliner, Fashion..."
-                className="min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card pl-9 pr-3 text-sm text-text-primary"
-              />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {saveNotice && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-3 rounded-2xl border border-status-ok/40 bg-status-ok/10 p-4 text-sm text-status-ok"
-        >
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{saveNotice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSaveNotice(null)}
-            className="text-xs font-bold underline"
-          >
-            Tutup
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-2xl border border-danger/40 bg-danger/10 p-4 text-sm text-danger"
-        >
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-          <span>{errorMsg}</span>
-        </div>
-      )}
-
-      {loading ? (
-        <p className="text-sm text-text-secondary">Memuat katalog produk...</p>
-      ) : products.length === 0 ? (
-        <div className="rounded-[18px] border border-border-control/30 bg-surface-card p-8 text-center text-sm text-text-secondary">
-          Tidak ada produk yang cocok dengan filter saat ini.
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {products.map((product) => {
-            const costBadge = getCostCompletenessPresentation(product.cost?.completeness);
-            const rawSources = (product.cost?.source ?? {}) as Record<string, unknown>;
-            return (
-              <article
-                key={product.id}
-                className="rounded-[18px] border border-border-control/30 bg-surface-card p-5 shadow-sm"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-bold text-text-primary">{product.name}</h2>
-                      <span
-                        className={`inline-flex rounded-lg border px-2.5 py-0.5 text-xs font-semibold ${getBadgeClasses(
-                          costBadge.tone,
-                        )}`}
-                      >
-                        {costBadge.label}
-                      </span>
-                      {product.cost && (
-                        <span className="rounded-lg border border-border-control/30 bg-surface-canvas px-2 py-0.5 text-xs font-medium text-text-secondary">
-                          Versi biaya v{product.cost.version}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-xs text-text-secondary">
-                      SKU: {product.sku ?? "Belum ada"} · Kategori: {product.category ?? "Umum"} ·
-                      Satuan: {product.unit}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => openCostEditor(product)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-border-control bg-surface-card px-4 py-2 text-xs font-bold text-text-primary hover:bg-surface-canvas"
-                  >
-                    <Edit3 className="h-4 w-4" aria-hidden="true" />
-                    <span>{product.cost ? "Ubah Biaya (Versi Baru)" : "Lengkapi Biaya"}</span>
-                  </button>
-                </div>
-
-                {/* 6 Canonical Cost Components + Provenance */}
-                <dl className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl border border-border-control/20 bg-surface-canvas p-3.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
-                  {COST_FIELDS.map((field) => {
-                    const value = product.cost?.[field.key] ?? null;
-                    const src = rawSources[field.key];
-                    return (
-                      <div key={field.key}>
-                        <dt className="text-text-secondary">
-                          {field.label.replace(" (Wajib)", "")}
-                        </dt>
-                        <dd className="mt-0.5 font-bold text-text-primary">
-                          {value === null ? (
-                            <span className="text-danger">Belum diisi</span>
-                          ) : (
-                            formatIdr(value)
-                          )}
-                        </dd>
-                        <dd className="text-[11px] text-text-secondary">
-                          {value === null ? "Null (bukan Rp0)" : formatCostSourceLabel(src)}
-                        </dd>
-                      </div>
-                    );
-                  })}
-                </dl>
-
-                {/* Nested Listings */}
-                <div className="mt-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-bold uppercase tracking-wide text-text-secondary">
-                      Listing Toko ({product.listings.length})
-                    </h3>
-                    {product.hasMoreListings && (
-                      <span className="text-xs font-medium text-amber-950">
-                        Menampilkan 10 listing pertama pada produk ini.
-                      </span>
-                    )}
-                  </div>
-
-                  {product.listings.length === 0 ? (
-                    <p className="mt-2 text-xs text-text-secondary">
-                      Belum ada listing toko terhubung ke produk ini.
-                    </p>
-                  ) : (
-                    <div className="mt-2 overflow-x-auto">
-                      <table className="w-full min-w-[640px] text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-border-control/25 text-text-secondary">
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Toko &amp; Varian
-                            </th>
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Harga Jual
-                            </th>
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Potongan Toko
-                            </th>
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Untung / Unit
-                            </th>
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Margin
-                            </th>
-                            <th scope="col" className="pb-2 pr-3 font-semibold">
-                              Harga Impas
-                            </th>
-                            <th scope="col" className="pb-2 font-semibold">
-                              Status Data
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border-control/15">
-                          {product.listings.map((listing) => {
-                            const prof = listing.profitability;
-                            const fresh = getFreshnessPresentation(listing.freshness);
-                            const exclusion = formatExclusionReason(prof?.exclusionReason);
-                            return (
-                              <tr key={listing.id}>
-                                <td className="py-2.5 pr-3">
-                                  <div className="font-semibold text-text-primary">
-                                    {formatProviderLabel(listing.provider)}
-                                  </div>
-                                  <div className="text-text-secondary">
-                                    {listing.variantLabel ?? listing.externalListingId}
-                                  </div>
-                                  {exclusion && (
-                                    <div className="mt-1 text-[11px] font-medium text-danger">
-                                      {exclusion}
-                                    </div>
-                                  )}
-                                  {listing.requiresReconciliation && (
-                                    <div className="mt-1 text-[11px] font-bold text-danger">
-                                      Karantina UNVERIFIED — perlu rekonsiliasi
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="py-2.5 pr-3 font-semibold text-text-primary">
-                                  {formatIdr(listing.price, { fallback: "Belum ada" })}
-                                </td>
-                                <td className="py-2.5 pr-3 text-text-secondary">
-                                  {formatPercentFromDecimalRate(prof?.effectiveFeeRate, "—")}
-                                </td>
-                                <td className="py-2.5 pr-3 font-semibold text-text-primary">
-                                  {prof?.eligible
-                                    ? formatIdr(prof.contributionPerUnit, { signed: true })
-                                    : "—"}
-                                </td>
-                                <td className="py-2.5 pr-3 font-bold text-text-primary">
-                                  {prof?.eligible
-                                    ? formatPercentFromDecimalRate(prof.margin)
-                                    : "Dikecualikan"}
-                                </td>
-                                <td className="py-2.5 pr-3 text-text-secondary">
-                                  {prof?.eligible ? formatIdr(prof.breakEvenPrice) : "—"}
-                                </td>
-                                <td className="py-2.5">
-                                  <span
-                                    className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${getBadgeClasses(
-                                      fresh.tone,
-                                    )}`}
-                                  >
-                                    {fresh.label}
-                                  </span>
-                                  <div className="mt-0.5 text-[11px] text-text-secondary">
-                                    {formatDateTimeId(listing.observedAt, "Belum disinkronkan")}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Accessible 6-Component Cost Editor Modal */}
-      {editor && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="cost-editor-title"
-        >
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[18px] border border-border-control/40 bg-surface-card p-6 shadow-xl">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <h2 id="cost-editor-title" className="text-lg font-bold text-text-primary">
-                  Atur 6 Komponen Biaya — {editor.product.name}
-                </h2>
-                <p className="mt-0.5 text-xs text-text-secondary">
-                  Versi saat ini: v{editor.product.cost?.version ?? 0}. Perubahan akan menyimpan
-                  versi biaya baru (immutable). Kosongkan input bila biaya belum diketahui (null),
-                  isi &quot;0&quot; hanya jika biayanya benar-benar Rp0.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditor(null)}
-                disabled={savingCost}
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-border-control/40 text-text-secondary hover:bg-surface-canvas"
-                aria-label="Tutup editor biaya"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleSaveCost(e)} className="mt-5 space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                {COST_FIELDS.map((field) => (
-                  <div
-                    key={field.key}
-                    className="rounded-xl border border-border-control/25 bg-surface-canvas p-3"
-                  >
-                    <label
-                      htmlFor={`cost-${field.key}`}
-                      className="block text-xs font-bold text-text-primary"
-                    >
-                      {field.label}
-                    </label>
-                    <input
-                      id={`cost-${field.key}`}
-                      type="text"
-                      inputMode="numeric"
-                      value={editor.values[field.key]}
-                      onChange={(e) =>
-                        setEditor((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                values: { ...prev.values, [field.key]: e.target.value },
-                              }
-                            : prev,
-                        )
-                      }
-                      placeholder="Kosong = belum diisi (null)"
-                      className="mt-1.5 min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card px-3 text-sm text-text-primary"
-                    />
-                    <label
-                      htmlFor={`cost-source-${field.key}`}
-                      className="mt-2 block text-[11px] font-medium text-text-secondary"
-                    >
-                      Sumber data
-                    </label>
-                    <select
-                      id={`cost-source-${field.key}`}
-                      value={editor.sources[field.key]}
-                      onChange={(e) =>
-                        setEditor((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                sources: {
-                                  ...prev.sources,
-                                  [field.key]: e.target.value as CostSource,
-                                },
-                              }
-                            : prev,
-                        )
-                      }
-                      className="mt-1 min-h-[38px] w-full rounded-lg border border-border-control/70 bg-surface-card px-2.5 text-xs text-text-primary"
-                    >
-                      {COST_SOURCE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {editor.sources[field.key] === "ESTIMATE" && (
-                      <div className="mt-2">
-                        <label
-                          htmlFor={`cost-estimate-${field.key}`}
-                          className="block text-[11px] font-semibold text-amber-950"
-                        >
-                          Dasar perkiraan (wajib)
-                        </label>
-                        <input
-                          id={`cost-estimate-${field.key}`}
-                          type="text"
-                          value={editor.estimateNotes[field.key]}
-                          onChange={(e) =>
-                            setEditor((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    estimateNotes: {
-                                      ...prev.estimateNotes,
-                                      [field.key]: e.target.value,
-                                    },
-                                  }
-                                : prev,
-                            )
-                          }
-                          placeholder="Contoh: Rata-rata belanja 3 bulan terakhir"
-                          className="mt-1 min-h-[38px] w-full rounded-lg border border-amber-700/50 bg-surface-card px-2.5 text-xs text-text-primary"
-                        />
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              <div>
-                <label
-                  htmlFor="cost-assumptions-note"
-                  className="block text-xs font-bold text-text-primary"
-                >
-                  Catatan Asumsi Biaya (Opsional)
-                </label>
-                <input
-                  id="cost-assumptions-note"
-                  type="text"
-                  value={editor.note}
-                  onChange={(e) =>
-                    setEditor((prev) => (prev ? { ...prev, note: e.target.value } : prev))
-                  }
-                  placeholder="Contoh: HPP berdasarkan nota supplier bulan ini"
-                  className="mt-1 min-h-[44px] w-full rounded-xl border border-border-control bg-surface-card px-3 text-sm text-text-primary"
-                />
-              </div>
-
-              <p className="rounded-xl border border-border-control/25 bg-surface-canvas p-3 text-xs text-text-secondary">
-                <strong>Catatan penting:</strong> Jangan masukkan persen potongan marketplace di
-                sini. Potongan marketplace dikelola terpisah pada halaman <strong>Toko</strong> agar
-                tidak terhitung ganda.
-              </p>
-
-              {saveError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-danger/40 bg-danger/10 p-3 text-xs text-danger"
-                >
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{saveError}</span>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2">
+              {query && (
                 <button
                   type="button"
-                  onClick={() => setEditor(null)}
-                  disabled={savingCost}
-                  className="min-h-[44px] rounded-xl border border-border-control px-4 py-2 text-sm font-semibold text-text-primary hover:bg-surface-canvas"
+                  aria-label="Hapus pencarian"
+                  onClick={() => {
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
+                  className="absolute inset-y-0 right-0 inline-flex w-11 items-center justify-center rounded-control text-text-secondary hover:text-text-primary"
                 >
-                  Batal
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
-                <button
-                  type="submit"
-                  disabled={savingCost}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-action-bg px-5 py-2 text-sm font-bold text-on-action hover:brightness-95 disabled:opacity-50"
-                >
-                  {savingCost && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                  <span>Simpan Versi Biaya Baru</span>
-                </button>
-              </div>
-            </form>
+              )}
+            </div>
+            <Button variant="quiet" aria-haspopup="dialog" onClick={() => setFilterOpen(true)}>
+              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+              Saring
+            </Button>
+            {activeFilters.length > 0 && (
+              <ul aria-label="Saringan aktif" className="order-last flex w-full flex-wrap gap-2">
+                {activeFilters.map(({ label, clear }) => (
+                  <li key={label}>
+                    <button
+                      type="button"
+                      onClick={clear}
+                      aria-label={`Hapus saringan ${label}`}
+                      className="inline-flex min-h-11 items-center gap-2 rounded-control bg-action-soft px-3.5 text-[13px] font-semibold transition hover:brightness-95"
+                    >
+                      {label}
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
-        </div>
+        )}
+
+        {!result ? (
+          loading && <ProductCardSkeletons />
+        ) : items.length === 0 ? (
+          <Card>
+            {narrowed ? (
+              <EmptyState
+                icon={Search}
+                title={term ? `"${term}" tidak ketemu` : "Tidak ada yang cocok"}
+                action={<Button onClick={showAll}>Lihat semua produk</Button>}
+              >
+                {term ? "Coba nama lain atau kode SKU." : "Belum ada produk dengan saringan ini."}
+              </EmptyState>
+            ) : group === "ALL" ? (
+              <EmptyState
+                icon={Package}
+                title="Belum ada produk"
+                action={
+                  <Link href="/toko" className={buttonClass("primary")}>
+                    Buka Toko
+                  </Link>
+                }
+              >
+                Ambil data dari toko dulu untuk mengisi daftar ini.
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={CircleCheck}
+                title={
+                  group === "NO_COST"
+                    ? "Semua produk sudah ada modalnya"
+                    : "Tidak ada yang untungnya tipis"
+                }
+                action={<Button onClick={showAll}>Lihat semua produk</Button>}
+              >
+                {group === "NO_COST"
+                  ? "Tidak ada lagi yang perlu diisi."
+                  : `Semua harga yang bisa dihitung sudah sampai target ${target}.`}
+              </EmptyState>
+            )}
+          </Card>
+        ) : (
+          <div className={cx("transition-opacity", loading && "opacity-60")}>
+            <ul className={PRODUCT_GRID_CLASS}>
+              {items.map((product) => (
+                <ProductCard
+                  key={product.id}
+                  product={product}
+                  onOpen={() => setOpenId(product.id)}
+                  onFillCost={() => setEditing(product)}
+                />
+              ))}
+            </ul>
+            {result.hasMore && page === pageCount && (
+              <p className="mt-5 text-sm leading-5 text-text-secondary">
+                Baru {formatCount(loaded.length)} produk pertama yang ditampilkan. Cari nama atau
+                SKU untuk menemukan yang lain.
+              </p>
+            )}
+            <div className="mt-5">
+              <Pagination
+                bare
+                label="Halaman daftar produk"
+                page={page}
+                pageCount={pageCount}
+                hasNext={page < pageCount}
+                onPrevious={() => goTo(page - 1)}
+                onNext={() => goTo(page + 1)}
+              />
+            </div>
+          </div>
+        )}
+      </section>
+
+      <Toast message={toast} onClose={() => setToast(null)} />
+
+      {filterOpen && (
+        <Dialog
+          title="Saring produk"
+          closeLabel="Tutup saringan"
+          size="sm"
+          onClose={() => setFilterOpen(false)}
+        >
+          <DialogBody>
+            <Select
+              label="Toko"
+              value={connectionId}
+              onChange={(event) => setConnectionId(event.target.value)}
+            >
+              <option value="">Semua toko</option>
+              {connections.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {displayName(entry.displayName)}
+                </option>
+              ))}
+            </Select>
+            <Select
+              label="Kategori"
+              value={category}
+              onChange={(event) => setCategory(event.target.value)}
+            >
+              <option value="">Semua kategori</option>
+              {categories.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </Select>
+          </DialogBody>
+          <DialogFooter>
+            <Button
+              disabled={activeFilters.length === 0}
+              onClick={() => activeFilters.forEach(({ clear }) => clear())}
+            >
+              Hapus saringan
+            </Button>
+            <Button variant="primary" onClick={() => setFilterOpen(false)}>
+              Lihat produk
+            </Button>
+          </DialogFooter>
+        </Dialog>
+      )}
+      {open && (
+        <ProductDetail
+          key={open.id}
+          product={open}
+          onClose={() => setOpenId(null)}
+          onEditCost={() => {
+            setEditing(open);
+            setOpenId(null);
+          }}
+        />
+      )}
+      {editing && (
+        <CostEditor
+          product={editing}
+          onClose={() => setEditing(null)}
+          onSaved={(message) => {
+            setEditing(null);
+            setToast(message);
+            window.dispatchEvent(new Event("carilaba:proposals-changed"));
+            void load();
+          }}
+        />
       )}
     </div>
   );
@@ -787,7 +463,7 @@ function ProdukPageContent() {
 export default function ProdukPage() {
   return (
     <Suspense
-      fallback={<p className="text-sm text-text-secondary">Memuat halaman Produk &amp; Biaya...</p>}
+      fallback={<SkeletonRows rows={5} label="Memuat halaman Produk..." className="h-20" />}
     >
       <ProdukPageContent />
     </Suspense>

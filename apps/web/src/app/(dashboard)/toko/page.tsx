@@ -3,383 +3,508 @@
 import type {
   ConnectionDto,
   ListConnectionsResponseDto,
+  NestedListingDto,
   SimulatorFailMode,
   SyncConnectionResponseDto,
   UpdateConnectionFaultModeRequest,
   UpdateConnectionFaultModeResponseDto,
 } from "@carilaba/domain";
 import { SIMULATOR_FAIL_MODES } from "@carilaba/domain";
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  FlaskConical,
-  Loader2,
-  RefreshCw,
-  Store,
-  X,
-} from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Check, ChevronDown, Loader2, Minus, RefreshCw, Store } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 
+import { Banner } from "@/components/ui/blocks";
+import {
+  Button,
+  Card,
+  CardTitle,
+  cx,
+  EmptyState,
+  LoadError,
+  Notice,
+  PageHeader,
+  Select,
+  SkeletonRows,
+  StatusText,
+  Toast,
+  type ToastMessage,
+} from "@/components/ui/primitives";
+import { StoreMark } from "@/components/ui/product-visuals";
 import { useSession } from "@/components/ui/session-provider";
 import { apiGet, apiPatch, apiPost, generateClientUuid } from "@/lib/ui/api-client";
+import { fetchCatalogPart } from "@/lib/ui/catalog";
 import {
-  formatDateTimeId,
-  formatPercentFromDecimalRate,
-  formatProviderLabel,
-  getBadgeClasses,
-  SIMULATOR_FAIL_MODE_LABELS,
+  displayName,
+  formatCount,
+  formatDayTimeId,
+  formatRatePercent,
+  getConnectionStatusPresentation,
+  lowerFirst,
+  profitLevel,
+  relativeBarPercent,
+  SIMULATOR_FAIL_MODE_COPY,
+  TARGET_MARGIN_RATE,
 } from "@/lib/ui/format";
+
+/** Hitungan per toko membaca sampai 1.000 produk, sama dengan grafik di Beranda. */
+const COUNT_PAGES = 10;
+const target = formatRatePercent(TARGET_MARGIN_RATE);
 
 const CAPABILITY_ROWS: {
   readonly key: keyof ConnectionDto["capabilities"];
   readonly label: string;
 }[] = [
-  { key: "readProducts", label: "Baca katalog produk" },
-  { key: "readPrice", label: "Baca harga aktual (read-back)" },
-  { key: "writePrice", label: "Ubah harga (setelah persetujuan)" },
-  { key: "readOrders", label: "Baca pesanan (MVP Lanjutan)" },
-  { key: "readStock", label: "Baca stok (MVP Lanjutan)" },
-  { key: "writeStock", label: "Ubah stok (Visi — nonaktif di MVP)" },
+  { key: "readProducts", label: "Membaca daftar produk" },
+  { key: "readPrice", label: "Membaca harga" },
+  { key: "writePrice", label: "Mengubah harga setelah Anda setujui" },
+  { key: "readOrders", label: "Membaca pesanan" },
+  { key: "readStock", label: "Membaca stok" },
+  { key: "writeStock", label: "Mengubah stok" },
 ];
 
 export default function TokoPage() {
   const { session } = useSession();
-  const [connections, setConnections] = useState<ConnectionDto[]>([]);
+  const [connections, setConnections] = useState<readonly ConnectionDto[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [savingFaultId, setSavingFaultId] = useState<string | null>(null);
-  const [faultDrafts, setFaultDrafts] = useState<Record<string, SimulatorFailMode>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  /** `null` selama belum terbaca; kartu tokonya tetap tampil tanpa hitungan ini. */
+  const [listings, setListings] = useState<readonly NestedListingDto[] | null>(null);
 
-  const loadConnections = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
-    setErrorMsg(null);
     try {
-      const res = await apiGet<ListConnectionsResponseDto>("/api/connections");
+      const res = await apiGet<ListConnectionsResponseDto>("/api/connections", signal);
       setConnections(res.items);
-      const nextDrafts: Record<string, SimulatorFailMode> = {};
-      for (const conn of res.items) {
-        nextDrafts[conn.id] = conn.simulatorFailMode ?? "NORMAL";
-      }
-      setFaultDrafts(nextDrafts);
+      setLoadError(null);
+      fetchCatalogPart(signal, COUNT_PAGES)
+        .then(({ items }) => setListings(items.flatMap((product) => product.listings)))
+        .catch(() => undefined);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Gagal memuat daftar koneksi toko.");
+      if (signal?.aborted) return;
+      setLoadError(err instanceof Error ? err.message : "Periksa internet Anda.");
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    async function init() {
+    const controller = new AbortController();
+    void Promise.resolve().then(() => load(controller.signal));
+    return () => controller.abort();
+  }, [load]);
+
+  /** Satu toko yang gagal tidak menghentikan toko lain; hasil tiap toko dilaporkan apa adanya. */
+  async function handleSync(targets: readonly ConnectionDto[]) {
+    setSyncing(true);
+    setActionError(null);
+    setToast(null);
+    const succeeded: string[] = [];
+    const failed: string[] = [];
+    for (const target of targets) {
+      const name = displayName(target.displayName);
       try {
-        const res = await apiGet<ListConnectionsResponseDto>("/api/connections");
-        if (cancelled) return;
-        setConnections(res.items);
-        const nextDrafts: Record<string, SimulatorFailMode> = {};
-        for (const conn of res.items) {
-          nextDrafts[conn.id] = conn.simulatorFailMode ?? "NORMAL";
-        }
-        setFaultDrafts(nextDrafts);
-        setErrorMsg(null);
+        const res = await apiPost<SyncConnectionResponseDto>(
+          `/api/connections/${target.id}/sync`,
+          {},
+          { idempotencyKey: generateClientUuid() },
+        );
+        succeeded.push(`${name} ${res.synced} harga`);
       } catch (err) {
-        if (cancelled) return;
-        setErrorMsg(err instanceof Error ? err.message : "Gagal memuat daftar koneksi toko.");
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        failed.push(`${name}: ${err instanceof Error ? err.message : "gagal."}`);
       }
     }
-    void init();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  async function handleSync(connection: ConnectionDto) {
-    setSyncingId(connection.id);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const res = await apiPost<SyncConnectionResponseDto>(
-        `/api/connections/${connection.id}/sync`,
-        {},
-        { idempotencyKey: generateClientUuid() },
-      );
-      setNotice(
-        `Sinkronisasi ${connection.displayName} berhasil (${res.synced} listing diperbarui).`,
-      );
-      await loadConnections();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : `Sinkronisasi ${connection.displayName} gagal.`,
-      );
-    } finally {
-      setSyncingId(null);
+    await load();
+    if (succeeded.length > 0) {
+      setToast({ title: "Data terbaru sudah diambil", detail: `${succeeded.join(", ")}.` });
     }
+    if (failed.length > 0) setActionError(failed.join(" "));
+    setSyncing(false);
+    window.dispatchEvent(new Event("carilaba:proposals-changed"));
   }
 
-  async function handleUpdateFaultMode(connection: ConnectionDto) {
-    const mode = faultDrafts[connection.id] ?? "NORMAL";
-    setSavingFaultId(connection.id);
-    setErrorMsg(null);
-    setNotice(null);
+  const active = connections?.filter((conn) => conn.status === "CONNECTED") ?? [];
+  const simulators = session?.workspace.isDemo
+    ? (connections?.filter((conn) => conn.isSimulator) ?? [])
+    : [];
+
+  return (
+    <div className="space-y-4 md:space-y-6">
+      <PageHeader title="Toko" description="Sumber harga dan produk Anda." />
+
+      {loadError && <LoadError message={loadError} onRetry={() => void load()} />}
+      {actionError && (
+        <Notice
+          tone="danger"
+          role="alert"
+          title="Belum berhasil"
+          onDismiss={() => setActionError(null)}
+        >
+          {actionError}
+        </Notice>
+      )}
+
+      {!connections ? (
+        loading && <SkeletonRows rows={3} label="Memuat daftar toko..." className="h-40" />
+      ) : connections.length === 0 ? (
+        <Card>
+          <EmptyState icon={Store} title="Belum ada toko tersambung">
+            Toko yang tersambung akan muncul di halaman ini.
+          </EmptyState>
+        </Card>
+      ) : (
+        <>
+          <Banner
+            id="stores-connected"
+            title={
+              active.length === connections.length
+                ? `${connections.length} toko tersambung`
+                : `${active.length} dari ${connections.length} toko tersambung`
+            }
+            detail="Ambil data lagi bila ada harga yang Anda ubah langsung di toko."
+          >
+            <Button
+              variant="primary"
+              disabled={syncing}
+              onClick={() => void handleSync(connections)}
+            >
+              <RefreshCw className={cx("h-4 w-4", syncing && "animate-spin")} aria-hidden="true" />
+              {syncing ? "Mengambil data..." : "Ambil data terbaru"}
+            </Button>
+          </Banner>
+
+          <div className="grid gap-4 md:gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
+            <div className="grid min-w-0 gap-4 md:gap-6">
+              {connections.map((conn) => (
+                <StoreCard
+                  key={conn.id}
+                  connection={conn}
+                  listings={listings?.filter((entry) => entry.connectionId === conn.id) ?? null}
+                  busy={syncing}
+                  onRetry={() => void handleSync([conn])}
+                />
+              ))}
+            </div>
+            <Capabilities connections={connections} />
+          </div>
+          {simulators.length > 0 && (
+            <FaultTests
+              connections={simulators}
+              onApplied={async (message) => {
+                setToast(message);
+                await load();
+              }}
+              onError={setActionError}
+            />
+          )}
+        </>
+      )}
+
+      <Toast message={toast} onClose={() => setToast(null)} />
+    </div>
+  );
+}
+
+function StoreCard({
+  connection,
+  listings,
+  busy,
+  onRetry,
+}: {
+  readonly connection: ConnectionDto;
+  readonly listings: readonly NestedListingDto[] | null;
+  readonly busy: boolean;
+  readonly onRetry: () => void;
+}) {
+  const headingId = `conn-${connection.id}`;
+  return (
+    <Card aria-labelledby={headingId} className="@container flex flex-col">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <StoreMark provider={connection.provider} size="lg" />
+        <div className="min-w-0 flex-1">
+          <CardTitle id={headingId}>{displayName(connection.displayName)}</CardTitle>
+          <p className="mt-0.5 text-[13px] leading-5 text-text-secondary">
+            {connection.isSimulator && (
+              <>
+                <span>Simulator</span>,{" "}
+              </>
+            )}
+            data diambil {lowerFirst(formatDayTimeId(connection.lastSyncedAt, "belum pernah"))}
+          </p>
+        </div>
+        <StatusText
+          value={getConnectionStatusPresentation(connection.status)}
+          className="@max-sm:w-full"
+        />
+      </div>
+      <dl className="mt-6 mb-auto grid gap-x-10 gap-y-5 @lg:grid-cols-2">
+        <StoreFact
+          label="Potongan tiap penjualan"
+          value={connection.feeRate ? formatRatePercent(connection.feeRate) : "Belum ada"}
+          bar={[{ fill: "bg-chart-cost", percent: relativeBarPercent(connection.feeRate, 1) }]}
+          note="Diambil toko dari harga jual."
+        />
+        <StoreHealth listings={listings} />
+      </dl>
+      {connection.lastSyncErrorCode && (
+        <Notice
+          tone="danger"
+          className="mt-5"
+          title="Pengambilan data terakhir gagal"
+          action={
+            <Button disabled={busy} onClick={onRetry}>
+              Coba lagi
+            </Button>
+          }
+        >
+          Kode kendala: {connection.lastSyncErrorCode}
+        </Notice>
+      )}
+    </Card>
+  );
+}
+
+/** Berapa harga di toko ini yang untungnya sudah sampai target. Marginnya dari backend. */
+function StoreHealth({ listings }: { readonly listings: readonly NestedListingDto[] | null }) {
+  const label = `Untung sudah ${target} atau lebih`;
+  if (!listings) return <StoreFact label={label} value="Dihitung..." bar={[]} note=" " />;
+  if (listings.length === 0) {
+    return (
+      <StoreFact label={label} value="Belum ada" bar={[]} note="Belum ada barang di toko ini." />
+    );
+  }
+  const margins = listings.flatMap(({ profitability }) =>
+    profitability?.eligible && profitability.margin ? [profitability.margin] : [],
+  );
+  const reached = margins.filter((margin) => profitLevel(margin) === "reached").length;
+  const below = margins.length - reached;
+  const unknown = listings.length - margins.length;
+  const share = (count: number) => relativeBarPercent(String(count), listings.length);
+  const rest = [
+    below > 0 && `${formatCount(below)} belum sampai`,
+    unknown > 0 && `${formatCount(unknown)} belum bisa dihitung`,
+  ].filter(Boolean);
+  return (
+    <StoreFact
+      label={label}
+      value={
+        <>
+          {formatCount(reached)}{" "}
+          <span className="text-sm leading-5 font-normal tracking-normal text-text-secondary">
+            dari {formatCount(listings.length)} harga
+          </span>
+        </>
+      }
+      bar={[
+        { fill: "bg-chart-good", percent: share(reached) },
+        { fill: "bg-chart-thin", percent: share(below) },
+      ]}
+      note={rest.length > 0 ? `${rest.join(", ")}.` : "Semuanya sudah sampai target."}
+    />
+  );
+}
+
+/** Satu angka dengan batangnya; kedua angka di kartu toko bentuknya sama supaya mudah dibandingkan. */
+function StoreFact({
+  label,
+  value,
+  bar,
+  note,
+}: {
+  readonly label: string;
+  readonly value: ReactNode;
+  readonly bar: readonly { readonly fill: string; readonly percent: number }[];
+  readonly note: string;
+}) {
+  return (
+    <div>
+      <dt className="text-sm leading-5 text-text-secondary">{label}</dt>
+      <dd className="mt-1 text-[28px] leading-9 font-extrabold tracking-[-0.03em] tabular-nums">
+        {value}
+      </dd>
+      <dd aria-hidden="true" className="mt-2 flex h-3 gap-0.5 rounded-[4px] bg-chart-track">
+        {bar
+          .filter(({ percent }) => percent > 0)
+          .map(({ fill, percent }) => (
+            <span
+              key={fill}
+              className={cx("rounded-[4px]", fill)}
+              style={{ width: `${percent}%` }}
+            />
+          ))}
+      </dd>
+      <dd className="mt-2 min-h-[18px] text-[13px] leading-[18px] text-text-secondary">{note}</dd>
+    </div>
+  );
+}
+
+/** Yang sudah bisa di atas, yang belum di bawah. Penanda toko hanya muncul bila tokonya berbeda. */
+function Capabilities({ connections }: { readonly connections: readonly ConnectionDto[] }) {
+  const rows = CAPABILITY_ROWS.map((row) => ({
+    ...row,
+    stores: connections.filter((conn) => conn.capabilities[row.key]),
+  })).sort((a, b) => Number(b.stores.length > 0) - Number(a.stores.length > 0));
+  return (
+    <Card aria-labelledby="capability-heading" className="flex min-w-0 flex-col">
+      <CardTitle id="capability-heading">Yang bisa dilakukan CariLaba</CardTitle>
+      <table className="mt-3 w-full text-left text-[15px] leading-5">
+        <tbody className="divide-y divide-hairline">
+          {rows.map(({ key, label, stores }) => {
+            const able = stores.length > 0;
+            const Icon = able ? Check : Minus;
+            return (
+              <tr key={key}>
+                <th scope="row" className="py-3 pr-3 font-medium">
+                  <span className="flex items-start gap-3">
+                    <Icon
+                      className={cx(
+                        "h-5 w-5 shrink-0",
+                        able ? "text-status-ok" : "text-text-secondary",
+                      )}
+                      aria-hidden="true"
+                    />
+                    <span className={cx(!able && "text-text-secondary")}>{label}</span>
+                  </span>
+                </th>
+                <td className="py-3 text-right text-[13px] leading-5 whitespace-nowrap text-text-secondary">
+                  {!able ? (
+                    "Belum bisa"
+                  ) : stores.length === connections.length ? (
+                    <span className="sr-only">Bisa di semua toko</span>
+                  ) : (
+                    <span className="flex justify-end gap-1.5">
+                      {stores.map((store) => (
+                        <StoreMark key={store.id} provider={store.provider} />
+                      ))}
+                      <span className="sr-only">
+                        Bisa di{" "}
+                        {stores.map((store) => displayName(store.displayName)).join(" dan ")}
+                      </span>
+                    </span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="mt-auto border-t border-hairline pt-4 text-[13px] leading-[18px] text-text-secondary">
+        Toko asli seperti Shopee dan Tokopedia belum bisa disambungkan di versi ini.
+      </p>
+    </Card>
+  );
+}
+
+interface FaultTestProps {
+  readonly onApplied: (message: ToastMessage) => Promise<void>;
+  readonly onError: (message: string) => void;
+}
+
+/**
+ * Khusus workspace demo: mengatur cara simulator menjawab perubahan harga berikutnya. Tertutup
+ * karena hanya dipakai saat menguji kegagalan; gangguan yang sedang aktif tetap tertulis.
+ */
+function FaultTests({
+  connections,
+  ...props
+}: FaultTestProps & { readonly connections: readonly ConnectionDto[] }) {
+  const active = connections.filter(
+    ({ simulatorFailMode }) => simulatorFailMode && simulatorFailMode !== "NORMAL",
+  );
+  return (
+    <details className="group rounded-card border border-hairline bg-surface-card">
+      <summary className="flex min-h-16 list-none items-center gap-4 rounded-card px-4 py-3.5 transition-colors hover:bg-surface-subtle sm:px-6 [&::-webkit-details-marker]:hidden">
+        <span className="min-w-0 flex-1">
+          <h2 className="text-[15px] leading-5 font-semibold">Uji gangguan toko contoh</h2>
+          <span
+            className={cx(
+              "mt-0.5 block text-[13px] leading-[18px]",
+              active.length > 0 ? "font-medium text-warn" : "text-text-secondary",
+            )}
+          >
+            {active.length > 0
+              ? `Sedang aktif di ${active.map((conn) => displayName(conn.displayName)).join(" dan ")}`
+              : "Khusus demo, untuk mencoba saat toko menolak atau lambat menjawab"}
+          </span>
+        </span>
+        <ChevronDown
+          className="h-5 w-5 shrink-0 text-text-secondary transition-transform group-open:rotate-180"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="grid gap-x-12 gap-y-6 border-t border-hairline px-4 py-5 sm:px-6 md:grid-cols-2">
+        {connections.map((connection) => (
+          <FaultTest key={connection.id} connection={connection} {...props} />
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function FaultTest({
+  connection,
+  onApplied,
+  onError,
+}: FaultTestProps & { readonly connection: ConnectionDto }) {
+  const name = displayName(connection.displayName);
+  const current = connection.simulatorFailMode ?? "NORMAL";
+  const [saving, setSaving] = useState(false);
+  /** Pilihan yang belum disimpan. */
+  const [draft, setDraft] = useState<SimulatorFailMode | null>(null);
+  const mode = draft ?? current;
+
+  async function apply() {
+    setSaving(true);
     try {
       const res = await apiPatch<UpdateConnectionFaultModeResponseDto>(
         `/api/connections/${connection.id}`,
-        {
-          failMode: mode,
-          failListingId: null,
-        } satisfies UpdateConnectionFaultModeRequest,
+        { failMode: mode, failListingId: null } satisfies UpdateConnectionFaultModeRequest,
         { idempotencyKey: generateClientUuid() },
       );
-      setNotice(`Mode simulasi gangguan ${connection.displayName} diperbarui ke ${res.failMode}.`);
-      await loadConnections();
+      await onApplied({
+        title: "Uji gangguan diterapkan",
+        detail: `${name}: ${SIMULATOR_FAIL_MODE_COPY[res.failMode].label.toLowerCase()}.`,
+      });
+      setDraft(null);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : `Gagal mengubah mode gangguan ${connection.displayName}.`,
-      );
+      onError(err instanceof Error ? err.message : `Uji gangguan ${name} belum tersimpan.`);
     } finally {
-      setSavingFaultId(null);
+      setSaving(false);
     }
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-text-primary">
-            Toko &amp; Koneksi Simulator
-          </h1>
-          <p className="mt-1 text-sm text-text-secondary">
-            Pantau status Toko Simulator A &amp; B, tarif potongan resmi (fee rate), kapabilitas
-            provider, sinkronisasi katalog, serta kontrol simulasi gangguan untuk uji ketahanan.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void loadConnections()}
-          disabled={loading}
-          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-border-control/60 bg-surface-card px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-surface-canvas disabled:opacity-50"
+    <div>
+      <div className="flex items-end gap-2.5">
+        <Select
+          label={name}
+          className="min-w-0 flex-1"
+          value={mode}
+          disabled={saving}
+          onChange={(e) =>
+            setDraft(SIMULATOR_FAIL_MODES.find((entry) => entry === e.target.value) ?? null)
+          }
         >
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-          <span>Muat ulang</span>
-        </button>
+          {SIMULATOR_FAIL_MODES.map((entry) => (
+            <option key={entry} value={entry}>
+              {SIMULATOR_FAIL_MODE_COPY[entry].label}
+            </option>
+          ))}
+        </Select>
+        <Button
+          aria-label={`Terapkan untuk ${name}`}
+          onClick={() => void apply()}
+          disabled={saving || mode === current}
+        >
+          {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+          Terapkan
+        </Button>
       </div>
-
-      {notice && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-3 rounded-2xl border border-status-ok/40 bg-status-ok/10 p-4 text-sm text-status-ok"
-        >
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{notice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setNotice(null)}
-            className="text-xs font-bold underline"
-          >
-            Tutup
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-2xl border border-danger/40 bg-danger/10 p-4 text-sm text-danger"
-        >
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-          <span>{errorMsg}</span>
-        </div>
-      )}
-
-      {loading ? (
-        <p className="text-sm text-text-secondary">Memuat daftar koneksi toko...</p>
-      ) : connections.length === 0 ? (
-        <div className="rounded-[18px] border border-border-control/30 bg-surface-card p-8 text-center text-sm text-text-secondary">
-          Belum ada koneksi toko yang terdaftar pada workspace ini.
-        </div>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-2">
-          {connections.map((conn) => {
-            const isSyncing = syncingId === conn.id;
-            const isSavingFault = savingFaultId === conn.id;
-            const statusTone = conn.status === "CONNECTED" ? "ok" : "danger";
-
-            return (
-              <article
-                key={conn.id}
-                className="flex flex-col justify-between rounded-[18px] border border-border-control/30 bg-surface-card p-6 shadow-sm"
-              >
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex items-start gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-surface-canvas text-text-primary">
-                        <Store className="h-5 w-5" aria-hidden="true" />
-                      </div>
-                      <div>
-                        <h2 className="text-lg font-bold text-text-primary">{conn.displayName}</h2>
-                        <p className="text-xs text-text-secondary">
-                          {formatProviderLabel(conn.provider)} · Kode: <code>{conn.provider}</code>
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {conn.isSimulator && (
-                        <span className="inline-flex items-center gap-1 rounded-lg border border-amber-700/35 bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-950">
-                          <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
-                          SIMULATOR
-                        </span>
-                      )}
-                      <span
-                        className={`inline-flex rounded-lg border px-2.5 py-0.5 text-xs font-semibold ${getBadgeClasses(
-                          statusTone,
-                        )}`}
-                      >
-                        {conn.status}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Authoritative Fee Rate & Freshness */}
-                  <dl className="grid grid-cols-2 gap-3 rounded-xl border border-border-control/20 bg-surface-canvas p-3.5 text-xs">
-                    <div>
-                      <dt className="text-text-secondary">Tarif Potongan Toko (Fee Rate)</dt>
-                      <dd className="mt-1 text-base font-extrabold text-text-primary">
-                        {formatPercentFromDecimalRate(conn.feeRate, "Belum diatur")}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-text-secondary">Sinkronisasi Terakhir</dt>
-                      <dd className="mt-1 font-semibold text-text-primary">
-                        {formatDateTimeId(conn.lastSyncedAt, "Belum pernah disinkronkan")}
-                      </dd>
-                    </div>
-                  </dl>
-
-                  {conn.lastSyncErrorCode && (
-                    <div
-                      role="alert"
-                      className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-xs text-danger"
-                    >
-                      Gangguan sinkronisasi terakhir: <strong>{conn.lastSyncErrorCode}</strong>
-                    </div>
-                  )}
-
-                  {/* Capabilities */}
-                  <div>
-                    <h3 className="text-xs font-bold uppercase tracking-wide text-text-secondary">
-                      Kapabilitas Koneksi
-                    </h3>
-                    <ul className="mt-2 grid gap-1.5 text-xs sm:grid-cols-2">
-                      {CAPABILITY_ROWS.map((cap) => {
-                        const enabled = conn.capabilities[cap.key];
-                        return (
-                          <li
-                            key={cap.key}
-                            className="flex items-center gap-2 rounded-lg border border-border-control/20 bg-surface-canvas px-2.5 py-1.5"
-                          >
-                            {enabled ? (
-                              <Check
-                                className="h-3.5 w-3.5 shrink-0 text-status-ok"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <X
-                                className="h-3.5 w-3.5 shrink-0 text-text-secondary"
-                                aria-hidden="true"
-                              />
-                            )}
-                            <span
-                              className={
-                                enabled ? "font-medium text-text-primary" : "text-text-secondary"
-                              }
-                            >
-                              {cap.label}
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-
-                  {/* Simulator Fault Control */}
-                  {conn.isSimulator && session?.workspace.isDemo && (
-                    <div className="rounded-xl border border-border-control/25 bg-surface-canvas p-3.5">
-                      <label
-                        htmlFor={`fault-mode-${conn.id}`}
-                        className="block text-xs font-bold text-text-primary"
-                      >
-                        Mode Simulasi Gangguan (Khusus Uji Demo)
-                      </label>
-                      <p className="mt-0.5 text-[11px] text-text-secondary">
-                        Uji bagaimana worker dan rekonsiliasi menangani timeout, rate limit, atau
-                        konflik harga secara aman.
-                      </p>
-                      <div className="mt-2 flex flex-wrap items-center gap-2">
-                        <select
-                          id={`fault-mode-${conn.id}`}
-                          value={faultDrafts[conn.id] ?? "NORMAL"}
-                          onChange={(e) =>
-                            setFaultDrafts((prev) => ({
-                              ...prev,
-                              [conn.id]: e.target.value as SimulatorFailMode,
-                            }))
-                          }
-                          className="min-h-[44px] flex-1 rounded-xl border border-border-control bg-surface-card px-3 text-xs text-text-primary"
-                        >
-                          {SIMULATOR_FAIL_MODES.map((mode) => (
-                            <option key={mode} value={mode}>
-                              {SIMULATOR_FAIL_MODE_LABELS[mode]}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => void handleUpdateFaultMode(conn)}
-                          disabled={isSavingFault}
-                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-border-control bg-surface-card px-3.5 py-2 text-xs font-bold text-text-primary hover:bg-surface-canvas disabled:opacity-50"
-                        >
-                          {isSavingFault && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          <span>Terapkan Mode</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="mt-5 flex items-center justify-end border-t border-border-control/20 pt-4">
-                  <button
-                    type="button"
-                    onClick={() => void handleSync(conn)}
-                    disabled={isSyncing}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-action-bg px-4 py-2 text-xs font-bold text-on-action hover:brightness-95 disabled:opacity-50"
-                  >
-                    {isSyncing ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    <span>{isSyncing ? "Menyinkronkan..." : "Sinkronkan Katalog"}</span>
-                  </button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
+      <p className="mt-2 text-[13px] leading-[18px] text-text-secondary">
+        {SIMULATOR_FAIL_MODE_COPY[mode].hint}
+      </p>
     </div>
   );
 }
