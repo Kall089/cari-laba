@@ -7,7 +7,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "dev": "node --import ./src/register-ts-loader.mjs --experimental-strip-types ./src/cli.ts",
+    "dev": "node --env-file-if-exists=../../.env --import ./src/register-ts-loader.mjs --experimental-strip-types ./src/cli.ts",
     "start": "node --import ./src/register-ts-loader.mjs --experimental-strip-types ./src/cli.ts",
     "typecheck": "tsc --noEmit"
   },

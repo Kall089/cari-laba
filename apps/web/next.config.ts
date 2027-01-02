@@ -1,4 +1,24 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import { loadEnvConfig } from "@next/env";
 import type { NextConfig } from "next";
+
+function resolveMonorepoRoot(): string {
+  const cwd = process.cwd();
+  const candidateRoot = path.resolve(cwd, "..", "..");
+  if (
+    fs.existsSync(path.join(candidateRoot, "package.json")) &&
+    fs.existsSync(path.join(candidateRoot, "apps", "web", "next.config.ts"))
+  ) {
+    return candidateRoot;
+  }
+  return cwd;
+}
+
+if (process.env.NODE_ENV !== "test") {
+  loadEnvConfig(resolveMonorepoRoot(), process.env.NODE_ENV !== "production");
+}
 
 const isProduction = process.env.NODE_ENV === "production";
 

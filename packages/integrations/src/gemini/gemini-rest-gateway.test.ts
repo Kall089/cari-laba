@@ -20,7 +20,11 @@ function makeBaseRequest(
       {
         name: "get_products",
         description: "Baca produk.",
-        parametersJsonSchema: { type: "object", properties: {} },
+        parametersJsonSchema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {},
+        },
       },
     ],
     maxOutputTokens: 400,
@@ -83,6 +87,18 @@ describe("GeminiRestModelGateway (CORE-08 / T-CORE-08-GW / ADR-009 DG-CORE-08-D)
     expect(capturedUrl).not.toContain("key=");
     expect((capturedHeaders as Record<string, string>)["x-goog-api-key"]).toBe(SECRET_KEY);
     expect((capturedBody.generationConfig as Record<string, unknown>).temperature).toBe(0);
+    const serializedTools = capturedBody.tools as Array<{
+      functionDeclarations: Array<Record<string, unknown>>;
+    }>;
+    expect(serializedTools[0]?.functionDeclarations[0]).toMatchObject({
+      name: "get_products",
+      parametersJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {},
+      },
+    });
+    expect(serializedTools[0]?.functionDeclarations[0]).not.toHaveProperty("parameters");
     expect(result.parts).toEqual([
       {
         kind: "function_call",

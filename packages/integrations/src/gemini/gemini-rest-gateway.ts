@@ -162,7 +162,7 @@ function serializeFunctionDeclarations(
     return {
       name: tool.name,
       description: tool.description,
-      parameters: tool.parametersJsonSchema,
+      parametersJsonSchema: tool.parametersJsonSchema,
     };
   });
 }
