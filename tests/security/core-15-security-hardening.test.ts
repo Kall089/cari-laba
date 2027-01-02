@@ -58,7 +58,7 @@ function walkFiles(dir: string, predicate: (filePath: string) => boolean): strin
 }
 
 describe("CORE-15 End-to-End Security Hardening Audit (EV-02 / EV-12)", () => {
-  it("audits complete 24-route API matrix for auth, CSRF, rate limiting, and security headers", () => {
+  it("audits complete 25-route API matrix for auth, CSRF, rate limiting, and security headers", () => {
     const apiRoot = path.join(REPO_ROOT, "apps", "web", "src", "app", "api");
     const routeFiles = walkFiles(apiRoot, (p) => path.basename(p) === "route.ts")
       .map((p) => path.relative(apiRoot, p).replace(/\\/g, "/"))
@@ -88,6 +88,7 @@ describe("CORE-15 End-to-End Security Hardening Audit (EV-02 / EV-12)", () => {
       "proposals/[id]/revise/route.ts",
       "proposals/[id]/route.ts",
       "proposals/route.ts",
+      "summary/monthly/route.ts",
       "summary/route.ts",
     ];
 

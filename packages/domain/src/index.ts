@@ -233,6 +233,24 @@ export {
 } from "./finance/profitability";
 
 export {
+  computeMonthlyPerformance,
+  getMonthlyPerformanceQuerySchema,
+  MONTHLY_PERFORMANCE_DISCLAIMER,
+  MONTHLY_PERFORMANCE_MONTHS,
+  monthlyPerformancePointDtoSchema,
+  monthlyPerformanceResponseDtoSchema,
+  monthlyPerformanceWindow,
+  toMonthlyPerformanceResponseDto,
+  type GetMonthlyPerformanceQuery,
+  type MonthlyPerformanceListing,
+  type MonthlyPerformancePoint,
+  type MonthlyPerformancePointDto,
+  type MonthlyPerformanceReadPort,
+  type MonthlyPerformanceResponseDto,
+  type MonthlyUnitsRecord,
+} from "./finance/monthly-performance";
+
+export {
   resolveAuthoritativeConnectionFeeRate,
   validateConnectionFeeRateValue,
   type AuthoritativeConnectionFeeSource,

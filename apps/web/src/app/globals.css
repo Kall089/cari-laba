@@ -1,55 +1,246 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Sidebar terbuka penuh: layar laptop ke atas, kecuali pemilik mengecilkannya jadi rel ikon. */
+@custom-variant full {
+  @media (width >= 64rem) {
+    [data-sidebar="full"] & {
+      @slot;
+    }
+  }
+}
+
+/*
+ * Token desain CariLaba (Figma "CariLaba · Foundation").
+ * Aturan pakai: coral hanya untuk isian (tombol utama, penanda aktif) dengan teks --on-action.
+ * Coral TIDAK dipakai sebagai warna teks di atas permukaan terang (kontras hanya 2,65:1).
+ */
 :root {
-  --surface-canvas: #efeeea;
+  color-scheme: light;
+  --surface-canvas: #f4f4f5;
+  --surface-subtle: #f6f6f7;
   --surface-card: #ffffff;
+  --hairline: #e1e1e4;
   --text-primary: #111315;
-  --text-secondary: #5f6267;
-  --border-control: #7d7f84;
+  --text-secondary: #55585e;
+  --border-control: #6e7176;
+
+  --emphasis: #26282b;
+  --on-emphasis: #ffffff;
+  --emphasis-muted: #b8bcc2;
+  --emphasis-border: #3b3e44;
+  --emphasis-ok: #6bd39a;
+
   --action-bg: #fe7743;
+  --action-soft: #ffeae1;
+  --action-tint: #fff6f1;
   --on-action: #111315;
+
+  --status-ok: #18633e;
+  --status-ok-bg: #e6f4ec;
+  --warn: #8a5100;
+  --warn-bg: #fff3dc;
   --danger: #a62b1b;
-  --status-ok: #1c6e45;
+  --danger-bg: #fdecec;
+  --info: #111315;
+  --info-bg: #ffeae1;
+
   --focus-ring: #111315;
+
+  /*
+   * Warna grafik: satu arti per warna di semua halaman. Hijau = sampai target atau naik,
+   * coral = belum sampai target, merah = rugi atau gagal, kuning = belum pasti, abu = biaya atau
+   * keadaan sebelumnya.
+   * Pasangan hijau dan coral lolos uji buta warna dan kontras 3:1 di atas kartu putih.
+   */
+  --chart-good: #37a07f;
+  --chart-thin: #e06a3c;
+  --chart-unsure: #d99a2b;
+  --chart-loss: #a62b1b;
+  --chart-cost: #c5c5ca;
+  --chart-fee: #dedee2;
+  --chart-track: #ececef;
+  --picture-bg: #f2f2f4;
+  --stage-bg: #e9e9ec;
+  /* Makin gelap makin pasti: potensi awal, potensi sekarang, disetujui, terbukti. */
+  --chart-step-1: #79c3a7;
+  --chart-step-2: #41a483;
+  --chart-step-3: #1c8163;
+  --chart-step-4: #125e47;
 }
 
 .dark {
-  --surface-canvas: #111315;
-  --surface-card: #1a1c1f;
+  color-scheme: dark;
+  --surface-canvas: #0e1012;
+  --surface-subtle: #1f2226;
+  --surface-card: #17191c;
+  /* Pilihan aktif di deretan tombol: harus lebih terang dari alasnya, bukan lebih gelap. */
+  --hairline: #2f3237;
   --text-primary: #efeeea;
-  --text-secondary: #a3a6ab;
-  --border-control: #6e7176;
+  --text-secondary: #b8bcc2;
+  --border-control: #7d8087;
+
+  --emphasis: #343840;
+  --on-emphasis: #ffffff;
+  --emphasis-muted: #b8bcc2;
+  --emphasis-border: #4f545c;
+  --emphasis-ok: #6bd39a;
+
   --action-bg: #fe7743;
+  --action-soft: #34211a;
+  --action-tint: #211a17;
   --on-action: #111315;
-  --danger: #c0392b;
+
   --status-ok: #6bd39a;
+  --status-ok-bg: #14291f;
+  --warn: #f5b942;
+  --warn-bg: #2f2512;
+  --danger: #f07162;
+  --danger-bg: #331a17;
+  --info: #efeeea;
+  --info-bg: #34211a;
+
   --focus-ring: #efeeea;
+
+  --chart-good: #37a07f;
+  --chart-thin: #e06a3c;
+  --chart-unsure: #f5b942;
+  --chart-loss: #f07162;
+  --chart-cost: #747880;
+  --chart-fee: #50545b;
+  --chart-track: #2b2f34;
+  /* Cukup terang supaya gambar barang yang hitam tetap terbaca. */
+  --picture-bg: #686f79;
+  --stage-bg: #686f79;
+  --chart-step-1: #1c8163;
+  --chart-step-2: #2f9476;
+  --chart-step-3: #55b394;
+  --chart-step-4: #8fd3ba;
 }
 
 @theme inline {
+  /* Lebar kartu saat daftar produk muat jadi tabel, termasuk di laptop 1280 dengan sidebar penuh. */
+  --container-table: 54rem;
+
   --color-surface-canvas: var(--surface-canvas);
+  --color-surface-subtle: var(--surface-subtle);
   --color-surface-card: var(--surface-card);
+  --color-hairline: var(--hairline);
   --color-text-primary: var(--text-primary);
   --color-text-secondary: var(--text-secondary);
   --color-border-control: var(--border-control);
+  --color-emphasis: var(--emphasis);
+  --color-on-emphasis: var(--on-emphasis);
+  --color-emphasis-muted: var(--emphasis-muted);
+  --color-emphasis-border: var(--emphasis-border);
+  --color-emphasis-ok: var(--emphasis-ok);
   --color-action-bg: var(--action-bg);
+  --color-action-soft: var(--action-soft);
+  --color-action-tint: var(--action-tint);
   --color-on-action: var(--on-action);
-  --color-danger: var(--danger);
   --color-status-ok: var(--status-ok);
+  --color-status-ok-bg: var(--status-ok-bg);
+  --color-warn: var(--warn);
+  --color-warn-bg: var(--warn-bg);
+  --color-danger: var(--danger);
+  --color-danger-bg: var(--danger-bg);
+  --color-info: var(--info);
+  --color-info-bg: var(--info-bg);
+  --color-focus-ring: var(--focus-ring);
+
+  --color-chart-good: var(--chart-good);
+  --color-chart-thin: var(--chart-thin);
+  --color-chart-unsure: var(--chart-unsure);
+  --color-chart-loss: var(--chart-loss);
+  --color-chart-cost: var(--chart-cost);
+  --color-chart-fee: var(--chart-fee);
+  --color-chart-track: var(--chart-track);
+  --color-picture: var(--picture-bg);
+  --color-stage: var(--stage-bg);
+  --color-chart-step-1: var(--chart-step-1);
+  --color-chart-step-2: var(--chart-step-2);
+  --color-chart-step-3: var(--chart-step-3);
+  --color-chart-step-4: var(--chart-step-4);
 
   --font-sans: var(--font-plus-jakarta-sans), ui-sans-serif, system-ui, sans-serif;
 
-  --radius-chip: 8px;
-  --radius-input: 12px;
-  --radius-card: 18px;
+  --radius-control: 8px;
+  --radius-card: 16px;
+
+  --animate-rise: rise 200ms ease-out both;
+  --animate-slide: slide 220ms ease-out both;
 }
 
-body {
-  background: var(--surface-canvas);
-  color: var(--text-primary);
+@keyframes slide {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-:focus-visible {
-  outline: 3px solid var(--focus-ring);
-  outline-offset: 2px;
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Di lapisan dasar, supaya kelas di komponen masih bisa menggeser atau mematikan cincin fokusnya. */
+@layer base {
+  body {
+    background: var(--surface-canvas);
+    color: var(--text-primary);
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  summary,
+  label[for],
+  input[type="checkbox"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* Panel gelap memakai cincin fokus terang agar tetap terlihat. */
+  .on-dark :focus-visible {
+    outline-color: var(--on-emphasis);
+  }
+}
+
+/* Jaring laba-laba CariLaba satu warna. Pusatnya di tengah kotak dan tepinya memudar. */
+.web-print {
+  aspect-ratio: 1236 / 1280;
+  background: var(--action-bg);
+  mask:
+    url("/brand/web-full.svg") center / contain no-repeat,
+    radial-gradient(closest-side, black 55%, transparent);
+  mask-composite: intersect;
+}
+
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

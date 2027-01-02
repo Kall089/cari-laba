@@ -306,12 +306,11 @@ export function decodeActivityCursor(
 export function formatSanitizedActorLabel(actorType: AuditActorType): string {
   switch (actorType) {
     case "USER":
-      return "Pemilik Usaha";
+      return "Pemilik";
     case "WORKER":
-      return "Worker Eksekusi";
     case "SYSTEM":
     default:
-      return "Sistem";
+      return "CariLaba";
   }
 }
 
@@ -325,51 +324,49 @@ export interface ActivitySummaryFormatInput {
 }
 
 const EVENT_SUMMARY_MAP: Readonly<Record<string, string>> = {
-  AUTH_LOGIN_SUCCEEDED: "Pemilik usaha berhasil masuk ke sesi workspace.",
-  AUTH_LOGOUT: "Sesi pemilik usaha diakhiri.",
-  CATALOG_SYNCED: "Sinkronisasi katalog marketplace selesai dijalankan.",
-  CONNECTION_CATALOG_SYNCED: "Sinkronisasi katalog marketplace selesai dijalankan.",
-  CONNECTION_FAULT_MODE_UPDATED: "Mode simulasi gangguan koneksi diperbarui pada workspace demo.",
-  PRODUCT_COST_UPDATED: "Konfigurasi biaya produk diperbarui ke versi baru.",
-  PRICE_RECOMMENDATIONS_GENERATED: "Rekomendasi harga deterministik selesai dihitung.",
-  GEMINI_CONSENT_GRANTED: "Persetujuan penggunaan AI Agent (Gemini) diaktifkan oleh pemilik.",
-  GEMINI_CONSENT_REVOKED: "Persetujuan penggunaan AI Agent (Gemini) dicabut oleh pemilik.",
-  AGENT_RUN_STARTED: "Sesi AI Agent dimulai.",
-  AGENT_RUN_WAITING_CLARIFICATION: "AI Agent meminta klarifikasi sebelum melanjutkan.",
-  AGENT_RUN_COMPLETED: "Sesi AI Agent selesai dijalankan.",
-  AGENT_RUN_FAILED: "Sesi AI Agent berhenti karena kendala validasi atau layanan.",
-  PROPOSAL_CREATED: "Usulan perubahan harga baru dibuat dan menunggu persetujuan pemilik.",
-  PROPOSAL_REVISED: "Usulan perubahan harga direvisi ke versi baru (atomik).",
-  PROPOSAL_REJECTED: "Usulan perubahan harga ditolak oleh pemilik usaha.",
-  PROPOSAL_EXPIRED: "Usulan perubahan harga kedaluwarsa sebelum disetujui.",
-  PROPOSAL_SUPERSEDED: "Usulan perubahan harga digantikan oleh versi baru.",
-  PROPOSAL_APPROVED: "Usulan perubahan harga disetujui pemilik dan masuk antrean eksekusi.",
-  EXECUTION_RETRY_QUEUED: "Percobaan ulang manual eksekusi harga dimasukkan ke antrean.",
-  EXECUTION_RETRY_EXPIRED: "Masa percobaan ulang eksekusi habis melewati batas executeBy.",
-  EXECUTION_ABANDONED: "Retry eksekusi harga dinonaktifkan oleh pemilik tanpa menulis ke toko.",
-  EXECUTION_RETRY_ABANDONED:
-    "Retry eksekusi harga dinonaktifkan oleh pemilik tanpa menulis ke toko.",
-  EXECUTION_VERIFIED: "Perubahan harga terverifikasi melalui read-back harga aktual toko.",
-  EXECUTION_RECONCILED_VERIFIED:
-    "Eksekusi ambigu berhasil direkonsiliasi dan terbukti sesuai target melalui read-back.",
-  EXECUTION_FAILED: "Eksekusi perubahan harga gagal secara terkonfirmasi sebelum efek terjadi.",
-  EXECUTION_RECONCILED_FAILED:
-    "Eksekusi ambigu direkonsiliasi sebagai gagal terkonfirmasi setelah efek berhenti.",
-  EXECUTION_STALE: "Eksekusi dibatalkan karena harga aktual toko berubah sebelum penulisan.",
-  EXECUTION_RECONCILED_STALE:
-    "Eksekusi ambigu direkonsiliasi sebagai stale karena harga toko berubah.",
-  EXECUTION_EXPIRED: "Eksekusi kedaluwarsa melewati batas executeBy tanpa penulisan ke toko.",
-  EXECUTION_UNKNOWN:
-    "Hasil penulisan harga ambigu; menunggu verifikasi read-back terbatas tanpa blind retry.",
-  EXECUTION_LEASE_EXPIRED_UNKNOWN:
-    "Lease worker habis sebelum konfirmasi hasil; menunggu rekonsiliasi read-back.",
-  EXECUTION_UNVERIFIED_QUARANTINED:
-    "Batas verifikasi read-back terlewati; listing dikarantina (UNVERIFIED) untuk rekonsiliasi manual.",
-  DEMO_RESET_STARTED: "Reset data demo dimulai dan mutasi epoch lama dikunci.",
-  DEMO_RESET_RESUMED: "Pemulihan reset data demo dilanjutkan menggunakan resetId yang sama.",
-  DEMO_RESET_FAILED: "Reset data demo gagal atau melewati batas waktu; workspace tetap terkunci.",
-  DEMO_RESET_COMPLETED: "Reset data demo selesai dan snapshot workspace disinkronkan.",
+  AUTH_LOGIN_SUCCEEDED: "Masuk ke CariLaba.",
+  AUTH_LOGOUT: "Keluar dari CariLaba.",
+  CATALOG_SYNCED: "Data terbaru diambil dari toko.",
+  CONNECTION_CATALOG_SYNCED: "Data terbaru diambil dari toko.",
+  CONNECTION_FAULT_MODE_UPDATED: "Uji gangguan toko contoh diubah.",
+  PRODUCT_COST_UPDATED: "Modal produk diperbarui.",
+  PRICE_RECOMMENDATIONS_GENERATED: "Harga baru selesai dihitung.",
+  GEMINI_CONSENT_GRANTED: "Izin memakai Gemini diberikan.",
+  GEMINI_CONSENT_REVOKED: "Izin memakai Gemini dicabut.",
+  AGENT_RUN_STARTED: "Agent mulai bekerja.",
+  AGENT_RUN_WAITING_CLARIFICATION: "Agent menunggu jawaban Anda.",
+  AGENT_RUN_COMPLETED: "Agent selesai bekerja.",
+  AGENT_RUN_FAILED: "Agent berhenti karena ada kendala.",
+  PROPOSAL_CREATED: "Usulan harga dibuat, menunggu persetujuan.",
+  PROPOSAL_REVISED: "Harga di usulan diubah.",
+  PROPOSAL_REJECTED: "Usulan harga ditolak.",
+  PROPOSAL_EXPIRED: "Usulan harga kedaluwarsa sebelum disetujui.",
+  PROPOSAL_SUPERSEDED: "Usulan harga diganti versi baru.",
+  PROPOSAL_APPROVED: "Usulan harga disetujui.",
+  EXECUTION_RETRY_QUEUED: "Perubahan harga dicoba lagi.",
+  EXECUTION_RETRY_EXPIRED: "Batas waktu mencoba lagi sudah lewat.",
+  EXECUTION_ABANDONED: "Percobaan diakhiri, harga toko tidak diubah.",
+  EXECUTION_RETRY_ABANDONED: "Percobaan diakhiri, harga toko tidak diubah.",
+  EXECUTION_VERIFIED: "Harga toko berubah dan sudah dibaca ulang.",
+  EXECUTION_RECONCILED_VERIFIED: "Sempat belum pasti, ternyata harga toko sudah berubah.",
+  EXECUTION_FAILED: "Harga gagal diubah, harga toko tetap.",
+  EXECUTION_RECONCILED_FAILED: "Sempat belum pasti, ternyata harga toko tidak berubah.",
+  EXECUTION_STALE: "Dibatalkan, harga di toko sudah berubah lebih dulu.",
+  EXECUTION_RECONCILED_STALE: "Sempat belum pasti, ternyata harga di toko sudah berbeda.",
+  EXECUTION_EXPIRED: "Lewat batas waktu, harga toko tidak diubah.",
+  EXECUTION_UNKNOWN: "Toko belum memberi kepastian, harga sedang dibaca ulang.",
+  EXECUTION_LEASE_EXPIRED_UNKNOWN: "Proses terputus, harga sedang dibaca ulang.",
+  EXECUTION_UNVERIFIED_QUARANTINED: "Harga di toko belum bisa dipastikan, perlu dicek langsung.",
+  DEMO_RESET_STARTED: "Reset toko contoh dimulai.",
+  DEMO_RESET_RESUMED: "Reset toko contoh dilanjutkan.",
+  DEMO_RESET_FAILED: "Reset toko contoh belum selesai.",
+  DEMO_RESET_COMPLETED: "Toko contoh kembali seperti awal.",
 };
+
+/** Menaruh keterangan di dalam kalimat, sebelum titiknya. */
+function withNote(sentence: string, note: string): string {
+  return `${sentence.replace(/\.$/, "")} (${note}).`;
+}
 
 /**
  * Produces a deterministic, strictly sanitized Bahasa Indonesia summary string.
@@ -379,10 +376,10 @@ export function formatSanitizedActivitySummary(input: ActivitySummaryFormatInput
   const base = EVENT_SUMMARY_MAP[input.eventType];
   if (base) {
     if (input.proposalVersion !== null && input.eventType.startsWith("PROPOSAL_")) {
-      return `${base} (v${input.proposalVersion})`;
+      return input.proposalVersion > 1 ? withNote(base, `versi ${input.proposalVersion}`) : base;
     }
     if (input.attempts !== null && input.eventType.startsWith("EXECUTION_")) {
-      return `${base} (attempt #${input.attempts})`;
+      return input.attempts > 1 ? withNote(base, `percobaan ${input.attempts}`) : base;
     }
     return base;
   }
@@ -406,6 +403,8 @@ export interface ActivityReadRow {
   readonly actorId: string | null;
   readonly entityType: string;
   readonly entityId: string | null;
+  /** Percobaan ke berapa saat kejadian dicatat. `evidence.attempts` selalu jumlah terakhir. */
+  readonly attemptNumber: number | null;
   readonly links: {
     readonly agentRunId: string | null;
     readonly proposalId: string | null;

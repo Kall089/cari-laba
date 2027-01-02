@@ -4,7 +4,13 @@ import type { MeResponseDto } from "@carilaba/domain";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 
-import { ApiClientError, apiGet, apiPost, setInMemoryCsrfToken } from "@/lib/ui/api-client";
+import {
+  ApiClientError,
+  apiGet,
+  apiPost,
+  SESSION_EXPIRED_EVENT,
+  setInMemoryCsrfToken,
+} from "@/lib/ui/api-client";
 
 interface SessionContextValue {
   readonly session: MeResponseDto | null;
@@ -83,6 +89,16 @@ export function SessionProvider({ children }: { readonly children: ReactNode }) 
       cancelled = true;
     };
   }, [pathname, router]);
+
+  useEffect(() => {
+    const onExpired = () => {
+      setInMemoryCsrfToken(null);
+      setSession(null);
+      router.replace("/login?sesi=berakhir");
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [router]);
 
   const logout = useCallback(async () => {
     try {

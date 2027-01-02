@@ -1,31 +1,25 @@
 "use client";
 
 import type { DemoResetAcceptedResponseDto, DemoResetStatusResponseDto } from "@carilaba/domain";
-import { AlertTriangle, CheckCircle2, Loader2, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, Check, Loader2, RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { Button, cx, Dialog, DialogBody, DialogFooter, Notice } from "@/components/ui/primitives";
 import { ApiClientError, apiGet, apiPost, generateClientUuid } from "@/lib/ui/api-client";
 
 interface DemoResetModalProps {
-  readonly open: boolean;
-  readonly currentEpoch: number;
   readonly onClose: () => void;
   readonly onResetCompleted: () => Promise<void>;
 }
 
-const STAGE_LABEL: Record<string, string> = {
-  PENDING: "Menunggu",
-  IN_PROGRESS: "Sedang diproses",
-  COMPLETED: "Selesai",
-  FAILED: "Gagal",
+const STAGE_TEXT: Record<string, string> = {
+  PENDING: "menunggu",
+  IN_PROGRESS: "sedang dikerjakan",
+  COMPLETED: "selesai",
+  FAILED: "gagal",
 };
 
-export function DemoResetModal({
-  open,
-  currentEpoch,
-  onClose,
-  onResetCompleted,
-}: DemoResetModalProps) {
+export function DemoResetModal({ onClose, onResetCompleted }: DemoResetModalProps) {
   const [resetId, setResetId] = useState<string | null>(null);
   const [statusData, setStatusData] = useState<DemoResetStatusResponseDto | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -47,12 +41,7 @@ export function DemoResetModal({
   }
 
   useEffect(() => {
-    if (
-      !open ||
-      !resetId ||
-      statusData?.status === "COMPLETED" ||
-      statusData?.status === "RESET_FAILED"
-    ) {
+    if (!resetId || statusData?.status === "COMPLETED" || statusData?.status === "RESET_FAILED") {
       return;
     }
 
@@ -73,13 +62,11 @@ export function DemoResetModal({
             clearInterval(pollingRef.current);
             pollingRef.current = null;
           }
-          setErrorMsg(
-            "Reset gagal menyelesaikan sinkronisasi simulator. Anda dapat mengulang dengan ID reset yang sama.",
-          );
+          setErrorMsg(null);
         }
       } catch (err) {
         if (cancelled) return;
-        setErrorMsg(err instanceof Error ? err.message : "Gagal memeriksa status reset demo.");
+        setErrorMsg(err instanceof Error ? err.message : "Status reset belum bisa dibaca.");
       }
     };
 
@@ -95,11 +82,7 @@ export function DemoResetModal({
         pollingRef.current = null;
       }
     };
-  }, [open, resetId, statusData?.status, onResetCompleted]);
-
-  if (!open) {
-    return null;
-  }
+  }, [resetId, statusData?.status, onResetCompleted]);
 
   async function triggerReset(reuseExistingId: boolean) {
     const targetResetId = reuseExistingId && resetId ? resetId : generateClientUuid();
@@ -124,7 +107,7 @@ export function DemoResetModal({
         setErrorMsg(err.message);
       } else {
         setErrorMsg(
-          err instanceof Error ? err.message : "Gagal memulai reset demo. Silakan coba lagi.",
+          err instanceof Error ? err.message : "Reset belum bisa dimulai. Coba lagi sebentar.",
         );
       }
     } finally {
@@ -136,150 +119,129 @@ export function DemoResetModal({
   const isCompleted = statusData?.status === "COMPLETED";
   const isFailed = statusData?.status === "RESET_FAILED";
 
+  const stages = [
+    { label: "Usulan lama dihentikan", state: statusData?.progress.applicationState },
+    { label: "Harga dan stok toko dikembalikan", state: statusData?.progress.simulatorState },
+    { label: "Harga dicek ulang", state: statusData?.progress.verificationState },
+  ];
+
+  const heading = isCompleted
+    ? { title: "Toko contoh sudah siap", detail: "Anda bisa mulai mencoba lagi dari awal." }
+    : isFailed
+      ? {
+          title: "Reset belum selesai",
+          detail: "Perubahan harga masih ditahan supaya aman. Ulangi untuk melanjutkan.",
+        }
+      : isRunning
+        ? {
+            title: "Mengembalikan toko contoh",
+            detail: "Tunggu sampai selesai. Halaman lain terkunci sebentar.",
+          }
+        : {
+            title: "Reset toko contoh?",
+            detail: "Harga dan stok di kedua toko contoh kembali seperti awal.",
+          };
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="demo-reset-title"
+    <Dialog
+      title={heading.title}
+      description={heading.detail}
+      closeLabel="Tutup dialog reset"
+      size="sm"
+      locked={isRunning}
+      onClose={handleClose}
     >
-      <div className="w-full max-w-lg rounded-[18px] border border-border-control/40 bg-surface-card p-6 shadow-xl">
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-action-bg/20 text-text-primary">
-              <RotateCcw className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <div>
-              <h2 id="demo-reset-title" className="text-lg font-bold text-text-primary">
-                Reset Workspace Demo
-              </h2>
-              <p className="text-xs text-text-secondary">Epoch aktif saat ini: #{currentEpoch}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={isRunning}
-            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-border-control/40 text-text-secondary hover:bg-surface-canvas disabled:opacity-50"
-            aria-label="Tutup dialog reset demo"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="mt-4 space-y-3 text-sm text-text-secondary">
-          <p>
-            Reset demo mengembalikan katalog produk, biaya, proposal aktif, dan data Toko Simulator
-            A &amp; B ke kondisi awal secara terkoordinasi (two-phase reset).
-          </p>
-          <p className="rounded-xl border border-border-control/30 bg-surface-canvas p-3 text-xs text-text-primary">
-            <strong>Audit tetap terjaga:</strong> Riwayat aktivitas dari epoch sebelumnya tidak
-            dihapus dan tetap dapat ditelusuri di halaman Riwayat. Eksekusi atau usulan lama tidak
-            akan memengaruhi epoch baru.
-          </p>
-        </div>
-
-        {statusData && (
-          <div
-            className="mt-4 rounded-xl border border-border-control/30 bg-surface-canvas p-4"
-            aria-live="polite"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-                Progres Reset (Epoch #{statusData.resetEpoch})
-              </span>
-              <span className="text-xs font-bold text-text-primary">{statusData.status}</span>
-            </div>
-            <dl className="mt-3 grid grid-cols-3 gap-2 text-xs">
-              <div className="rounded-lg bg-surface-card p-2.5">
-                <dt className="text-text-secondary">Aplikasi &amp; DB</dt>
-                <dd className="mt-0.5 font-semibold text-text-primary">
-                  {STAGE_LABEL[statusData.progress.applicationState] ??
-                    statusData.progress.applicationState}
-                </dd>
-              </div>
-              <div className="rounded-lg bg-surface-card p-2.5">
-                <dt className="text-text-secondary">Simulator A/B</dt>
-                <dd className="mt-0.5 font-semibold text-text-primary">
-                  {STAGE_LABEL[statusData.progress.simulatorState] ??
-                    statusData.progress.simulatorState}
-                </dd>
-              </div>
-              <div className="rounded-lg bg-surface-card p-2.5">
-                <dt className="text-text-secondary">Verifikasi</dt>
-                <dd className="mt-0.5 font-semibold text-text-primary">
-                  {STAGE_LABEL[statusData.progress.verificationState] ??
-                    statusData.progress.verificationState}
-                </dd>
-              </div>
-            </dl>
-          </div>
+      <DialogBody>
+        {isRunning || isCompleted || isFailed ? (
+          <ol aria-live="polite" className="space-y-3.5 text-[15px] leading-[22px]">
+            {stages.map((stage) => {
+              const state = stage.state ?? "PENDING";
+              return (
+                <li key={stage.label} className="flex items-center gap-3">
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full",
+                      state === "COMPLETED"
+                        ? "bg-status-ok-bg text-status-ok"
+                        : state === "FAILED"
+                          ? "bg-danger-bg text-danger"
+                          : state === "IN_PROGRESS"
+                            ? "bg-info-bg"
+                            : "border border-hairline",
+                    )}
+                  >
+                    {state === "COMPLETED" && <Check className="h-4 w-4" />}
+                    {state === "FAILED" && <X className="h-4 w-4" />}
+                    {state === "IN_PROGRESS" && <Loader2 className="h-4 w-4 animate-spin" />}
+                  </span>
+                  <span
+                    className={cx(
+                      state === "IN_PROGRESS" && "font-semibold",
+                      state === "PENDING" && "text-text-secondary",
+                    )}
+                  >
+                    {stage.label}
+                    <span className="sr-only">, {STAGE_TEXT[state] ?? "menunggu"}</span>
+                  </span>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <ul className="space-y-3 text-[15px] leading-[22px]">
+            <li className="flex gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-warn" aria-hidden="true" />
+              Usulan yang belum selesai tidak bisa dilanjutkan.
+            </li>
+            <li className="flex gap-3">
+              <Check className="mt-0.5 h-5 w-5 shrink-0 text-status-ok" aria-hidden="true" />
+              Modal yang sudah Anda isi dan riwayat tetap tersimpan.
+            </li>
+          </ul>
         )}
 
         {errorMsg && (
-          <div
+          <Notice
+            tone="danger"
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-xl border border-danger/40 bg-danger/10 p-3 text-sm text-danger"
+            title={
+              busyConflict ? "Masih ada harga yang sedang ditulis" : "Reset belum bisa dijalankan"
+            }
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-semibold">
-                {busyConflict ? "Reset ditahan demi keamanan eksekusi" : "Reset belum berhasil"}
-              </p>
-              <p className="mt-0.5 text-xs">{errorMsg}</p>
-            </div>
-          </div>
+            {busyConflict ? "Tunggu sampai selesai, lalu coba lagi." : errorMsg}
+          </Notice>
         )}
-
-        {isCompleted && (
-          <div
-            role="status"
-            className="mt-4 flex items-center gap-2.5 rounded-xl border border-status-ok/40 bg-status-ok/10 p-3 text-sm text-status-ok"
-          >
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              Workspace demo berhasil direset ke kondisi awal (Epoch #{statusData.resetEpoch}).
-            </span>
-          </div>
-        )}
-
-        <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={isRunning}
-            className="min-h-[44px] rounded-xl border border-border-control px-4 py-2 text-sm font-semibold text-text-primary hover:bg-surface-canvas disabled:opacity-50"
-          >
-            {isCompleted ? "Selesai" : "Batal"}
-          </button>
-
-          {isFailed && resetId && (
-            <button
-              type="button"
-              onClick={() => void triggerReset(true)}
-              disabled={submitting}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-action-bg px-4 py-2 text-sm font-bold text-on-action hover:brightness-95 disabled:opacity-50"
-            >
-              <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              Ulangi Reset (ID Sama)
-            </button>
-          )}
-
-          {!isCompleted && !isFailed && (
-            <button
-              type="button"
-              onClick={() => void triggerReset(false)}
-              disabled={submitting || isRunning}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-action-bg px-4 py-2 text-sm font-bold text-on-action hover:brightness-95 disabled:opacity-50"
-            >
-              {(submitting || isRunning) && (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              )}
-              {isRunning ? "Sedang Mereset..." : "Konfirmasi Reset Demo"}
-            </button>
-          )}
+        <div role="status">
+          {isCompleted && <Notice tone="ok">Harga dan stok sudah kembali seperti awal.</Notice>}
         </div>
-      </div>
-    </div>
+      </DialogBody>
+
+      <DialogFooter>
+        {isCompleted ? (
+          <Button variant="primary" onClick={handleClose}>
+            Selesai
+          </Button>
+        ) : (
+          <>
+            <Button onClick={handleClose} disabled={isRunning}>
+              Batal
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => void triggerReset(isFailed)}
+              disabled={submitting || isRunning}
+            >
+              {submitting || isRunning ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                isFailed && <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              )}
+              {isRunning ? "Mereset..." : isFailed ? "Ulangi reset" : "Reset sekarang"}
+            </Button>
+          </>
+        )}
+      </DialogFooter>
+    </Dialog>
   );
 }

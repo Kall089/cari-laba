@@ -61,9 +61,9 @@ import {
 
 const CLARIFICATION_PREFIX_REGEX = /^\[KLARIFIKASI:([a-z_]+)\]\s*(.+)$/is;
 const UNCERTAIN_EXECUTION_DISCLAIMER =
-  "Terdapat eksekusi berstatus UNKNOWN atau UNVERIFIED. Harga aktual marketplace belum dapat dipastikan dan tidak boleh dilakukan retry paksa tanpa rekonsiliasi.";
+  "Ada perubahan harga yang hasilnya belum bisa dipastikan. Cek harganya langsung di toko, dan jangan diulang sebelum statusnya jelas.";
 const STALE_DATA_DISCLAIMER =
-  "Sebagian data belum lengkap, tidak tersedia, atau berstatus usang (STALE); lakukan sinkronisasi atau lengkapi data sebelum mengambil keputusan harga.";
+  "Sebagian data belum lengkap atau belum terbaru. Ambil data terbaru atau lengkapi modalnya sebelum memutuskan harga.";
 
 const VALID_CLARIFICATION_KINDS: ReadonlySet<string> = new Set<string>(AGENT_CLARIFICATION_KINDS);
 

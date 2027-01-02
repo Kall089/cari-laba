@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import {
   createPrismaClient,
+  PrismaActivityRepository,
   PrismaAuditLogRepository,
   PrismaPriceRecommendationRepository,
   PrismaUnitOfWork,
@@ -572,6 +573,27 @@ describeWorkerLive(
         ).json(),
       );
       expect(detailFinal.summary.aggregateStatus).toBe("VERIFIED");
+
+      // Riwayat: tiap kejadian memakai nomor percobaannya sendiri, bukan jumlah terakhir
+      const { rows: timeline } = await new PrismaActivityRepository(prisma).listActivity({
+        workspaceId: actorA.workspaceId,
+        filters: {
+          category: "EXECUTION",
+          entityType: null,
+          entityId: null,
+          proposalId: null,
+          executionId: execB.executionId,
+          agentRunId: null,
+          resetEpoch: null,
+        },
+        cursor: null,
+        limit: 20,
+      });
+      const numbered = new Map(timeline.map((row) => [row.eventType, row.attemptNumber]));
+      expect(numbered.get("EXECUTION_FAILED")).toBe(1);
+      expect(numbered.get("EXECUTION_RETRY_QUEUED")).toBe(2);
+      expect(numbered.get("EXECUTION_VERIFIED")).toBe(2);
+      expect(timeline.every((row) => row.evidence.attempts === 2)).toBe(true);
     });
 
     it("recovers lost Redis jobs via sweeper (R06) after R01 deferred publish and ignores duplicate BullMQ deliveries (R02)", async () => {

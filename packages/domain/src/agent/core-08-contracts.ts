@@ -621,6 +621,8 @@ export interface SanitizedActivityItemDto {
   readonly executionId: string | null;
   readonly occurredAt: string;
   readonly summary: string;
+  /** Nomor percobaan yang disebut di `summary`. */
+  readonly attemptNumber?: number | null;
   readonly resetEpoch?: string;
   readonly links?: ActivityLinksDto;
   readonly evidence?: ActivityEvidenceDto | null;

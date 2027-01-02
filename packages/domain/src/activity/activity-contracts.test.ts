@@ -67,9 +67,9 @@ describe("CORE-12 activity-contracts", () => {
   });
 
   it("produces sanitized Bahasa Indonesia summaries and actor labels without emails or raw payloads", () => {
-    expect(formatSanitizedActorLabel("USER")).toBe("Pemilik Usaha");
-    expect(formatSanitizedActorLabel("WORKER")).toBe("Worker Eksekusi");
-    expect(formatSanitizedActorLabel("SYSTEM")).toBe("Sistem");
+    expect(formatSanitizedActorLabel("USER")).toBe("Pemilik");
+    expect(formatSanitizedActorLabel("WORKER")).toBe("CariLaba");
+    expect(formatSanitizedActorLabel("SYSTEM")).toBe("CariLaba");
 
     expect(
       formatSanitizedActivitySummary({
@@ -80,7 +80,29 @@ describe("CORE-12 activity-contracts", () => {
         attempts: 1,
         errorCode: "VERIFICATION_TIMEOUT",
       }),
-    ).toContain("UNVERIFIED");
+    ).toContain("belum bisa dipastikan");
+
+    // Keterangan versi dan percobaan ada di dalam kalimat, bukan setelah titik.
+    expect(
+      formatSanitizedActivitySummary({
+        eventType: "PROPOSAL_APPROVED",
+        entityType: "Proposal",
+        proposalVersion: 2,
+        executionStatus: null,
+        attempts: null,
+        errorCode: null,
+      }),
+    ).toBe("Usulan harga disetujui (versi 2).");
+    expect(
+      formatSanitizedActivitySummary({
+        eventType: "EXECUTION_RETRY_QUEUED",
+        entityType: "Execution",
+        proposalVersion: null,
+        executionStatus: "QUEUED",
+        attempts: 3,
+        errorCode: null,
+      }),
+    ).toBe("Perubahan harga dicoba lagi (percobaan 3).");
 
     const fallback = formatSanitizedActivitySummary({
       eventType: "CUSTOM_EVENT<script>alert(1)</script>",
@@ -94,14 +116,14 @@ describe("CORE-12 activity-contracts", () => {
 
     // Phase F PHF-OBS-07 / PHF-UX-08: Bahasa Indonesia summaries for operational event types
     for (const [eventType, expectedFragment] of [
-      ["CONNECTION_CATALOG_SYNCED", "Sinkronisasi katalog"],
-      ["CONNECTION_FAULT_MODE_UPDATED", "simulasi gangguan"],
-      ["AGENT_RUN_STARTED", "Sesi AI Agent dimulai"],
-      ["AGENT_RUN_WAITING_CLARIFICATION", "klarifikasi"],
-      ["AGENT_RUN_FAILED", "AI Agent berhenti"],
+      ["CONNECTION_CATALOG_SYNCED", "Data terbaru diambil"],
+      ["CONNECTION_FAULT_MODE_UPDATED", "Uji gangguan"],
+      ["AGENT_RUN_STARTED", "Agent mulai bekerja"],
+      ["AGENT_RUN_WAITING_CLARIFICATION", "menunggu jawaban"],
+      ["AGENT_RUN_FAILED", "Agent berhenti"],
       ["PROPOSAL_SUPERSEDED", "versi baru"],
-      ["EXECUTION_RETRY_EXPIRED", "percobaan ulang eksekusi habis"],
-      ["EXECUTION_RETRY_ABANDONED", "dinonaktifkan"],
+      ["EXECUTION_RETRY_EXPIRED", "Batas waktu mencoba lagi"],
+      ["EXECUTION_RETRY_ABANDONED", "Percobaan diakhiri"],
     ] as const) {
       const summary = formatSanitizedActivitySummary({
         eventType,

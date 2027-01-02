@@ -83,7 +83,7 @@ export class ActivityService {
         entityType: row.entityType,
         proposalVersion: row.links.proposalVersion,
         executionStatus: row.evidence.executionStatus,
-        attempts: row.evidence.attempts,
+        attempts: row.attemptNumber,
         errorCode: row.evidence.errorCode,
       }),
       actor: {
