@@ -47,6 +47,7 @@ describe("CORE-12 ActivityService", () => {
             actorId: null,
             entityType: "Execution",
             entityId: EXEC_1,
+            attemptNumber: 1,
             links: {
               agentRunId: null,
               proposalId: PROP_1,
@@ -76,10 +77,67 @@ describe("CORE-12 ActivityService", () => {
 
     expect(res.items).toHaveLength(1);
     expect(res.items[0]!.resetEpoch).toBe(0);
-    expect(res.items[0]!.actor.label).toBe("Worker Eksekusi");
+    expect(res.items[0]!.actor.label).toBe("CariLaba");
     expect(res.items[0]!.evidence.executionStatus).toBe("UNVERIFIED");
     expect(res.nextCursor).toBeTruthy();
     expect(JSON.stringify(res)).not.toContain("secret.owner@demo.carilaba.local");
+  });
+
+  it("numbers each execution event by its own attempt, not by the latest attempt count", async () => {
+    const event = (eventType: string, attemptNumber: number | null) => ({
+      id: AUDIT_1,
+      createdAt: new Date("2026-12-22T09:55:00.000Z"),
+      resetEpoch: 0n,
+      correlationId: null,
+      eventType,
+      actorType: "WORKER" as const,
+      actorId: null,
+      entityType: "Execution",
+      entityId: EXEC_1,
+      attemptNumber,
+      links: {
+        agentRunId: null,
+        proposalId: PROP_1,
+        proposalVersion: null,
+        approvalId: null,
+        executionId: EXEC_1,
+        listingId: LISTING_1,
+      },
+      evidence: {
+        expectedPrice: "85000",
+        targetPrice: "94000",
+        observedPrice: "94000",
+        readBackAt: null,
+        providerRequestId: null,
+        executionStatus: "VERIFIED" as const,
+        attempts: 2,
+        errorCode: null,
+      },
+    });
+    const service = new ActivityService({
+      activityRepo: {
+        listActivity: async () => ({
+          rows: [
+            event("EXECUTION_VERIFIED", 2),
+            event("EXECUTION_RETRY_QUEUED", 2),
+            event("EXECUTION_FAILED", 1),
+            event("EXECUTION_EXPIRED", null),
+          ],
+          hasMore: false,
+        }),
+      },
+    });
+
+    const res = await service.listActivity(ACTOR_A, {});
+
+    expect(res.items.map((item) => item.summary)).toEqual([
+      "Harga toko berubah dan sudah dibaca ulang (percobaan 2).",
+      "Perubahan harga dicoba lagi (percobaan 2).",
+      "Harga gagal diubah, harga toko tetap.",
+      "Lewat batas waktu, harga toko tidak diubah.",
+    ]);
+    expect(res.items.every((item) => item.evidence.attempts === 2)).toBe(true);
+    expect(JSON.stringify(res)).not.toContain("attemptNumber");
   });
 
   it("rejects cross-workspace cursor replay with VALIDATION_ERROR", async () => {

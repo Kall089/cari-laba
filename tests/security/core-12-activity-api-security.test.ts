@@ -144,6 +144,7 @@ describe("CORE-12 GET /api/activity Security & Contract Guardrails", () => {
               actorId: USER_A,
               entityType: "Execution",
               entityId: EXEC_1,
+              attemptNumber: 1,
               links: {
                 agentRunId: null,
                 proposalId: PROP_1,
@@ -189,6 +190,6 @@ describe("CORE-12 GET /api/activity Security & Contract Guardrails", () => {
 
     const parsed = listActivityResponseDtoSchema.parse(JSON.parse(rawText));
     expect(parsed.items).toHaveLength(1);
-    expect(parsed.items[0]!.actor.label).toBe("Pemilik Usaha");
+    expect(parsed.items[0]!.actor.label).toBe("Pemilik");
   });
 });

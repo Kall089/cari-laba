@@ -1963,6 +1963,9 @@ export class AgentToolExecutor {
       if (item.links?.proposalVersion !== null && item.links?.proposalVersion !== undefined) {
         this.registry.addInteger(item.links.proposalVersion);
       }
+      if (item.attemptNumber !== null && item.attemptNumber !== undefined) {
+        this.registry.addInteger(item.attemptNumber);
+      }
       if (item.evidence) {
         registerIdrString(this.registry, item.evidence.expectedPrice);
         registerIdrString(this.registry, item.evidence.targetPrice);

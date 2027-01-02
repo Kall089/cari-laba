@@ -10,6 +10,21 @@ import {
 import { mapPrismaErrorToAppError } from "../errors/prisma-error-mapper";
 
 /**
+ * Percobaan ke berapa saat kejadian dicatat. Hanya bilangan bulatnya yang dibaca dari payload audit;
+ * `executions.attempts` selalu jumlah terakhir, jadi keliru untuk kejadian yang sudah lewat.
+ */
+function attemptNumberAtEvent(event: string, payload: Prisma.JsonValue): number | null {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const { attempts, expectedAttempts } = payload;
+  // Permintaan coba lagi dicatat sebelum worker mengambilnya, jadi nomornya satu di atas yang dilihat pemilik.
+  const value =
+    event === "EXECUTION_RETRY_QUEUED" && typeof expectedAttempts === "number"
+      ? expectedAttempts + 1
+      : (attempts ?? expectedAttempts);
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/**
  * Prisma/PostgreSQL read repository for `GET /api/activity` (`CORE-12`, `ADR-013`, `FR-CORE-018`).
  *
  * Security & performance guarantees:
@@ -158,6 +173,7 @@ export class PrismaActivityRepository implements ActivityReadPersistencePort {
           proposalId: true,
           executionId: true,
           version: true,
+          payloadRedacted: true,
         },
       });
 
@@ -246,6 +262,7 @@ export class PrismaActivityRepository implements ActivityReadPersistencePort {
           actorId: log.actorId,
           entityType: log.entityType ?? "Workspace",
           entityId: log.entityId,
+          attemptNumber: attemptNumberAtEvent(log.event, log.payloadRedacted),
           links: {
             agentRunId,
             proposalId: resolvedProposalId,

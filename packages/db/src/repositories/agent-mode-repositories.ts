@@ -1236,9 +1236,10 @@ export class PrismaAgentToolReadRepository
             entityType: row.entityType,
             proposalVersion: row.links.proposalVersion,
             executionStatus: row.evidence?.executionStatus ?? null,
-            attempts: row.evidence?.attempts ?? null,
+            attempts: row.attemptNumber,
             errorCode: row.evidence?.errorCode ?? null,
           }),
+          attemptNumber: row.attemptNumber,
           resetEpoch: row.resetEpoch.toString(10),
           links: row.links,
           evidence: row.evidence
